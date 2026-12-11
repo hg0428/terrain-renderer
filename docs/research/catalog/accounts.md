@@ -41,3 +41,103 @@ Each line gives the handle, their focus, and the best links we found. **Status**
 | [@Shadertoy](https://x.com/Shadertoy) | Shadertoy platform updates | [Inline sliders and colour pickers](https://x.com/miketuritzin/status/2131089266080112814) |
 
 Accounts already in [x-showcase.md](x-showcase.md) from round 1 (follow these too): @runevision, @topotoylabs, @panoskarabelas, @_martinsh, @andkalysh, @oddjolt, @CodyJasonBennett, @BrianBreiholz, @Gsimone, @CKaramoustos, @redcamel15. Off X: Brian Karis is on [Mastodon](https://mastodon.gamedev.place/@BrianKaris), and Alex Evans (Dreams) [posts on Bluesky](https://bsky.app/profile/mmalex.bsky.social/post/3n3ps3n4nws2u). We haven't searched Bluesky yet.
+
+## Round 3 accounts (added 2026-12-11)
+
+Found for Hudson's request for "more accounts like @ptb_games and the ones above". Method: topic searches on X over roughly the last three months, plus a read of replies and quoted or reposted posts around the strongest existing accounts. For each candidate we read up to 25 of their recent original posts and checked GitHub where a repo was linked. X search has no engagement filter, so results were noisy. Many hits were AI-prompt showcases, news aggregators and VRChat packs, and we dropped those. Realism and performance numbers are **claimed**. "Real name" is given only where the profile states it. Licences come from the GitHub API on 2026-12-11 and are not a legal review.
+
+### Terrain and planets
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@lisyarus](https://x.com/lisyarus) | Nikita Lisitsa (profile). Teaches C++ and graphics, runs a blog, and is currently building a procedural planet in WebGPU: cube-sphere mesh, quadtree LOD per face, Rayleigh and Mie scattering, raymarched volumetric clouds, planet shadows. He says it's slow and noisy so far (his words). | [Planet with a uniform cloud layer](https://x.com/lisyarus/status/2127157092540899750) · [quadtree LOD on a tessellated cube sphere](https://x.com/lisyarus/status/2124451693693931624) · [mountain shadows in a thick atmosphere](https://x.com/lisyarus/status/2125350758996718056). Also posts on [Bluesky](https://bsky.app/profile/lisyarus.bsky.social) and Mastodon. Code: [blog](https://lisyarus.github.io/blog/) (repo licence not declared), course repos with no licence. No planet repo found yet. |
+| [@3merillon](https://x.com/3merillon) | Solo dev (profile: pianist, web developer, researcher). Open-source **Rust → WASM + WebGPU** solar-system explorer: 64-bit sectors from metres to light years, real-scale Earth streamed from open data, volumetric clouds, ocean, procedural trees and grass, planetary snow with footsteps. Low follower count, but he ships code. | [Solar System v2 post](https://x.com/3merillon/status/2127396745151701257) · [planetary snow and footprints](https://x.com/3merillon/status/2127920599221633341) · repos (all **MIT**): [Solar-System](https://github.com/3merillon/Solar-System) (README says it has a native wgpu backend for validation), [neural-planetoid](https://github.com/3merillon/neural-planetoid), [TMT](https://github.com/3merillon/TMT) (destructible planets). We haven't read the code. |
+
+### Foliage
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@Bk23544](https://x.com/Bk23544) | Bilal Khan (profile name; "3D web developer, 8+ years"). Builds Three.js Grassworks, a WebGPU grass system with ground-height awareness, a dynamic grass map and colour map, and rain and wind interaction. He explains how it works, though the product may be commercial. | [Terrain texture breakdown](https://x.com/Bk23544/status/2130232152424071423) · [why grass needs the ground height](https://x.com/Bk23544/status/2108539313076232518) · [dynamic grass map explained](https://x.com/Bk23544/status/2122646385514181113) · [demo](https://grassworks.techredux.co/the-lone-oak). No public repo or licence found. |
+
+### Water and fluids
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@yolwoocle_](https://x.com/yolwoocle_) | Léo Bernard (profile). Godot dev who posts short **breakdown videos**. Stylized rather than physically based, but the breakdowns are clear. | [Godot water shader breakdown](https://x.com/yolwoocle_/status/2115452024263262238) (3.4k likes) · [stylized cloud shader breakdown](https://x.com/yolwoocle_/status/2124872598060155062). No shader repo found; we didn't watch the videos. |
+
+For GPU fluids on WebGPU, [@SoftEngineer](https://x.com/SoftEngineer) (below) posted a [cascaded fluid sim with dynamic obstacles](https://x.com/SoftEngineer/status/2115393344335749168).
+
+### Sky and clouds
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@codetaur](https://x.com/codetaur) | "Agentic coder, WebGPU engineer" at WindBorne (profile). Short, striking WebGPU demos: volumetric planetary-ring shadows through thick atmosphere, radiance cascades with a PS1 look. Posts little text. | [Ring shadows through atmosphere](https://x.com/codetaur/status/2123985862946099232) (1.1k likes) · [radiance cascades + PS1 rendering](https://x.com/codetaur/status/2114482452798574633) (1.3k likes). Demo site [hello-world.vibe-coded.com](https://hello-world.vibe-coded.com); no repo found. |
+
+Also see @lisyarus (above) for atmosphere and clouds on a planet.
+
+### GI and lighting
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@benhouston3d](https://x.com/benhouston3d) | Ben Houston (profile: founder, serial entrepreneur). Writes up his three.js lighting work: multi-bounce SSGI folded into the BRDF, VXGI with environment sampling on voxel misses (claimed under 1 ms per frame), and a claimed 2× speedup of GPU ray tracing in three-mesh-bvh. | [SSGI pull request](https://x.com/benhouston3d/status/2128924904326144112) ([PR](https://github.com/mrdoob/three.js/pull/35781)) · [VXGI note](https://x.com/benhouston3d/status/2128598629200109583) · [BVH speedup write-up](https://x.com/benhouston3d/status/2131113471827648983) ([blog](https://ben3d.ca/blog/how-i-doubled-three-mesh-bvh-performance)). three.js and three-mesh-bvh are MIT; the BVH library is Garrett Johnson's, not Ben's. His feed also carries GTA 6 speculation. |
+| [@noinodev](https://x.com/noinodev) | Student writing a Vulkan engine in C. Sparse **radiance cascades** GI with a z-buffered environment map: "no noise, no temporal accumulation, no ray tracing" (claimed). Only a handful of posts, but they are substantive. | [Sparse RC renderer](https://x.com/noinodev/status/2100665370009031001) (608 likes) · [3D RC and reflection probes](https://x.com/noinodev/status/2109991007307842029). A blog write-up is "in progress" per [his reply](https://x.com/noinodev/status/2131284026329903106). No public renderer repo found. |
+| [@Pjbomb2](https://x.com/Pjbomb2) | "Real-time path tracing" hobbyist. Author of **TrueTrace**, a compute-shader path tracer for Unity that needs no RT cores. Posts rarely. | [TrueTrace update post](https://x.com/Pjbomb2/status/2114408336674472364) · [repo](https://github.com/Pjbomb2/TrueTrace-Unity-Pathtracer) (**MIT**, about 1k stars). |
+| [@guycalledfrank](https://x.com/guycalledfrank) | "Mr F" (profile): indie dev and graphics programmer, author of the Bakery GPU lightmapper for Unity. Mixes shipped-game rendering observations with small tricks. | [Reusing anisotropic filtering for directional blurs](https://x.com/guycalledfrank/status/2112442844447490399) · [window reflections bouncing](https://x.com/guycalledfrank/status/2124481854623642003). Bakery is a commercial asset; his public repos are small and old. |
+
+### WebGPU and browser
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@SoftEngineer](https://x.com/SoftEngineer) | Alex Goldring (profile; "graphics engineer"). Builds the **Meep** engine: a WebGPU-only, GPU-driven, visibility-buffer renderer with meshlet **virtual geometry**, virtual shadow maps, virtual texturing, ReSTIR DI, and a prototype ray-traced GI (claimed under 2 ms on a GTX 1080). One of the densest technique feeds we found. | [Virtual geometry: 10M triangles in about 156 MB, ~16 bytes per triangle (claimed)](https://x.com/SoftEngineer/status/2128985602091536776) · [RTGI prototype](https://x.com/SoftEngineer/status/2115855710844236214) · [Ancient Temple: virtual shadow map + GI + virtual geometry, 46.6M triangles (claimed)](https://x.com/SoftEngineer/status/2130179014488625263). Docs: [meep.company-named.com](https://meep.company-named.com/features/). Code: [Usnul/meep](https://github.com/Usnul/meep) is **MIT** per GitHub; the newer npm package's licence is unchecked. |
+| [@greggman](https://x.com/greggman) | Handle only. Posts compact WebGPU demos made with no libraries. | [Procedural city with cars, trains, water, clouds and rain in under 500k](https://x.com/greggman/status/2117605120745881692) (339 likes; the size is claimed) · [demo](https://greggman.github.io/gen-city-auto). Code link not given in the post. |
+
+### Engine and GPU-driven rendering
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@Kiiiri7](https://x.com/Kiiiri7) | Kiriakos Gavras (profile). Works on the Detis engine (by [@JKoukourakis](https://x.com/JKoukourakis), a shipped-game programmer; Detis is a beta product, licence unknown). Posts **Apple-silicon** GPU-driven work: hybrid hardware and software rasterization, cluster LOD, meshlets plus a visibility buffer tuned for TBDR. Directly relevant to our Metal target. | [Hybrid HW+SW raster on an M5 Pro: software-rasterizing small triangles cut frame time by 20% (claimed)](https://x.com/Kiiiri7/status/2125741682318565780) · [GPU-chosen cluster LODs with a 1 px error budget](https://x.com/Kiiiri7/status/2120295328976929079) · [meshlets + visibility buffer halved geometry cost on TBDR (claimed)](https://x.com/Kiiiri7/status/2119552266013131240). No public code. |
+| [@jendrikillner](https://x.com/jendrikillner) | Jendrik Illner (his site). Senior rendering programmer at Sony Santa Monica per his profile. Publishes **Graphics Programming Weekly**, a link digest. Not original technique posts, but it's a good filter. | [Issue 462](https://x.com/jendrikillner/status/2121248872097874028) · [issue 459](https://x.com/jendrikillner/status/2113601847923499098) · [archive](https://www.jendrikillner.com/). |
+
+### Shipped-game graphics programmers
+
+These two are Rockstar graphics programmers (per their profiles) who posted threads about their GTA VI work in November 2026. Treat the claims as theirs. We read only the first posts of each thread, not the full threads.
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@aortizelguero](https://x.com/aortizelguero) | Angel Ortiz (profile). Seven years on GTA VI. His thread covers clear skies, sunsets, sunrises and aerial perspective, plus weather. | [The thread](https://x.com/aortizelguero/status/2123839560891175389) (5k likes) · [skies and aerial perspective](https://x.com/aortizelguero/status/2123839563634212950). GitHub [Angelo1211](https://github.com/Angelo1211) has no relevant renderer repo. |
+| [@artmedeiros](https://x.com/artmedeiros) | Arthur Medeiros (profile). Exposure systems, lens flares and bloom for the same game. | [Thread](https://x.com/artmedeiros/status/2123883290600050754) · [exposure](https://x.com/artmedeiros/status/2123883293762306348) · [post effects](https://x.com/artmedeiros/status/2123883298904805665). |
+
+### Research and compression
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@FabriceNEYRET](https://x.com/FabriceNEYRET) | Fabrice Neyret (profile: senior scientist). Co-author of the "Rendering Forest Scenes in Real-Time" and "Volumetric Billboards" papers. Regularly posts about new Shadertoy features. | [Sprite stacking and his earlier forest and billboard papers](https://x.com/FabriceNEYRET/status/2124440240576213275) · [Shadertoy programmable volumes](https://x.com/FabriceNEYRET/status/2115924410800718163) · [home page](http://evasion.imag.fr/~Fabrice.Neyret/). Posts a lot of replies; the original feed is lower volume. |
+| [@richgel999](https://x.com/richgel999) | Richard Geldreich (profile: Binomial, GPU texture interchange). Author of the Basis Universal transcoder family and now BC7 and ASTC encoder maths. Relevant to must-integrate #15 (BC compression on the GPU). | [BC7 maths and the bc7f encoder in basisu v2.5 (claimed)](https://x.com/richgel999/status/2131319534057296193) ([PDF](https://subquantumtech.com/Explain_BC7_Math.pdf)) · [SIMD speed-ups for mip generation, 6×–43× (claimed)](https://x.com/richgel999/status/2131369928338944004). Code: [basis_universal](https://github.com/BinomialLLC/basis_universal) (**Apache-2.0**). Very high volume with a lot of opinion posts. |
+| [@ssh4net](https://x.com/ssh4net) | Vlad Erium (profile: photogrammetry expert, technical director in Tokyo). Posts new arXiv graphics papers with their code links, such as LCQRemesh (code Apache-2.0) and the Neuroll strand-hair paper. | [LCQRemesh](https://x.com/ssh4net/status/2130979084784238779) · [Neuroll: neural strand-based hair simulation](https://x.com/ssh4net/status/2107649802083426329) · [N log² N radiosity](https://x.com/ssh4net/status/2131005546153255291). A paper curator, not an implementer. |
+
+### Characters and hair
+
+We found few substantive hair accounts. Most hair and fur results were VRChat or Blender-asset promotion, or AI-generated showcases, and we skipped them.
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@baitouwuya](https://x.com/baitouwuya) | "BTWY" (profile). Author of **AnyHair**, which converts Tripo, ZBrush or sculpted hair meshes into strands (Blender curves, Unreal groom, Maya XGen export, WebGPU demo). Few posts, mostly in Chinese. Claims 15 s local conversion. The same tool appeared under @ptb_games' post ([x-showcase #41](x-showcase.md)). | [AnyHair post](https://x.com/baitouwuya/status/2130949849562677535) · [repo](https://github.com/baitouwuya/any-hair) (licence "Other"/NOASSERTION: unchecked, read it before reuse) · [live demo](https://baitouwuya.github.io/any-hair/). |
+| [@WrongNebula](https://x.com/WrongNebula) | Handle only ("Gamedev, 3D, AI"). Already in [x-showcase #15](x-showcase.md). Posted TinyNeDO, a 26.8 KB neural physics model running cloth, 96-strand Cosserat hair and jelly at 60 fps in the browser (claimed). **Low** signal lately: the last month of original posts was mostly platform promotion and icon packs. | [TinyNeDO](https://x.com/WrongNebula/status/2129961731015553343) (628 likes). No code link in the post. |
+
+### Also noted, not in the main list
+
+- [@estebanrfp](https://x.com/estebanrfp): Esteban Fuster Pozzi (profile). Author of [webgpu-planetary-world](https://github.com/estebanrfp/webgpu-planetary-world) (**MIT**), a cube-sphere planet with Bruneton atmosphere LUTs, GPU culling and floating origin, with design docs. His X feed is mostly about his P2P database, so we did not verify technique posts there. Worth reading the repo docs.
+- [@Chen_Yi_Ethan](https://x.com/Chen_Yi_Ethan): indie dev with [split radiance cascades in his own engine](https://x.com/Chen_Yi_Ethan/status/2115872599729406409) (366 likes, "no temporal denoising, no ghosting"; claimed). Only five recent posts.
+- [@noztol](https://x.com/noztol): wrote a [D3D12 software rasterizer](https://x.com/noztol/status/2122439191455826220) and claims it beats the alternatives. Low engagement; no code seen.
+- [@OtarieBambelle](https://x.com/OtarieBambelle): [a thread on GTA VI water work](https://x.com/OtarieBambelle/status/2124496639943700541) (2.6k likes). The profile doesn't say who he is, and he has about 23 posts in total.
+- [@iktkg2](https://x.com/iktkg2): [planet generator with plate tectonics](https://x.com/iktkg2/status/2129486141481206010), flow erosion and stratovolcanoes on an icosphere with a cubemap. One post; part of a commercial app.
+- [@wieslawsoltes](https://x.com/wieslawsoltes): very prolific author of Rust and .NET GPU UI frameworks ([ProGPU](https://github.com/wieslawsoltes/ProGPU), [FerroUI](https://github.com/wieslawsoltes/FerroUI), both **MIT**) who claims "nanite-like" 51.4M virtualized triangles and ray tracing on wgpu. The posts are mostly release notes; verify before relying on them.
+- [@_echo000](https://x.com/_echo000): wrote a small Rust RHI ([erhi](https://github.com/echo000/erhi)) because wgpu has no ray tracing pipelines, a useful data point for our wgpu-only decision. Only 26 followers.
+- [@lyleklyne](https://x.com/lyleklyne): ported Takram's cloud and atmosphere work to WebGPU/TSL ([post](https://x.com/lyleklyne/status/2110214959737266563)); the rest of his feed is mostly other work.
+
+### Checked and skipped
+
+- **@XorDev** (42k followers): shader artist, but the last 25 originals were tool promotion, feedback offers and non-rendering posts.
+- **@SMOUSE_CG, @shinyflvres, @Pirat_Nation, @MizoChris, @malexc_ai:** VRChat packs, Blender add-ons or game-news posts with no technique detail.
+- **@Simone_dev_com, @gofelixpy, @screenest_ai** and similar: WebGPU demos made with AI prompts, with no write-up or code.
+- **@jgrebski, @SamGCoder, @vidar_0208, @TheRealEricHu:** already listed above.
