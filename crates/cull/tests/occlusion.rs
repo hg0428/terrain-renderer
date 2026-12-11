@@ -7,10 +7,15 @@
 
 use std::collections::HashSet;
 
-use cull::{Batch, CullFrame, CullItem, CullOcclusion, CullOutput, CullPyramid, CullView, Culler, FrameEntry, HiZ, HiZPyramid, ITEM_CASTS_SHADOWS, mip_chain_len};
+use cull::{
+    Batch, CullFrame, CullItem, CullOcclusion, CullOutput, CullPyramid, CullView, Culler,
+    FrameEntry, HiZ, HiZPyramid, ITEM_CASTS_SHADOWS, mip_chain_len,
+};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use render_core::gpu::*;
-use render_core::graph::{BufferAccess, Graph, GraphDesc, Import, PassContext, PassError, PassOwner, PassRunner};
+use render_core::graph::{
+    BufferAccess, Graph, GraphDesc, Import, PassContext, PassError, PassOwner, PassRunner,
+};
 use render_core::precision::{FrameView, GpuPos, Pose};
 use render_core::{Mode, ShaderLibrary};
 
@@ -65,12 +70,17 @@ fn create_pyramid(device: &Device, width: u32, height: u32, mip0: &[f32]) -> Tex
             mip_levels: mip_chain_len(width, height),
             dimension: TextureDimension::D2,
             format: Format::R32Float,
-            usage: TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_DST | TextureUsage::COPY_SRC,
+            usage: TextureUsage::SAMPLED
+                | TextureUsage::STORAGE
+                | TextureUsage::COPY_DST
+                | TextureUsage::COPY_SRC,
             pool: MemoryPool::BUFFERS,
         })
         .unwrap();
     for (mip, texels) in reduce_pyramid(width, height, mip0).iter().enumerate() {
-        device.write_texture(&texture, mip as u32, bytemuck::cast_slice(texels)).unwrap();
+        device
+            .write_texture(&texture, mip as u32, bytemuck::cast_slice(texels))
+            .unwrap();
     }
     texture
 }
@@ -92,7 +102,14 @@ fn depth_texture(device: &Device, width: u32, height: u32, texels: &[f32]) -> Te
             pool: MemoryPool::BUFFERS,
         })
         .unwrap();
-    let values = device.create_buffer(&BufferDesc { label: "occlusion test depth values", size: (texels.len() * 4) as u64, usage: BufferUsage::STORAGE | BufferUsage::COPY_DST, pool: MemoryPool::BUFFERS }).unwrap();
+    let values = device
+        .create_buffer(&BufferDesc {
+            label: "occlusion test depth values",
+            size: (texels.len() * 4) as u64,
+            usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            pool: MemoryPool::BUFFERS,
+        })
+        .unwrap();
     device.write_buffer(&values, 0, bytemuck::cast_slice(texels));
     let source = format!(
         r#"
@@ -112,8 +129,18 @@ fn fs(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 {{
 }}
 "#
     );
-    let shader = device.create_shader_standalone(&ShaderDesc { label: "occlusion test depth renderer", source: &source }).unwrap();
-    let layout = device.create_binding_layout(&BindingLayoutDesc { label: "occlusion test depth values", entries: &[BindingKind::Storage { read_only: true }] }).unwrap();
+    let shader = device
+        .create_shader_standalone(&ShaderDesc {
+            label: "occlusion test depth renderer",
+            source: &source,
+        })
+        .unwrap();
+    let layout = device
+        .create_binding_layout(&BindingLayoutDesc {
+            label: "occlusion test depth values",
+            entries: &[BindingKind::Storage { read_only: true }],
+        })
+        .unwrap();
     let pipeline = device
         .create_render_pipeline(&RenderPipelineDesc {
             label: "occlusion test depth renderer",
@@ -122,17 +149,36 @@ fn fs(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 {{
             fragment_entry: Some("fs"),
             vertex_buffers: &[],
             targets: &[],
-            depth: Some(DepthState { format: Format::Depth32Float, write: true, compare: Compare::Always }),
-            primitive: Primitive { topology: Topology::TriangleList, cull: Cull::None, front_ccw: true },
+            depth: Some(DepthState {
+                format: Format::Depth32Float,
+                write: true,
+                compare: Compare::Always,
+            }),
+            primitive: Primitive {
+                topology: Topology::TriangleList,
+                cull: Cull::None,
+                front_ccw: true,
+            },
             sets: &[&layout],
             immediate_size: 0,
         })
         .unwrap();
-    let set = device.create_binding_set(&layout, &[Binding::Buffer(&values)]).unwrap();
+    let set = device
+        .create_binding_set(&layout, &[Binding::Buffer(&values)])
+        .unwrap();
     let mut enc = device.encoder("occlusion test depth renderer");
     {
-        let depth_attachment = DepthAttachment { view: depth.view(), load: Load::Clear(0.0), store: true };
-        let mut rp = enc.render_pass(&RenderPassDesc { label: "occlusion test depth", color: &[], depth: Some(depth_attachment), timed: false });
+        let depth_attachment = DepthAttachment {
+            view: depth.view(),
+            load: Load::Clear(0.0),
+            store: true,
+        };
+        let mut rp = enc.render_pass(&RenderPassDesc {
+            label: "occlusion test depth",
+            color: &[],
+            depth: Some(depth_attachment),
+            timed: false,
+        });
         rp.set_pipeline(&pipeline);
         rp.set_binding_set(1, &set);
         rp.draw(0..3, 0..1);
@@ -143,7 +189,12 @@ fn fs(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 {{
 }
 
 fn uniform_depth_sized(device: &Device, width: u32, height: u32, value: f32) -> Texture {
-    depth_texture(device, width, height, &vec![value; (width * height) as usize])
+    depth_texture(
+        device,
+        width,
+        height,
+        &vec![value; (width * height) as usize],
+    )
 }
 
 fn uniform_depth(device: &Device, value: f32) -> Texture {
@@ -151,7 +202,14 @@ fn uniform_depth(device: &Device, value: f32) -> Texture {
 }
 
 /// A depth image with `value` in texels x = x0..x1 and zero (no surface) elsewhere.
-fn x_band_depth_sized(device: &Device, width: u32, height: u32, x0: u32, x1: u32, value: f32) -> Texture {
+fn x_band_depth_sized(
+    device: &Device,
+    width: u32,
+    height: u32,
+    x0: u32,
+    x1: u32,
+    value: f32,
+) -> Texture {
     let mut texels = vec![0.0; (width * height) as usize];
     for y in 0..height {
         for x in x0..x1 {
@@ -205,7 +263,13 @@ fn xyz(v: Vec4) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
 }
 
-fn ratio_extreme_reference(c: Vec3, radius: f32, numerator: Vec4, denominator: Vec4, maximum: bool) -> f32 {
+fn ratio_extreme_reference(
+    c: Vec3,
+    radius: f32,
+    numerator: Vec4,
+    denominator: Vec4,
+    maximum: bool,
+) -> f32 {
     let a = xyz(numerator).dot(c) + numerator.w;
     let d = xyz(denominator).dot(c) + denominator.w;
     let gradient = xyz(numerator) * d - xyz(denominator) * a;
@@ -230,7 +294,14 @@ fn crosses_near_reference(m: Mat4, c: Vec3, radius: f32) -> bool {
     distance <= radius + INFLATE * (c.length() + near.w.abs() / nl)
 }
 
-fn occlusion_reference(m: Mat4, center: Vec3, radius_in: f32, width: u32, height: u32, mips: &[Vec<f32>]) -> bool {
+fn occlusion_reference(
+    m: Mat4,
+    center: Vec3,
+    radius_in: f32,
+    width: u32,
+    height: u32,
+    mips: &[Vec<f32>],
+) -> bool {
     let radius = radius_in + INFLATE * center.length();
     let den = mat_row(m, 3);
     let dc = xyz(den).dot(center) + den.w;
@@ -304,7 +375,15 @@ fn frustum_reference(view: &CullView, center: Vec3, radius: f32) -> bool {
     true
 }
 
-fn reference_test(item: &CullItem, view: &CullView, entry: &FrameEntry, phase1: bool, width: u32, height: u32, mips: &[Vec<f32>]) -> bool {
+fn reference_test(
+    item: &CullItem,
+    view: &CullView,
+    entry: &FrameEntry,
+    phase1: bool,
+    width: u32,
+    height: u32,
+    mips: &[Vec<f32>],
+) -> bool {
     if entry.valid == 0 {
         return false;
     }
@@ -314,9 +393,23 @@ fn reference_test(item: &CullItem, view: &CullView, entry: &FrameEntry, phase1: 
     }
     if phase1 {
         let c = entry.previous.to_render(item.center);
-        occlusion_reference(Mat4::from_cols_array_2d(&view.previous_clip_from_render), c, item.radius, width, height, mips)
+        occlusion_reference(
+            Mat4::from_cols_array_2d(&view.previous_clip_from_render),
+            c,
+            item.radius,
+            width,
+            height,
+            mips,
+        )
     } else {
-        occlusion_reference(Mat4::from_cols_array_2d(&view.clip_from_render), current, item.radius, width, height, mips)
+        occlusion_reference(
+            Mat4::from_cols_array_2d(&view.clip_from_render),
+            current,
+            item.radius,
+            width,
+            height,
+            mips,
+        )
     }
 }
 
@@ -338,7 +431,10 @@ fn reference_two_phase(
     bits: &mut [bool],
     bits_valid: bool,
 ) -> ReferenceSets {
-    let mut out = ReferenceSets { phase1: HashSet::new(), phase2: HashSet::new() };
+    let mut out = ReferenceSets {
+        phase1: HashSet::new(),
+        phase2: HashSet::new(),
+    };
     for (i, item) in items.iter().enumerate() {
         let old = if bits_valid { bits[i] } else { true };
         if old {
@@ -360,7 +456,12 @@ fn reference_two_phase(
 }
 
 fn bit_bytes(items: u32, views: u32) -> u64 {
-    (items as u64 * views as u64).max(1).next_power_of_two().div_ceil(32).max(1) * 4
+    (items as u64 * views as u64)
+        .max(1)
+        .next_power_of_two()
+        .div_ceil(32)
+        .max(1)
+        * 4
 }
 
 struct FrameResult {
@@ -375,7 +476,10 @@ impl FrameResult {
     fn batch_payloads(&self, row: u32, batch: u32) -> HashSet<u32> {
         let a = self.args[(row * self.out.batch_count + batch) as usize];
         let start = (row * self.out.total + self.bases[batch as usize]) as usize;
-        self.visible[start..start + a[1] as usize].iter().copied().collect()
+        self.visible[start..start + a[1] as usize]
+            .iter()
+            .copied()
+            .collect()
     }
 
     fn row_payloads(&self, row: u32) -> HashSet<u32> {
@@ -420,10 +524,28 @@ impl PassRunner for Runner<'_> {
                     None => None,
                 };
                 let enc = ctx.encoder()?;
-                enc.copy_buffer(&args, 0, self.readback.args, 0, args.size().min(self.readback.args.size()));
-                enc.copy_buffer(&visible, 0, self.readback.visible, 0, visible.size().min(self.readback.visible.size()));
+                enc.copy_buffer(
+                    &args,
+                    0,
+                    self.readback.args,
+                    0,
+                    args.size().min(self.readback.args.size()),
+                );
+                enc.copy_buffer(
+                    &visible,
+                    0,
+                    self.readback.visible,
+                    0,
+                    visible.size().min(self.readback.visible.size()),
+                );
                 if let Some(bits) = bits_source {
-                    enc.copy_buffer(&bits, 0, self.readback.bits, 0, bits.size().min(self.readback.bits.size()));
+                    enc.copy_buffer(
+                        &bits,
+                        0,
+                        self.readback.bits,
+                        0,
+                        bits.size().min(self.readback.bits.size()),
+                    );
                 }
                 Ok(())
             }
@@ -450,12 +572,31 @@ impl Harness {
         Self::new_sized(label, mode, items, pyramid_mip0s, WIDTH, HEIGHT)
     }
 
-    fn new_sized(label: &str, mode: Mode, items: Vec<CullItem>, pyramid_mip0s: &[Vec<f32>], width: u32, height: u32) -> Harness {
+    fn new_sized(
+        label: &str,
+        mode: Mode,
+        items: Vec<CullItem>,
+        pyramid_mip0s: &[Vec<f32>],
+        width: u32,
+        height: u32,
+    ) -> Harness {
         Self::new_sized_batches(label, mode, items, pyramid_mip0s, width, height, None)
     }
 
-    fn new_sized_batches(label: &str, mode: Mode, items: Vec<CullItem>, pyramid_mip0s: &[Vec<f32>], width: u32, height: u32, batches: Option<Vec<Batch>>) -> Harness {
-        let device = Device::new(&DeviceDesc { label: label.into(), ..Default::default() }).expect("a GPU");
+    fn new_sized_batches(
+        label: &str,
+        mode: Mode,
+        items: Vec<CullItem>,
+        pyramid_mip0s: &[Vec<f32>],
+        width: u32,
+        height: u32,
+        batches: Option<Vec<Batch>>,
+    ) -> Harness {
+        let device = Device::new(&DeviceDesc {
+            label: label.into(),
+            ..Default::default()
+        })
+        .expect("a GPU");
         let mut shaders = ShaderLibrary::new();
         let culler = Culler::new(&device, &mut shaders, mode).unwrap();
         let hiz = HiZ::new(&device, &mut shaders).unwrap();
@@ -468,28 +609,82 @@ impl Harness {
             })
             .unwrap();
         device.write_buffer(&item_buffer, 0, bytemuck::cast_slice(&items));
-        let batches = batches.unwrap_or_else(|| vec![Batch { index_count: 36, first_index: 0, base_vertex: 0, capacity: items.len() as u32, ..Default::default() }]);
-        let pyramids = pyramid_mip0s.iter().map(|mip0| create_pyramid(&device, width, height, mip0)).collect();
+        let batches = batches.unwrap_or_else(|| {
+            vec![Batch {
+                index_count: 36,
+                first_index: 0,
+                base_vertex: 0,
+                capacity: items.len() as u32,
+                ..Default::default()
+            }]
+        });
+        let pyramids = pyramid_mip0s
+            .iter()
+            .map(|mip0| create_pyramid(&device, width, height, mip0))
+            .collect();
         let graph = Graph::new(&device, GraphDesc::default());
-        Harness { device, culler, hiz, graph, items, item_buffer, batches, pyramids, width, height }
+        Harness {
+            device,
+            culler,
+            hiz,
+            graph,
+            items,
+            item_buffer,
+            batches,
+            pyramids,
+            width,
+            height,
+        }
     }
 
     /// Runs one frame. `depths` is per occlusion participant; `Some` depth is built into that
     /// pyramid by the real HiZ passes once before phase 2 and once after it, mirroring the
     /// production pass order. `None` leaves the pyramid as it was at the frame's start.
-    fn run_frame(&mut self, views: &[CullView], frames: &[FrameEntry], depths: &[Option<&Texture>], pyramid_valid: bool, use_occlusion: bool) -> FrameResult {
-        self.run_frame_count(views, frames, depths, pyramid_valid, use_occlusion, self.items.len() as u32)
+    fn run_frame(
+        &mut self,
+        views: &[CullView],
+        frames: &[FrameEntry],
+        depths: &[Option<&Texture>],
+        pyramid_valid: bool,
+        use_occlusion: bool,
+    ) -> FrameResult {
+        self.run_frame_count(
+            views,
+            frames,
+            depths,
+            pyramid_valid,
+            use_occlusion,
+            self.items.len() as u32,
+        )
     }
 
     /// [`Harness::run_frame`] with only the first `item_count` items live. The backing store is
     /// still the full one, which lets a test grow the item count through one persistent culler.
-    fn run_frame_count(&mut self, views: &[CullView], frames: &[FrameEntry], depths: &[Option<&Texture>], pyramid_valid: bool, use_occlusion: bool, item_count: u32) -> FrameResult {
+    fn run_frame_count(
+        &mut self,
+        views: &[CullView],
+        frames: &[FrameEntry],
+        depths: &[Option<&Texture>],
+        pyramid_valid: bool,
+        use_occlusion: bool,
+        item_count: u32,
+    ) -> FrameResult {
         assert_eq!(depths.len(), self.pyramids.len());
         assert!(item_count as usize <= self.items.len());
         let mut fg = self.graph.begin();
         let items_res = fg.import_buffer(&self.item_buffer, Import::READ);
-        let pyramid_res: Vec<_> = self.pyramids.iter().map(|pyramid| fg.import_texture(pyramid, Import::READ_WRITE)).collect();
-        let cull_pyramids: Vec<_> = pyramid_res.iter().map(|&texture| CullPyramid { texture, valid: pyramid_valid }).collect();
+        let pyramid_res: Vec<_> = self
+            .pyramids
+            .iter()
+            .map(|pyramid| fg.import_texture(pyramid, Import::READ_WRITE))
+            .collect();
+        let cull_pyramids: Vec<_> = pyramid_res
+            .iter()
+            .map(|&texture| CullPyramid {
+                texture,
+                valid: pyramid_valid,
+            })
+            .collect();
         let frame = CullFrame {
             items: items_res,
             item_count,
@@ -498,30 +693,58 @@ impl Harness {
             frame_count: 1,
             batches: &self.batches,
         };
-        let occlusion = CullOcclusion { pyramids: &cull_pyramids };
+        let occlusion = CullOcclusion {
+            pyramids: &cull_pyramids,
+        };
         let out = if use_occlusion {
-            self.culler.build_phase1(&mut fg, |p| PassOwner(0, p), &frame, &occlusion).unwrap()
+            self.culler
+                .build_phase1(&mut fg, |p| PassOwner(0, p), &frame, &occlusion)
+                .unwrap()
         } else {
-            self.culler.build(&mut fg, |p| PassOwner(0, p), &frame).unwrap()
+            self.culler
+                .build(&mut fg, |p| PassOwner(0, p), &frame)
+                .unwrap()
         };
         let (width, height) = (self.width, self.height);
-        let pyramid_info = |texture| HiZPyramid { texture, valid: pyramid_valid, width, height, mip_levels: mip_chain_len(width, height) };
+        let pyramid_info = |texture| HiZPyramid {
+            texture,
+            valid: pyramid_valid,
+            width,
+            height,
+            mip_levels: mip_chain_len(width, height),
+        };
         // Partial pyramids after the phase-1 draws (the draws themselves are the mesh crate's
         // half of the integration; the dependency order is what matters here).
         for (i, depth) in depths.iter().enumerate() {
             if let Some(depth) = depth {
                 let depth_res = fg.import_texture(*depth, Import::READ);
-                self.hiz.declare_build(&mut fg, |p| PassOwner(1, p), depth_res, &pyramid_info(pyramid_res[i])).unwrap();
+                self.hiz
+                    .declare_build(
+                        &mut fg,
+                        |p| PassOwner(1, p),
+                        depth_res,
+                        &pyramid_info(pyramid_res[i]),
+                    )
+                    .unwrap();
             }
         }
         if out.two_phase() {
-            self.culler.build_phase2(&mut fg, |p| PassOwner(0, p)).unwrap();
+            self.culler
+                .build_phase2(&mut fg, |p| PassOwner(0, p))
+                .unwrap();
         }
         // Complete pyramids after the phase-2 draws: next frame's occlusion input.
         for (i, depth) in depths.iter().enumerate() {
             if let Some(depth) = depth {
                 let depth_res = fg.import_texture(*depth, Import::READ);
-                self.hiz.declare_build(&mut fg, |p| PassOwner(1, p), depth_res, &pyramid_info(pyramid_res[i])).unwrap();
+                self.hiz
+                    .declare_build(
+                        &mut fg,
+                        |p| PassOwner(1, p),
+                        depth_res,
+                        &pyramid_info(pyramid_res[i]),
+                    )
+                    .unwrap();
             }
         }
 
@@ -567,15 +790,44 @@ impl Harness {
             copy = copy.buffer(bits, BufferAccess::CopySrc);
         }
         copy.finish().unwrap();
-        let readback = Readback { out, args: &args_readback, visible: &visible_readback, bits: &bits_readback };
-        let (submission, _) = fg.execute(&Runner { culler: &self.culler, hiz: &self.hiz, readback: &readback }).unwrap();
+        let readback = Readback {
+            out,
+            args: &args_readback,
+            visible: &visible_readback,
+            bits: &bits_readback,
+        };
+        let (submission, _) = fg
+            .execute(&Runner {
+                culler: &self.culler,
+                hiz: &self.hiz,
+                readback: &readback,
+            })
+            .unwrap();
         if let Some(submission) = submission {
             self.device.wait(&submission).unwrap();
         }
         assert_eq!(self.device.take_errors(), Vec::<String>::new());
-        let args: Vec<[u32; 5]> = bytemuck::cast_slice(&self.device.read_buffer(&args_readback, 0, args_readback.size()).unwrap()).to_vec();
-        let visible: Vec<u32> = bytemuck::cast_slice(&self.device.read_buffer(&visible_readback, 0, visible_readback.size()).unwrap()).to_vec();
-        let bits: Vec<u32> = bytemuck::cast_slice(&self.device.read_buffer(&bits_readback, 0, bits_readback.size()).unwrap()).to_vec();
+        let args: Vec<[u32; 5]> = bytemuck::cast_slice(
+            &self
+                .device
+                .read_buffer(&args_readback, 0, args_readback.size())
+                .unwrap(),
+        )
+        .to_vec();
+        let visible: Vec<u32> = bytemuck::cast_slice(
+            &self
+                .device
+                .read_buffer(&visible_readback, 0, visible_readback.size())
+                .unwrap(),
+        )
+        .to_vec();
+        let bits: Vec<u32> = bytemuck::cast_slice(
+            &self
+                .device
+                .read_buffer(&bits_readback, 0, bits_readback.size())
+                .unwrap(),
+        )
+        .to_vec();
         let mut base = 0;
         let bases = self
             .batches
@@ -586,7 +838,13 @@ impl Harness {
                 here
             })
             .collect();
-        FrameResult { out, args, visible, bits, bases }
+        FrameResult {
+            out,
+            args,
+            visible,
+            bits,
+            bases,
+        }
     }
 }
 
@@ -596,11 +854,16 @@ fn visibility_bits_persist_and_phase2_retests_newly_visible_items() {
     // point is at 0.9 m (depth ≈0.111), and far objects at 10/20 m (depth ≈0.01/0.005).
     let occluding = vec![0.05; (WIDTH * HEIGHT) as usize];
     let items = vec![
-        item(Vec3::new(0.0, 0.0, -1.0), 0.1, 0),  // visible every frame
+        item(Vec3::new(0.0, 0.0, -1.0), 0.1, 0), // visible every frame
         item(Vec3::new(5.0, 0.0, -10.0), 0.5, 1), // occluded in frame 1, visible in frame 2
         item(Vec3::new(-5.0, 0.0, -20.0), 0.5, 2), // occluded in both frames
     ];
-    let mut harness = Harness::new("cull occlusion persistence", Mode::Realtime, items, &[occluding]);
+    let mut harness = Harness::new(
+        "cull occlusion persistence",
+        Mode::Realtime,
+        items,
+        &[occluding],
+    );
     let depth_occluding = uniform_depth(&harness.device, 0.05);
     // Frame 2 removes the occluder only around item 1's screen position. Item 2's band stays
     // occluding, so the two persistent bits must diverge in phase 2.
@@ -619,11 +882,23 @@ fn visibility_bits_persist_and_phase2_retests_newly_visible_items() {
     assert_eq!(first.bit(2, 0, 3), 0);
 
     let second = harness.run_frame(&views, &frames, &[Some(&depth_selective)], true, true);
-    assert_eq!(second.row_payloads(0), HashSet::from([0]), "the previously occluded item must be skipped in phase 1");
-    assert_eq!(second.row_payloads(1), HashSet::from([1]), "phase 2 must retest and draw the newly visible item");
+    assert_eq!(
+        second.row_payloads(0),
+        HashSet::from([0]),
+        "the previously occluded item must be skipped in phase 1"
+    );
+    assert_eq!(
+        second.row_payloads(1),
+        HashSet::from([1]),
+        "phase 2 must retest and draw the newly visible item"
+    );
     assert_eq!(second.bit(0, 0, 3), 1);
     assert_eq!(second.bit(1, 0, 3), 1);
-    assert_eq!(second.bit(2, 0, 3), 0, "the still occluded item keeps bit 0");
+    assert_eq!(
+        second.bit(2, 0, 3),
+        0,
+        "the still occluded item keeps bit 0"
+    );
 }
 
 #[test]
@@ -635,14 +910,25 @@ fn camera_rotation_and_frame_motion_use_the_previous_transform_in_phase1() {
     // landing in that band; using either current transform moves the projection outside it.
     let empty = vec![0.0; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
-    let mut harness = Harness::new("cull occlusion reprojection", Mode::Realtime, items, &[empty]);
+    let mut harness = Harness::new(
+        "cull occlusion reprojection",
+        Mode::Realtime,
+        items,
+        &[empty],
+    );
     let depth_band = x_band_depth(&harness.device, 24, 40, 0.05);
     let depth_empty = uniform_depth(&harness.device, 0.0);
     let clip = projection();
 
     let first_views = [occlusion_view(clip, clip)];
     let first_frames = [identity_entry()];
-    let first = harness.run_frame(&first_views, &first_frames, &[Some(&depth_band)], true, true);
+    let first = harness.run_frame(
+        &first_views,
+        &first_frames,
+        &[Some(&depth_band)],
+        true,
+        true,
+    );
     assert_eq!(first.row_payloads(0), HashSet::from([0]));
     assert_eq!(first.bit(0, 0, 1), 1);
 
@@ -654,9 +940,23 @@ fn camera_rotation_and_frame_motion_use_the_previous_transform_in_phase1() {
     let current_frame = FrameView::new(DVec3::ZERO, &current_pose).unwrap();
     let second_frames = [FrameEntry::new(Some(current_frame), Some(previous_frame))];
     let second_views = [occlusion_view(current_clip, clip)];
-    let second = harness.run_frame(&second_views, &second_frames, &[Some(&depth_empty)], true, true);
-    assert_eq!(second.row_payloads(0), HashSet::new(), "correct previous-transform reprojection is inside the occluding band");
-    assert_eq!(second.row_payloads(1), HashSet::from([0]), "the fresh empty pyramid makes the item newly visible in phase 2");
+    let second = harness.run_frame(
+        &second_views,
+        &second_frames,
+        &[Some(&depth_empty)],
+        true,
+        true,
+    );
+    assert_eq!(
+        second.row_payloads(0),
+        HashSet::new(),
+        "correct previous-transform reprojection is inside the occluding band"
+    );
+    assert_eq!(
+        second.row_payloads(1),
+        HashSet::from([0]),
+        "the fresh empty pyramid makes the item newly visible in phase 2"
+    );
     assert_eq!(second.bit(0, 0, 1), 1);
 }
 
@@ -667,14 +967,27 @@ fn spheres_intersecting_the_near_plane_are_never_occluded() {
         item(Vec3::new(0.0, 0.0, -0.11), 0.05, 0), // crosses the 0.1 m near plane
         item(Vec3::new(0.0, 0.0, -10.0), 0.5, 1),  // ordinary occluded control
     ];
-    let mut harness = Harness::new("cull occlusion near plane", Mode::Realtime, items, &[occluding]);
+    let mut harness = Harness::new(
+        "cull occlusion near plane",
+        Mode::Realtime,
+        items,
+        &[occluding],
+    );
     let depth = uniform_depth(&harness.device, 0.9);
     let clip = projection();
     let views = [occlusion_view(clip, clip)];
     let frames = [identity_entry()];
     let result = harness.run_frame(&views, &frames, &[Some(&depth)], true, true);
-    assert_eq!(result.row_payloads(0), HashSet::from([0]), "the near-plane sphere is untestable, hence visible");
-    assert_eq!(result.row_payloads(1), HashSet::new(), "the control remains occluded in both phases");
+    assert_eq!(
+        result.row_payloads(0),
+        HashSet::from([0]),
+        "the near-plane sphere is untestable, hence visible"
+    );
+    assert_eq!(
+        result.row_payloads(1),
+        HashSet::new(),
+        "the control remains occluded in both phases"
+    );
     assert_eq!(result.bit(0, 0, 2), 1);
     assert_eq!(result.bit(1, 0, 2), 0);
 }
@@ -684,7 +997,12 @@ fn each_participant_view_binds_its_own_pyramid() {
     let occluding = vec![0.05; (WIDTH * HEIGHT) as usize];
     let empty = vec![0.0; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
-    let mut harness = Harness::new("cull occlusion multiple views", Mode::Realtime, items, &[occluding, empty]);
+    let mut harness = Harness::new(
+        "cull occlusion multiple views",
+        Mode::Realtime,
+        items,
+        &[occluding, empty],
+    );
     let clip = projection();
     // Deliberately permute the physical cull-view order against the dense participant indices:
     // row 0 is camera view 1/participant 1, row 1 camera view 0/participant 0.
@@ -696,10 +1014,26 @@ fn each_participant_view_binds_its_own_pyramid() {
     // Frame 1 uses static pyramids: participant 0 occludes and ends with bit 0; participant 1
     // is empty and ends with bit 1.
     let first = harness.run_frame(&views, &frames, &[None, None], true, true);
-    assert_eq!(first.row_payloads(0), HashSet::from([0]), "physical row 0 is participant 1's empty pyramid");
-    assert_eq!(first.row_payloads(1), HashSet::new(), "physical row 1 is participant 0's occluding pyramid");
-    assert_eq!(first.row_payloads(2), HashSet::new(), "participant 0 stays occluded in phase 2");
-    assert_eq!(first.row_payloads(3), HashSet::new(), "participant 1 already passed in phase 1");
+    assert_eq!(
+        first.row_payloads(0),
+        HashSet::from([0]),
+        "physical row 0 is participant 1's empty pyramid"
+    );
+    assert_eq!(
+        first.row_payloads(1),
+        HashSet::new(),
+        "physical row 1 is participant 0's occluding pyramid"
+    );
+    assert_eq!(
+        first.row_payloads(2),
+        HashSet::new(),
+        "participant 0 stays occluded in phase 2"
+    );
+    assert_eq!(
+        first.row_payloads(3),
+        HashSet::new(),
+        "participant 1 already passed in phase 1"
+    );
     assert_eq!(first.bit(0, 0, 1), 0);
     assert_eq!(first.bit(0, 1, 1), 1);
 
@@ -709,10 +1043,26 @@ fn each_participant_view_binds_its_own_pyramid() {
     let empty_depth = uniform_depth(&harness.device, 0.0);
     let second = harness.run_frame(&views, &frames, &[Some(&empty_depth), None], true, true);
     assert_eq!(second.row_payloads(0), HashSet::from([0]));
-    assert_eq!(second.row_payloads(1), HashSet::new(), "participant 0's 0 bit skips phase 1");
-    assert_eq!(second.row_payloads(2), HashSet::from([0]), "phase-2 row 2 belongs to participant 0");
-    assert_eq!(second.row_payloads(3), HashSet::new(), "participant 1 already passed in phase 1");
-    assert_eq!(second.bit(0, 0, 1), 1, "participant 0's phase-2 pass sets its bit");
+    assert_eq!(
+        second.row_payloads(1),
+        HashSet::new(),
+        "participant 0's 0 bit skips phase 1"
+    );
+    assert_eq!(
+        second.row_payloads(2),
+        HashSet::from([0]),
+        "phase-2 row 2 belongs to participant 0"
+    );
+    assert_eq!(
+        second.row_payloads(3),
+        HashSet::new(),
+        "participant 1 already passed in phase 1"
+    );
+    assert_eq!(
+        second.bit(0, 0, 1),
+        1,
+        "participant 0's phase-2 pass sets its bit"
+    );
     assert_eq!(second.bit(0, 1, 1), 1);
 }
 
@@ -720,21 +1070,43 @@ fn each_participant_view_binds_its_own_pyramid() {
 fn shadow_views_are_fully_culled_but_never_occluded() {
     let occluding = vec![0.05; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
-    let mut harness = Harness::new("cull occlusion shadow views", Mode::Realtime, items, &[occluding]);
+    let mut harness = Harness::new(
+        "cull occlusion shadow views",
+        Mode::Realtime,
+        items,
+        &[occluding],
+    );
     let clip = projection();
     let views = [occlusion_view(clip, clip), CullView::shadow(0, clip)];
     let frames = [identity_entry()];
     let result = harness.run_frame(&views, &frames, &[None], true, true);
-    assert_eq!(result.row_payloads(0), HashSet::new(), "the camera occludes the item");
-    assert_eq!(result.row_payloads(1), HashSet::from([0]), "the shadow cascade still receives a full frustum cull");
-    assert_eq!(result.row_payloads(2), HashSet::new(), "the camera has the only phase-2 row");
+    assert_eq!(
+        result.row_payloads(0),
+        HashSet::new(),
+        "the camera occludes the item"
+    );
+    assert_eq!(
+        result.row_payloads(1),
+        HashSet::from([0]),
+        "the shadow cascade still receives a full frustum cull"
+    );
+    assert_eq!(
+        result.row_payloads(2),
+        HashSet::new(),
+        "the camera has the only phase-2 row"
+    );
 }
 
 #[test]
 fn invalid_pyramids_fall_back_to_exact_single_phase_culling() {
     let occluding = vec![0.05; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
-    let mut harness = Harness::new("cull occlusion invalid fallback", Mode::Realtime, items.clone(), &[occluding.clone()]);
+    let mut harness = Harness::new(
+        "cull occlusion invalid fallback",
+        Mode::Realtime,
+        items.clone(),
+        &[occluding.clone()],
+    );
     let clip = projection();
     let views = [occlusion_view(clip, clip)];
     let frames = [identity_entry()];
@@ -742,12 +1114,24 @@ fn invalid_pyramids_fall_back_to_exact_single_phase_culling() {
     assert!(!with_invalid.out.two_phase());
     assert_eq!(with_invalid.out.phase2_view_count, 0);
     assert_eq!(with_invalid.out.visibility, None);
-    assert_eq!(with_invalid.row_payloads(0), HashSet::from([0]), "an invalid pyramid must never occlude");
+    assert_eq!(
+        with_invalid.row_payloads(0),
+        HashSet::from([0]),
+        "an invalid pyramid must never occlude"
+    );
 
-    let mut baseline = Harness::new("cull occlusion invalid baseline", Mode::Realtime, items, &[occluding]);
+    let mut baseline = Harness::new(
+        "cull occlusion invalid baseline",
+        Mode::Realtime,
+        items,
+        &[occluding],
+    );
     let baseline_result = baseline.run_frame(&views, &frames, &[None], true, false);
     assert_eq!(baseline_result.args, with_invalid.args);
-    assert_eq!(baseline_result.row_payloads(0), with_invalid.row_payloads(0));
+    assert_eq!(
+        baseline_result.row_payloads(0),
+        with_invalid.row_payloads(0)
+    );
 }
 
 #[test]
@@ -758,15 +1142,34 @@ fn deterministic_mode_disables_occlusion_with_identical_lists() {
     let views = [occlusion_view(clip, clip)];
     let frames = [identity_entry()];
 
-    let mut occluded = Harness::new("cull deterministic occlusion input", Mode::Deterministic, items.clone(), &[occluding.clone()]);
+    let mut occluded = Harness::new(
+        "cull deterministic occlusion input",
+        Mode::Deterministic,
+        items.clone(),
+        &[occluding.clone()],
+    );
     let with_input = occluded.run_frame(&views, &frames, &[None], true, true);
-    assert!(!with_input.out.two_phase(), "deterministic mode must be single-phase");
+    assert!(
+        !with_input.out.two_phase(),
+        "deterministic mode must be single-phase"
+    );
     assert_eq!(with_input.row_payloads(0), HashSet::from([0]));
     let repeated = occluded.run_frame(&views, &frames, &[None], true, true);
-    assert_eq!(with_input.args, repeated.args, "deterministic args repeat with occlusion input");
-    assert_eq!(with_input.visible, repeated.visible, "deterministic lists repeat with occlusion input");
+    assert_eq!(
+        with_input.args, repeated.args,
+        "deterministic args repeat with occlusion input"
+    );
+    assert_eq!(
+        with_input.visible, repeated.visible,
+        "deterministic lists repeat with occlusion input"
+    );
 
-    let mut baseline = Harness::new("cull deterministic baseline", Mode::Deterministic, items, &[occluding]);
+    let mut baseline = Harness::new(
+        "cull deterministic baseline",
+        Mode::Deterministic,
+        items,
+        &[occluding],
+    );
     let without_input = baseline.run_frame(&views, &frames, &[None], true, false);
     assert_eq!(with_input.args, without_input.args);
     assert_eq!(with_input.visible, without_input.visible);
@@ -831,28 +1234,67 @@ fn randomized_odd_pyramid_two_phase_output_matches_the_cpu_reference() {
         let radius = if rng.u64() & 1 == 0 { 0.25 } else { 0.5 };
         items.push(item(Vec3::new(x, y, -z), radius, i));
     }
-    let mut harness = Harness::new_sized("cull occlusion randomized odd", Mode::Realtime, items.clone(), &[initial_image], width, height);
+    let mut harness = Harness::new_sized(
+        "cull occlusion randomized odd",
+        Mode::Realtime,
+        items.clone(),
+        &[initial_image],
+        width,
+        height,
+    );
     let depth1 = depth_texture(&harness.device, width, height, &depth1_image);
     let depth2 = depth_texture(&harness.device, width, height, &depth2_image);
-    let clip = render_core::reversed_infinite_perspective(std::f32::consts::FRAC_PI_2, width as f32 / height as f32, NEAR);
+    let clip = render_core::reversed_infinite_perspective(
+        std::f32::consts::FRAC_PI_2,
+        width as f32 / height as f32,
+        NEAR,
+    );
     let views = [occlusion_view(clip, clip)];
     let frames = [identity_entry()];
     let mut bits = vec![false; items.len()];
 
-    let want1 = reference_two_phase(&items, &views[0], &frames[0], width, height, &initial_mips, &depth1_mips, &mut bits, false);
+    let want1 = reference_two_phase(
+        &items,
+        &views[0],
+        &frames[0],
+        width,
+        height,
+        &initial_mips,
+        &depth1_mips,
+        &mut bits,
+        false,
+    );
     let got1 = harness.run_frame(&views, &frames, &[Some(&depth1)], true, true);
     assert_eq!(got1.row_payloads(0), want1.phase1, "frame 1 phase 1");
     assert_eq!(got1.row_payloads(1), want1.phase2, "frame 1 phase 2");
     for (i, &want) in bits.iter().enumerate() {
-        assert_eq!(got1.bit(i as u32, 0, items.len() as u32) != 0, want, "frame 1 bit {i}");
+        assert_eq!(
+            got1.bit(i as u32, 0, items.len() as u32) != 0,
+            want,
+            "frame 1 bit {i}"
+        );
     }
 
-    let want2 = reference_two_phase(&items, &views[0], &frames[0], width, height, &depth1_mips, &depth2_mips, &mut bits, true);
+    let want2 = reference_two_phase(
+        &items,
+        &views[0],
+        &frames[0],
+        width,
+        height,
+        &depth1_mips,
+        &depth2_mips,
+        &mut bits,
+        true,
+    );
     let got2 = harness.run_frame(&views, &frames, &[Some(&depth2)], true, true);
     assert_eq!(got2.row_payloads(0), want2.phase1, "frame 2 phase 1");
     assert_eq!(got2.row_payloads(1), want2.phase2, "frame 2 phase 2");
     for (i, &want) in bits.iter().enumerate() {
-        assert_eq!(got2.bit(i as u32, 0, items.len() as u32) != 0, want, "frame 2 bit {i}");
+        assert_eq!(
+            got2.bit(i as u32, 0, items.len() as u32) != 0,
+            want,
+            "frame 2 bit {i}"
+        );
     }
     eprintln!(
         "random odd occlusion: frame1 {} + {}, frame2 {} + {} of {} items",
@@ -862,7 +1304,10 @@ fn randomized_odd_pyramid_two_phase_output_matches_the_cpu_reference() {
         want2.phase2.len(),
         items.len()
     );
-    assert!(want1.phase1.len() + want1.phase2.len() > 20, "the randomized scene should draw a meaningful number");
+    assert!(
+        want1.phase1.len() + want1.phase2.len() > 20,
+        "the randomized scene should draw a meaningful number"
+    );
     assert!(want2.phase1.len() + want2.phase2.len() > 20);
 }
 
@@ -876,7 +1321,12 @@ fn growing_past_the_rounded_bit_capacity_invalidates_the_bits_safely() {
     for i in 1..33u32 {
         items.push(item(Vec3::new(0.01 * i as f32, 0.0, -1.0), 0.05, i));
     }
-    let mut harness = Harness::new("cull occlusion bit growth", Mode::Realtime, items, &[occluding]);
+    let mut harness = Harness::new(
+        "cull occlusion bit growth",
+        Mode::Realtime,
+        items,
+        &[occluding],
+    );
     let depth_occluding = uniform_depth(&harness.device, 0.05);
     let depth_empty = uniform_depth(&harness.device, 0.0);
     let clip = projection();
@@ -886,12 +1336,24 @@ fn growing_past_the_rounded_bit_capacity_invalidates_the_bits_safely() {
     let first = harness.run_frame_count(&views, &frames, &[Some(&depth_occluding)], true, true, 32);
     assert_eq!(first.bit(0, 0, 32), 0, "item 0 starts occluded");
     let second = harness.run_frame_count(&views, &frames, &[Some(&depth_empty)], true, true, 32);
-    assert!(!second.row_payloads(0).contains(&0), "with valid bits item 0 is skipped in phase 1");
-    assert!(second.row_payloads(1).contains(&0), "and first appears in phase 2");
+    assert!(
+        !second.row_payloads(0).contains(&0),
+        "with valid bits item 0 is skipped in phase 1"
+    );
+    assert!(
+        second.row_payloads(1).contains(&0),
+        "and first appears in phase 2"
+    );
 
     let third = harness.run_frame_count(&views, &frames, &[Some(&depth_empty)], true, true, 33);
-    assert!(third.row_payloads(0).contains(&0), "the recreated invalid bit buffer treats item 0 as visible in phase 1");
-    assert!(!third.row_payloads(1).contains(&0), "it no longer needs the phase-2 retest");
+    assert!(
+        third.row_payloads(0).contains(&0),
+        "the recreated invalid bit buffer treats item 0 as visible in phase 1"
+    );
+    assert!(
+        !third.row_payloads(1).contains(&0),
+        "it no longer needs the phase-2 retest"
+    );
     let all: HashSet<u32> = (0..33).collect();
     assert_eq!(third.row_payloads(0), all);
     assert_eq!(third.row_payloads(1), HashSet::new());
@@ -908,7 +1370,12 @@ fn projections_outside_the_previous_pyramid_are_untestable_and_visible() {
         item(Vec3::new(-13.0, 0.0, -10.0), 0.5, 0),
         item(Vec3::new(0.0, 0.0, -10.0), 0.5, 1),
     ];
-    let mut harness = Harness::new("cull occlusion outside pyramid", Mode::Realtime, items, &[occluding]);
+    let mut harness = Harness::new(
+        "cull occlusion outside pyramid",
+        Mode::Realtime,
+        items,
+        &[occluding],
+    );
     let depth = uniform_depth(&harness.device, 0.05);
     let rotation = glam::Quat::from_rotation_y(0.4);
     let current_clip = projection() * Mat4::from_quat(rotation.inverse());
@@ -916,9 +1383,19 @@ fn projections_outside_the_previous_pyramid_are_untestable_and_visible() {
     let views = [occlusion_view(current_clip, previous_clip)];
     let frames = [identity_entry()];
     let result = harness.run_frame(&views, &frames, &[Some(&depth)], true, true);
-    assert!(result.row_payloads(0).contains(&0), "outside last frame's pyramid means visible");
-    assert!(!result.row_payloads(0).contains(&1), "the centre control is occluded");
-    assert_eq!(result.row_payloads(1), HashSet::new(), "the control stays occluded in phase 2");
+    assert!(
+        result.row_payloads(0).contains(&0),
+        "outside last frame's pyramid means visible"
+    );
+    assert!(
+        !result.row_payloads(0).contains(&1),
+        "the centre control is occluded"
+    );
+    assert_eq!(
+        result.row_payloads(1),
+        HashSet::new(),
+        "the control stays occluded in phase 2"
+    );
     assert_eq!(result.bit(0, 0, 2), 1);
     assert_eq!(result.bit(1, 0, 2), 0);
 }
@@ -933,10 +1410,27 @@ fn phase2_lists_keep_batch_boundaries_and_slots() {
         item_in_batch(Vec3::new(0.5, 0.0, -1.0), 0.05, 3, 1, 1),
     ];
     let batches = vec![
-        Batch { index_count: 36, capacity: 2, ..Default::default() },
-        Batch { index_count: 42, first_index: 36, capacity: 2, ..Default::default() },
+        Batch {
+            index_count: 36,
+            capacity: 2,
+            ..Default::default()
+        },
+        Batch {
+            index_count: 42,
+            first_index: 36,
+            capacity: 2,
+            ..Default::default()
+        },
     ];
-    let mut harness = Harness::new_sized_batches("cull occlusion batches", Mode::Realtime, items, &[occluding], WIDTH, HEIGHT, Some(batches));
+    let mut harness = Harness::new_sized_batches(
+        "cull occlusion batches",
+        Mode::Realtime,
+        items,
+        &[occluding],
+        WIDTH,
+        HEIGHT,
+        Some(batches),
+    );
     let depth_occluding = uniform_depth(&harness.device, 0.05);
     let depth_empty = uniform_depth(&harness.device, 0.0);
     let clip = projection();
@@ -951,8 +1445,16 @@ fn phase2_lists_keep_batch_boundaries_and_slots() {
     let second = harness.run_frame(&views, &frames, &[Some(&depth_empty)], true, true);
     assert_eq!(second.batch_payloads(0, 0), HashSet::from([1]));
     assert_eq!(second.batch_payloads(0, 1), HashSet::from([3]));
-    assert_eq!(second.batch_payloads(1, 0), HashSet::from([0]), "batch 0's newly visible item is in batch 0's phase-2 list");
-    assert_eq!(second.batch_payloads(1, 1), HashSet::from([2]), "batch 1's newly visible item is in batch 1's phase-2 list");
+    assert_eq!(
+        second.batch_payloads(1, 0),
+        HashSet::from([0]),
+        "batch 0's newly visible item is in batch 0's phase-2 list"
+    );
+    assert_eq!(
+        second.batch_payloads(1, 1),
+        HashSet::from([2]),
+        "batch 1's newly visible item is in batch 1's phase-2 list"
+    );
 }
 
 #[test]
@@ -964,7 +1466,12 @@ fn content_motion_false_rejection_is_corrected_in_phase2() {
     let empty = vec![0.0; (WIDTH * HEIGHT) as usize];
     let mut moving = item(Vec3::new(5.0, 0.0, -10.0), 0.5, 0);
     let items = vec![moving];
-    let mut harness = Harness::new("cull occlusion content motion", Mode::Realtime, items, &[empty]);
+    let mut harness = Harness::new(
+        "cull occlusion content motion",
+        Mode::Realtime,
+        items,
+        &[empty],
+    );
     let depth_band = x_band_depth(&harness.device, 24, 40, 0.05);
     let depth_empty = uniform_depth(&harness.device, 0.0);
     let clip = projection();
@@ -976,10 +1483,20 @@ fn content_motion_false_rejection_is_corrected_in_phase2() {
     assert_eq!(first.bit(0, 0, 1), 1);
 
     moving.center = GpuPos::from_f64(glam::DVec3::new(0.0, 0.0, -10.0)).unwrap();
-    harness.device.write_buffer(&harness.item_buffer, 0, bytemuck::bytes_of(&moving));
+    harness
+        .device
+        .write_buffer(&harness.item_buffer, 0, bytemuck::bytes_of(&moving));
     let second = harness.run_frame(&views, &frames, &[Some(&depth_empty)], true, true);
-    assert_eq!(second.row_payloads(0), HashSet::new(), "the approximate previous position is falsely rejected");
-    assert_eq!(second.row_payloads(1), HashSet::from([0]), "phase 2 corrects the false rejection");
+    assert_eq!(
+        second.row_payloads(0),
+        HashSet::new(),
+        "the approximate previous position is falsely rejected"
+    );
+    assert_eq!(
+        second.row_payloads(1),
+        HashSet::from([0]),
+        "phase 2 corrects the false rejection"
+    );
     assert_eq!(second.bit(0, 0, 1), 1);
 }
 
@@ -987,32 +1504,82 @@ fn content_motion_false_rejection_is_corrected_in_phase2() {
 fn malformed_occlusion_inputs_are_rejected_before_any_pass_is_declared() {
     let empty = vec![0.0; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
-    let mut harness = Harness::new("cull occlusion input validation", Mode::Realtime, items, &[empty]);
+    let mut harness = Harness::new(
+        "cull occlusion input validation",
+        Mode::Realtime,
+        items,
+        &[empty],
+    );
     let clip = projection();
     let frames = [identity_entry(), identity_entry()];
 
     let build_error = |harness: &mut Harness, views: &[CullView], pyramid_count: usize| {
         let mut fg = harness.graph.begin();
         let items_res = fg.import_buffer(&harness.item_buffer, Import::READ);
-        let pyramid_res: Vec<_> = harness.pyramids.iter().map(|pyramid| fg.import_texture(pyramid, Import::READ_WRITE)).collect();
-        let cull_pyramids: Vec<_> = (0..pyramid_count).map(|i| CullPyramid { texture: pyramid_res[i.min(pyramid_res.len() - 1)], valid: true }).collect();
-        let frame = CullFrame { items: items_res, item_count: 1, views, frames: &frames, frame_count: 1, batches: &harness.batches };
-        let occlusion = CullOcclusion { pyramids: &cull_pyramids };
-        harness.culler.build_phase1(&mut fg, |p| PassOwner(0, p), &frame, &occlusion).err().map(|e| e.to_string())
+        let pyramid_res: Vec<_> = harness
+            .pyramids
+            .iter()
+            .map(|pyramid| fg.import_texture(pyramid, Import::READ_WRITE))
+            .collect();
+        let cull_pyramids: Vec<_> = (0..pyramid_count)
+            .map(|i| CullPyramid {
+                texture: pyramid_res[i.min(pyramid_res.len() - 1)],
+                valid: true,
+            })
+            .collect();
+        let frame = CullFrame {
+            items: items_res,
+            item_count: 1,
+            views,
+            frames: &frames,
+            frame_count: 1,
+            batches: &harness.batches,
+        };
+        let occlusion = CullOcclusion {
+            pyramids: &cull_pyramids,
+        };
+        harness
+            .culler
+            .build_phase1(&mut fg, |p| PassOwner(0, p), &frame, &occlusion)
+            .err()
+            .map(|e| e.to_string())
     };
 
     let missing = [CullView::camera(0, clip)];
-    assert!(build_error(&mut harness, &missing, 1).unwrap().contains("no occlusion pyramid"));
-    let duplicate = [CullView::camera(0, clip).with_occlusion(0, clip), CullView::camera(1, clip).with_occlusion(0, clip)];
-    assert!(build_error(&mut harness, &duplicate, 1).unwrap().contains("used by two"));
+    assert!(
+        build_error(&mut harness, &missing, 1)
+            .unwrap()
+            .contains("no occlusion pyramid")
+    );
+    let duplicate = [
+        CullView::camera(0, clip).with_occlusion(0, clip),
+        CullView::camera(1, clip).with_occlusion(0, clip),
+    ];
+    assert!(
+        build_error(&mut harness, &duplicate, 1)
+            .unwrap()
+            .contains("used by two")
+    );
     let out_of_range = [CullView::camera(0, clip).with_occlusion(1, clip)];
-    assert!(build_error(&mut harness, &out_of_range, 1).unwrap().contains("outside"));
+    assert!(
+        build_error(&mut harness, &out_of_range, 1)
+            .unwrap()
+            .contains("outside")
+    );
     let unused = [CullView::camera(0, clip).with_occlusion(0, clip)];
-    assert!(build_error(&mut harness, &unused, 2).unwrap().contains("but only"));
+    assert!(
+        build_error(&mut harness, &unused, 2)
+            .unwrap()
+            .contains("but only")
+    );
     let mut shadow = CullView::shadow(0, clip);
     shadow.hiz = 0;
     let bad_shadow = [shadow];
-    assert!(build_error(&mut harness, &bad_shadow, 1).unwrap().contains("shadow"));
+    assert!(
+        build_error(&mut harness, &bad_shadow, 1)
+            .unwrap()
+            .contains("shadow")
+    );
 }
 
 #[test]
@@ -1022,7 +1589,12 @@ fn a_previously_visible_item_that_becomes_occluded_is_absent_and_ends_bit0() {
     // retested against still-occluding current depth, absent everywhere, final bit 0.
     let empty = vec![0.0; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
-    let mut harness = Harness::new("cull occlusion newly occluded", Mode::Realtime, items, &[empty]);
+    let mut harness = Harness::new(
+        "cull occlusion newly occluded",
+        Mode::Realtime,
+        items,
+        &[empty],
+    );
     let depth = uniform_depth(&harness.device, 0.05);
     let clip = projection();
     let views = [occlusion_view(clip, clip)];
@@ -1033,7 +1605,15 @@ fn a_previously_visible_item_that_becomes_occluded_is_absent_and_ends_bit0() {
     assert_eq!(first.bit(0, 0, 1), 1);
 
     let second = harness.run_frame(&views, &frames, &[Some(&depth)], true, true);
-    assert_eq!(second.row_payloads(0), HashSet::new(), "the set bit only makes the item phase-1 eligible; it is still occluded");
-    assert_eq!(second.row_payloads(1), HashSet::new(), "the current pyramid keeps it occluded in phase 2");
+    assert_eq!(
+        second.row_payloads(0),
+        HashSet::new(),
+        "the set bit only makes the item phase-1 eligible; it is still occluded"
+    );
+    assert_eq!(
+        second.row_payloads(1),
+        HashSet::new(),
+        "the current pyramid keeps it occluded in phase 2"
+    );
     assert_eq!(second.bit(0, 0, 1), 0);
 }

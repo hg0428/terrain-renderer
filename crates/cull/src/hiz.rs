@@ -2,10 +2,13 @@
 //! conservative reversed-Z MIN reduction down to 1×1.
 
 use render_core::gpu::{
-    BindingKind, BindingLayout, BindingLayoutDesc, ComputePipeline, ComputePipelineDesc, Device, Format, SampleKind, StorageAccess, TextureDimension, TextureUsage,
-    TextureViewDesc,
+    BindingKind, BindingLayout, BindingLayoutDesc, ComputePipeline, ComputePipelineDesc, Device,
+    Format, SampleKind, StorageAccess, TextureDimension, TextureUsage, TextureViewDesc,
 };
-use render_core::graph::{FrameGraph, PassBinding, PassContext, PassOwner, PersistentKey, Scope, TextureAccess, TextureInfo, TextureRes, TextureViewRes};
+use render_core::graph::{
+    FrameGraph, PassBinding, PassContext, PassOwner, PersistentKey, Scope, TextureAccess,
+    TextureInfo, TextureRes, TextureViewRes,
+};
 use render_core::shaders::compose::Link;
 use render_core::{FeatureError, ShaderLibrary};
 
@@ -68,8 +71,14 @@ impl From<TextureViewRes> for HiZDepth {
 
 #[derive(Clone, Copy, Debug)]
 enum BuildPass {
-    Fill { depth: HiZDepth, dst: TextureViewRes },
-    Reduce { src: TextureViewRes, dst: TextureViewRes },
+    Fill {
+        depth: HiZDepth,
+        dst: TextureViewRes,
+    },
+    Reduce {
+        src: TextureViewRes,
+        dst: TextureViewRes,
+    },
 }
 
 #[derive(Debug)]
@@ -94,20 +103,51 @@ impl HiZ {
     pub fn new(device: &Device, shaders: &mut ShaderLibrary) -> Result<HiZ, FeatureError> {
         shaders.add("cull::hiz", crate::HIZ_WGSL);
         let shader = shaders.shader(device, "cull hi-z", &Link::new("cull::hiz"))?;
-        let storage = BindingKind::StorageTexture { format: Format::R32Float, access: StorageAccess::WriteOnly, dimension: TextureDimension::D2 };
+        let storage = BindingKind::StorageTexture {
+            format: Format::R32Float,
+            access: StorageAccess::WriteOnly,
+            dimension: TextureDimension::D2,
+        };
         let fill_layout = device.create_binding_layout(&BindingLayoutDesc {
             label: "hiz mip 0",
-            entries: &[BindingKind::Texture { sample: SampleKind::Depth, dimension: TextureDimension::D2 }, storage],
+            entries: &[
+                BindingKind::Texture {
+                    sample: SampleKind::Depth,
+                    dimension: TextureDimension::D2,
+                },
+                storage,
+            ],
         })?;
         let reduce_layout = device.create_binding_layout(&BindingLayoutDesc {
             label: "hiz reduce",
-            entries: &[BindingKind::Texture { sample: SampleKind::Float { filterable: false }, dimension: TextureDimension::D2 }, storage],
+            entries: &[
+                BindingKind::Texture {
+                    sample: SampleKind::Float { filterable: false },
+                    dimension: TextureDimension::D2,
+                },
+                storage,
+            ],
         })?;
         let make = |label: &'static str, entry: &'static str, layout: &BindingLayout| {
-            device.create_compute_pipeline(&ComputePipelineDesc { label, shader: &shader, entry, sets: &[layout], immediate_size: 0 })
+            device.create_compute_pipeline(&ComputePipelineDesc {
+                label,
+                shader: &shader,
+                entry,
+                sets: &[layout],
+                immediate_size: 0,
+            })
         };
         Ok(HiZ {
-            pipelines: Pipelines { fill: (fill_layout.clone(), make("hiz mip 0", "fill", &fill_layout)?), reduce: (reduce_layout.clone(), make("hiz reduce", "reduce", &reduce_layout)?) },
+            pipelines: Pipelines {
+                fill: (
+                    fill_layout.clone(),
+                    make("hiz mip 0", "fill", &fill_layout)?,
+                ),
+                reduce: (
+                    reduce_layout.clone(),
+                    make("hiz reduce", "reduce", &reduce_layout)?,
+                ),
+            },
             frame: 0,
             passes: Vec::new(),
             next_pass: 0,
@@ -119,15 +159,28 @@ impl HiZ {
     /// The texture is `R32Float` with a full mip chain. Its usages are sampled and storage for
     /// the build and culling passes, plus copy-source so tests and diagnostics can read it back.
     /// A change in size or mip count recreates it through the graph and reports `valid == false`.
-    pub fn pyramid(graph: &mut FrameGraph, view_slot: u32, width: u32, height: u32) -> Result<HiZPyramid, FeatureError> {
+    pub fn pyramid(
+        graph: &mut FrameGraph,
+        view_slot: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<HiZPyramid, FeatureError> {
         if width == 0 || height == 0 {
-            return Err(format!("hiz: a pyramid needs a non-zero size, got {width}×{height}").into());
+            return Err(
+                format!("hiz: a pyramid needs a non-zero size, got {width}×{height}").into(),
+            );
         }
         let info = TextureInfo::d2("cull hi-z pyramid", width, height, Format::R32Float)
             .with_full_mips()
             .with_usage(TextureUsage::SAMPLED | TextureUsage::STORAGE | TextureUsage::COPY_SRC);
         let persistent = graph.persistent_texture(HIZ_KEY, Scope::View(view_slot), info);
-        Ok(HiZPyramid { texture: persistent.res, valid: persistent.valid, width, height, mip_levels: info.mip_levels })
+        Ok(HiZPyramid {
+            texture: persistent.res,
+            valid: persistent.valid,
+            width,
+            height,
+            mip_levels: info.mip_levels,
+        })
     }
 
     /// Declares one build of `pyramid` from `depth`: mip-0 fill followed by one reduction pass
@@ -154,8 +207,14 @@ impl HiZ {
             self.next_pass = 0;
         }
         let base = self.next_pass;
-        if pyramid.mip_levels == 0 || pyramid.mip_levels != mip_chain_len(pyramid.width, pyramid.height) {
-            return Err(format!("hiz: {} mip levels for a {}×{} pyramid", pyramid.mip_levels, pyramid.width, pyramid.height).into());
+        if pyramid.mip_levels == 0
+            || pyramid.mip_levels != mip_chain_len(pyramid.width, pyramid.height)
+        {
+            return Err(format!(
+                "hiz: {} mip levels for a {}×{} pyramid",
+                pyramid.mip_levels, pyramid.width, pyramid.height
+            )
+            .into());
         }
         let depth = depth.into();
         let mip0 = graph.view(pyramid.texture, TextureViewDesc::mip(0));
@@ -164,10 +223,14 @@ impl HiZ {
             HiZDepth::Texture(texture) => fill.sample(texture),
             HiZDepth::View(view) => fill.sample_view(view),
         };
-        fill.texture_view(mip0, TextureAccess::StorageWrite).finish()?;
+        fill.texture_view(mip0, TextureAccess::StorageWrite)
+            .finish()?;
         self.passes.push(BuildPass::Fill { depth, dst: mip0 });
         for mip in 1..pyramid.mip_levels {
-            let src = graph.view(pyramid.texture, TextureViewDesc::mips(TextureDimension::D2, mip - 1, 1));
+            let src = graph.view(
+                pyramid.texture,
+                TextureViewDesc::mips(TextureDimension::D2, mip - 1, 1),
+            );
             let dst = graph.view(pyramid.texture, TextureViewDesc::mip(mip));
             graph
                 .compute_pass("hiz reduce", owner(base + mip))
@@ -177,7 +240,10 @@ impl HiZ {
             self.passes.push(BuildPass::Reduce { src, dst });
         }
         self.next_pass += pyramid.mip_levels;
-        Ok(HiZBuild { first_pass: base, pass_count: pyramid.mip_levels })
+        Ok(HiZBuild {
+            first_pass: base,
+            pass_count: pyramid.mip_levels,
+        })
     }
 
     /// Records pass `pass` of a build declared this frame.
@@ -192,7 +258,10 @@ impl HiZ {
                     HiZDepth::Texture(texture) => PassBinding::SampledTexture(texture),
                     HiZDepth::View(view) => PassBinding::SampledView(view),
                 };
-                let set = ctx.binding_set(&self.pipelines.fill.0, [depth, PassBinding::StorageView(dst)])?;
+                let set = ctx.binding_set(
+                    &self.pipelines.fill.0,
+                    [depth, PassBinding::StorageView(dst)],
+                )?;
                 let cp = ctx.compute()?;
                 cp.set_pipeline(&self.pipelines.fill.1);
                 cp.set_binding_set(1, &set);
@@ -200,7 +269,10 @@ impl HiZ {
             }
             BuildPass::Reduce { src, dst } => {
                 let size = ctx.view(dst)?.size();
-                let set = ctx.binding_set(&self.pipelines.reduce.0, [PassBinding::SampledView(src), PassBinding::StorageView(dst)])?;
+                let set = ctx.binding_set(
+                    &self.pipelines.reduce.0,
+                    [PassBinding::SampledView(src), PassBinding::StorageView(dst)],
+                )?;
                 let cp = ctx.compute()?;
                 cp.set_pipeline(&self.pipelines.reduce.1);
                 cp.set_binding_set(1, &set);

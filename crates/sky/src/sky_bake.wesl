@@ -23,7 +23,10 @@ import lighting::lights::{
     LIGHT_TRANSMITTED, NO_ATMOSPHERE, atmospheres, light_range, light_ranges, light_records,
     multiscattering_luts, transmittance_luts,
 };
-import sky::map::{aerial_distance, aerial_path_max, aerial_range, encode_sky_light, lut_direction, lut_zenith_azimuth};
+import sky::map::{
+    AERIAL_HORIZON_BOOST, AERIAL_HORIZON_WIDTH, aerial_distance, aerial_path_max, aerial_range,
+    encode_sky_light, horizon_screen_y, lut_direction, lut_zenith_azimuth, unwarp_volume_y,
+};
 
 struct BakeParams {
     view_count: u32,
@@ -131,7 +134,12 @@ fn aerial(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let atm = atmospheres.params[av.atmosphere];
-    let uv = (vec2f(id.xy) + 0.5) / vec2f(size);
+    let texel_uv = (vec2f(id.xy) + 0.5) / vec2f(size);
+    let horizon = horizon_screen_y(view, av.r, av.up, atm.bottom_radius);
+    let uv = vec2f(
+        texel_uv.x,
+        unwarp_volume_y(texel_uv.y, horizon, AERIAL_HORIZON_WIDTH, AERIAL_HORIZON_BOOST),
+    );
     let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let dir = pixel_direction(view, ndc);
     let range = aerial_range(av.r, atm.bottom_radius, atm.top_radius);

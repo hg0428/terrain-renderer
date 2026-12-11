@@ -4,9 +4,12 @@
 //! with MAX instead of MIN, and dropping the odd edge row or column from the edge footprints.
 
 use cull::{HiZ, HiZDepth, HiZPyramid, mip_chain_len};
-use render_core::gpu::*;
-use render_core::graph::{BufferAccess, Graph, GraphDesc, Import, PassContext, PassError, PassOwner, PassRunner, TextureAccess};
 use render_core::ShaderLibrary;
+use render_core::gpu::*;
+use render_core::graph::{
+    BufferAccess, Graph, GraphDesc, Import, PassContext, PassError, PassOwner, PassRunner,
+    TextureAccess,
+};
 
 fn mip_size(width: u32, height: u32, mip: u32) -> (u32, u32) {
     ((width >> mip).max(1), (height >> mip).max(1))
@@ -58,7 +61,14 @@ fn depth_texture(device: &Device, width: u32, height: u32, texels: &[f32]) -> Te
             pool: MemoryPool::BUFFERS,
         })
         .unwrap();
-    let values = device.create_buffer(&BufferDesc { label: "hiz test depth values", size: (texels.len() * 4) as u64, usage: BufferUsage::STORAGE | BufferUsage::COPY_DST, pool: MemoryPool::BUFFERS }).unwrap();
+    let values = device
+        .create_buffer(&BufferDesc {
+            label: "hiz test depth values",
+            size: (texels.len() * 4) as u64,
+            usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
+            pool: MemoryPool::BUFFERS,
+        })
+        .unwrap();
     device.write_buffer(&values, 0, bytemuck::cast_slice(texels));
     let source = format!(
         r#"
@@ -78,8 +88,18 @@ fn fs(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 {{
 }}
 "#
     );
-    let shader = device.create_shader_standalone(&ShaderDesc { label: "hiz test depth renderer", source: &source }).unwrap();
-    let layout = device.create_binding_layout(&BindingLayoutDesc { label: "hiz test depth values", entries: &[BindingKind::Storage { read_only: true }] }).unwrap();
+    let shader = device
+        .create_shader_standalone(&ShaderDesc {
+            label: "hiz test depth renderer",
+            source: &source,
+        })
+        .unwrap();
+    let layout = device
+        .create_binding_layout(&BindingLayoutDesc {
+            label: "hiz test depth values",
+            entries: &[BindingKind::Storage { read_only: true }],
+        })
+        .unwrap();
     let pipeline = device
         .create_render_pipeline(&RenderPipelineDesc {
             label: "hiz test depth renderer",
@@ -88,17 +108,36 @@ fn fs(@builtin(position) at: vec4f) -> @builtin(frag_depth) f32 {{
             fragment_entry: Some("fs"),
             vertex_buffers: &[],
             targets: &[],
-            depth: Some(DepthState { format: Format::Depth32Float, write: true, compare: Compare::Always }),
-            primitive: Primitive { topology: Topology::TriangleList, cull: Cull::None, front_ccw: true },
+            depth: Some(DepthState {
+                format: Format::Depth32Float,
+                write: true,
+                compare: Compare::Always,
+            }),
+            primitive: Primitive {
+                topology: Topology::TriangleList,
+                cull: Cull::None,
+                front_ccw: true,
+            },
             sets: &[&layout],
             immediate_size: 0,
         })
         .unwrap();
-    let set = device.create_binding_set(&layout, &[Binding::Buffer(&values)]).unwrap();
+    let set = device
+        .create_binding_set(&layout, &[Binding::Buffer(&values)])
+        .unwrap();
     let mut enc = device.encoder("hiz test depth renderer");
     {
-        let depth_attachment = DepthAttachment { view: depth.view(), load: Load::Clear(0.0), store: true };
-        let mut rp = enc.render_pass(&RenderPassDesc { label: "hiz test depth", color: &[], depth: Some(depth_attachment), timed: false });
+        let depth_attachment = DepthAttachment {
+            view: depth.view(),
+            load: Load::Clear(0.0),
+            store: true,
+        };
+        let mut rp = enc.render_pass(&RenderPassDesc {
+            label: "hiz test depth",
+            color: &[],
+            depth: Some(depth_attachment),
+            timed: false,
+        });
         rp.set_pipeline(&pipeline);
         rp.set_binding_set(1, &set);
         rp.draw(0..3, 0..1);
@@ -145,13 +184,26 @@ impl PassRunner for Runner<'_> {
 }
 
 /// Builds a pyramid through the real graph passes and reads every mip back tightly packed.
-fn build_pyramid(device: &Device, width: u32, height: u32, texels: &[f32], depth_as_view: bool) -> Vec<Vec<f32>> {
+fn build_pyramid(
+    device: &Device,
+    width: u32,
+    height: u32,
+    texels: &[f32],
+    depth_as_view: bool,
+) -> Vec<Vec<f32>> {
     let depth = depth_texture(device, width, height, texels);
     let levels = mip_chain_len(width, height);
     let physical: Vec<Buffer> = (0..levels)
         .map(|mip| {
             let (w, h) = mip_size(width, height, mip);
-            device.create_buffer(&BufferDesc { label: "hiz mip readback", size: copy_bytes(w, h), usage: BufferUsage::COPY_DST | BufferUsage::COPY_SRC, pool: MemoryPool::BUFFERS }).unwrap()
+            device
+                .create_buffer(&BufferDesc {
+                    label: "hiz mip readback",
+                    size: copy_bytes(w, h),
+                    usage: BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+                    pool: MemoryPool::BUFFERS,
+                })
+                .unwrap()
         })
         .collect();
     let mut shaders = ShaderLibrary::new();
@@ -159,20 +211,36 @@ fn build_pyramid(device: &Device, width: u32, height: u32, texels: &[f32], depth
     let mut graph = Graph::new(device, GraphDesc::default());
     let mut fg = graph.begin();
     let depth_res = fg.import_texture(&depth, Import::READ);
-    let depth_input = if depth_as_view { HiZDepth::View(fg.view(depth_res, TextureViewDesc::mip(0))) } else { HiZDepth::Texture(depth_res) };
+    let depth_input = if depth_as_view {
+        HiZDepth::View(fg.view(depth_res, TextureViewDesc::mip(0)))
+    } else {
+        HiZDepth::Texture(depth_res)
+    };
     let pyramid = HiZ::pyramid(&mut fg, 0, width, height).unwrap();
-    hiz.declare_build(&mut fg, |p| PassOwner(0, p), depth_input, &pyramid).unwrap();
+    hiz.declare_build(&mut fg, |p| PassOwner(0, p), depth_input, &pyramid)
+        .unwrap();
     let mut copy_res = Vec::new();
     for buffer in &physical {
         copy_res.push(fg.import_buffer(buffer, Import::TARGET));
     }
-    let mut copy_pass = fg.transfer_pass("hiz readback", PassOwner(1, 0)).texture(pyramid.texture, TextureAccess::CopySrc);
+    let mut copy_pass = fg
+        .transfer_pass("hiz readback", PassOwner(1, 0))
+        .texture(pyramid.texture, TextureAccess::CopySrc);
     for &res in &copy_res {
         copy_pass = copy_pass.buffer(res, BufferAccess::CopyDst);
     }
     copy_pass.finish().unwrap();
-    let copies = Copies { pyramid, buffers: copy_res, physical };
-    let (submission, _) = fg.execute(&Runner { hiz: &hiz, copies: &copies }).unwrap();
+    let copies = Copies {
+        pyramid,
+        buffers: copy_res,
+        physical,
+    };
+    let (submission, _) = fg
+        .execute(&Runner {
+            hiz: &hiz,
+            copies: &copies,
+        })
+        .unwrap();
     if let Some(submission) = submission {
         device.wait(&submission).unwrap();
     }
@@ -214,14 +282,25 @@ fn assert_bits_equal(width: u32, height: u32, got: &[Vec<f32>], want: &[Vec<f32>
         assert_eq!(got[mip].len(), (w * h) as usize, "mip {mip} length");
         assert_eq!(got[mip].len(), want[mip].len(), "mip {mip} length");
         for (i, (&g, &e)) in got[mip].iter().zip(&want[mip]).enumerate() {
-            assert_eq!(g.to_bits(), e.to_bits(), "mip {mip} texel {} ({}, {})", i, i as u32 % w, i as u32 / w);
+            assert_eq!(
+                g.to_bits(),
+                e.to_bits(),
+                "mip {mip} texel {} ({}, {})",
+                i,
+                i as u32 % w,
+                i as u32 / w
+            );
         }
     }
 }
 
 #[test]
 fn odd_sized_pyramid_matches_the_conservative_cpu_reduction() {
-    let device = Device::new(&DeviceDesc { label: "cull hiz test".into(), ..Default::default() }).expect("a GPU");
+    let device = Device::new(&DeviceDesc {
+        label: "cull hiz test".into(),
+        ..Default::default()
+    })
+    .expect("a GPU");
     let (width, height) = (127, 113);
     let mut rng = Rng(17);
     let mut texels: Vec<f32> = (0..width * height).map(|_| rng.f32()).collect();
@@ -240,7 +319,11 @@ fn odd_sized_pyramid_matches_the_conservative_cpu_reduction() {
 
 #[test]
 fn randomized_odd_pyramid_matches_bit_for_bit() {
-    let device = Device::new(&DeviceDesc { label: "cull hiz random test".into(), ..Default::default() }).expect("a GPU");
+    let device = Device::new(&DeviceDesc {
+        label: "cull hiz random test".into(),
+        ..Default::default()
+    })
+    .expect("a GPU");
     let (width, height) = (127, 113);
     let mut rng = Rng(23);
     let texels: Vec<f32> = (0..width * height).map(|_| rng.f32()).collect();
@@ -251,21 +334,39 @@ fn randomized_odd_pyramid_matches_bit_for_bit() {
 
 #[test]
 fn persistent_pyramid_validity_tracks_writes_and_resize() {
-    let device = Device::new(&DeviceDesc { label: "cull hiz persistent test".into(), ..Default::default() }).expect("a GPU");
+    let device = Device::new(&DeviceDesc {
+        label: "cull hiz persistent test".into(),
+        ..Default::default()
+    })
+    .expect("a GPU");
     let depth64 = depth_texture(&device, 64, 64, &vec![0.5; 64 * 64]);
     let depth65 = depth_texture(&device, 65, 64, &vec![0.5; 65 * 64]);
     let mut shaders = ShaderLibrary::new();
     let mut hiz = HiZ::new(&device, &mut shaders).unwrap();
     let mut graph = Graph::new(&device, GraphDesc::default());
 
-    for (width, depth, want_valid) in [(64, &depth64, false), (64, &depth64, true), (65, &depth65, false)] {
+    for (width, depth, want_valid) in [
+        (64, &depth64, false),
+        (64, &depth64, true),
+        (65, &depth65, false),
+    ] {
         let mut fg = graph.begin();
         let depth_res = fg.import_texture(depth, Import::READ);
         let pyramid = HiZ::pyramid(&mut fg, 0, width, 64).unwrap();
         assert_eq!(pyramid.valid, want_valid, "{width}×64 validity");
-        hiz.declare_build(&mut fg, |p| PassOwner(0, p), depth_res, &pyramid).unwrap();
-        let copies = Copies { pyramid, buffers: Vec::new(), physical: Vec::new() };
-        let (submission, _) = fg.execute(&Runner { hiz: &hiz, copies: &copies }).unwrap();
+        hiz.declare_build(&mut fg, |p| PassOwner(0, p), depth_res, &pyramid)
+            .unwrap();
+        let copies = Copies {
+            pyramid,
+            buffers: Vec::new(),
+            physical: Vec::new(),
+        };
+        let (submission, _) = fg
+            .execute(&Runner {
+                hiz: &hiz,
+                copies: &copies,
+            })
+            .unwrap();
         if let Some(submission) = submission {
             device.wait(&submission).unwrap();
         }

@@ -11,6 +11,7 @@
 // around a pixel's distance.
 
 import shaders::atmosphere::{Atmosphere, ATM_PI, ATM_TAU, dir_to_zenith_azimuth, ray_intersects_ground, ray_segment, unit_to_sub_uvs, sub_uvs_to_unit, zenith_azimuth_to_dir};
+import render_core::view::views;
 
 // Horizontal axes of a planet-up frame: [0] is +x, [1] is +z, and `up` is +y.
 fn horizontal_axes(up: vec3f) -> array<vec3f, 2> {
@@ -117,6 +118,70 @@ fn aerial_range(r: f32, bottom: f32, top: f32) -> AerialRange {
         return AerialRange(thickness * 4.0, first);
     }
     return AerialRange(max(r - bottom, thickness) * 2.0, first);
+}
+
+const AERIAL_HORIZON_WIDTH: f32 = 0.15;
+const AERIAL_HORIZON_BOOST: f32 = 2.5;
+
+// Piecewise-linear vertical warp of the screen-space aerial volume. Texture rows are uniform in
+// the warped coordinate; inside a band of half-width `width` around the horizon they cover
+// `boost` times less screen angle than rows outside it. The total warped length is normalised to
+// [0, 1], so rows outside are correspondingly coarser rather than lost.
+fn warp_volume_y(v: f32, horizon: f32, width: f32, boost: f32) -> f32 {
+    if width <= 0.0 || boost <= 1.0 || horizon < width || horizon > 1.0 - width {
+        return v;
+    }
+    let a = horizon - width;
+    let b = horizon + width;
+    let outer = (1.0 - 2.0 * width * boost) / (1.0 - 2.0 * width);
+    if v < a {
+        return outer * v;
+    }
+    if v < b {
+        return outer * a + boost * (v - a);
+    }
+    return outer * a + 2.0 * width * boost + outer * (v - b);
+}
+
+fn unwarp_volume_y(t: f32, horizon: f32, width: f32, boost: f32) -> f32 {
+    if width <= 0.0 || boost <= 1.0 || horizon < width || horizon > 1.0 - width {
+        return t;
+    }
+    let a = horizon - width;
+    let b = horizon + width;
+    let outer = (1.0 - 2.0 * width * boost) / (1.0 - 2.0 * width);
+    let ta = outer * a;
+    let tb = ta + 2.0 * width * boost;
+    if t < ta {
+        return t / outer;
+    }
+    if t < tb {
+        return a + (t - ta) / boost;
+    }
+    return b + (t - tb) / outer;
+}
+
+// Vertical screen coordinate of the nearest point on the analytic ground horizon. The horizon
+// direction is placed at infinity in the forward/up plane; roll and off-centre horizons still
+// produce a valid warp centre, and if the horizon is outside the useful band the warp disables
+// itself through the endpoint tests above.
+fn horizon_screen_y(view: u32, r: f32, up: vec3f, bottom: f32) -> f32 {
+    let centre_ray = views[view].render_from_clip * vec4f(0.0, 0.0, 1.0, 1.0);
+    let forward = normalize(centre_ray.xyz);
+    let fu = dot(forward, up);
+    let horizontal = forward - up * fu;
+    if dot(horizontal, horizontal) < 1e-8 {
+        return 0.5;
+    }
+    let side = normalize(horizontal);
+    let ratio = min(bottom / max(r, bottom), 1.0);
+    let mu = -sqrt(max(1.0 - ratio * ratio, 0.0));
+    let horizon_dir = up * mu + side * sqrt(max(1.0 - mu * mu, 0.0));
+    let clip = views[view].clip_from_render * vec4f(horizon_dir, 0.0);
+    if abs(clip.w) < 1e-6 {
+        return 0.5;
+    }
+    return 0.5 - 0.5 * clip.y / clip.w;
 }
 
 // Per-ray far distance for the aerial slices. Ground-hit rays use their ground distance, which

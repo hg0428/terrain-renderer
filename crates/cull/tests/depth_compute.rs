@@ -6,7 +6,11 @@ use render_core::gpu::*;
 
 #[test]
 fn depth_texture_loads_in_compute() {
-    let device = Device::new(&DeviceDesc { label: "cull depth-in-compute".into(), ..Default::default() }).expect("a GPU");
+    let device = Device::new(&DeviceDesc {
+        label: "cull depth-in-compute".into(),
+        ..Default::default()
+    })
+    .expect("a GPU");
     let depth = device
         .create_texture(&TextureDesc {
             label: "depth input",
@@ -47,8 +51,16 @@ fn fs() -> @builtin(frag_depth) f32 {
             fragment_entry: Some("fs"),
             vertex_buffers: &[],
             targets: &[],
-            depth: Some(DepthState { format: Format::Depth32Float, write: true, compare: Compare::Always }),
-            primitive: Primitive { topology: Topology::TriangleList, cull: Cull::None, front_ccw: true },
+            depth: Some(DepthState {
+                format: Format::Depth32Float,
+                write: true,
+                compare: Compare::Always,
+            }),
+            primitive: Primitive {
+                topology: Topology::TriangleList,
+                cull: Cull::None,
+                front_ccw: true,
+            },
             sets: &[],
             immediate_size: 0,
         })
@@ -71,16 +83,51 @@ fn probe() {
     let layout = device
         .create_binding_layout(&BindingLayoutDesc {
             label: "depth compute probe",
-            entries: &[BindingKind::Texture { sample: SampleKind::Depth, dimension: TextureDimension::D2 }, BindingKind::Storage { read_only: false }],
+            entries: &[
+                BindingKind::Texture {
+                    sample: SampleKind::Depth,
+                    dimension: TextureDimension::D2,
+                },
+                BindingKind::Storage { read_only: false },
+            ],
         })
         .unwrap();
-    let pipeline = device.create_compute_pipeline(&ComputePipelineDesc { label: "depth compute probe", shader: &shader, entry: "probe", sets: &[&layout], immediate_size: 0 }).unwrap();
-    let out = device.create_buffer(&BufferDesc { label: "depth probe out", size: 4, usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC, pool: MemoryPool::BUFFERS }).unwrap();
-    let set = device.create_binding_set(&layout, &[Binding::Texture(depth.view()), Binding::Buffer(&out)]).unwrap();
+    let pipeline = device
+        .create_compute_pipeline(&ComputePipelineDesc {
+            label: "depth compute probe",
+            shader: &shader,
+            entry: "probe",
+            sets: &[&layout],
+            immediate_size: 0,
+        })
+        .unwrap();
+    let out = device
+        .create_buffer(&BufferDesc {
+            label: "depth probe out",
+            size: 4,
+            usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+            pool: MemoryPool::BUFFERS,
+        })
+        .unwrap();
+    let set = device
+        .create_binding_set(
+            &layout,
+            &[Binding::Texture(depth.view()), Binding::Buffer(&out)],
+        )
+        .unwrap();
     let mut enc = device.encoder("depth compute probe");
     {
-        let depth_attachment = DepthAttachment { view: depth.view(), load: Load::Clear(0.0), store: true };
-        let mut rp = enc.render_pass(&RenderPassDesc { label: "write depth", color: &[], depth: Some(depth_attachment), timed: false });
+        let depth_attachment = DepthAttachment {
+            view: depth.view(),
+            load: Load::Clear(0.0),
+            store: true,
+        };
+        let mut rp = enc.render_pass(&RenderPassDesc {
+            label: "write depth",
+            color: &[],
+            depth: Some(depth_attachment),
+            timed: false,
+        });
         rp.set_pipeline(&render_pipeline);
         rp.draw(0..3, 0..1);
     }
@@ -92,7 +139,15 @@ fn probe() {
     }
     let submission = device.submit(QueueKind::Graphics, enc);
     device.wait(&submission).unwrap();
-    assert_eq!(device.take_errors(), Vec::<String>::new(), "depth-in-compute was rejected");
+    assert_eq!(
+        device.take_errors(),
+        Vec::<String>::new(),
+        "depth-in-compute was rejected"
+    );
     let got: Vec<f32> = bytemuck::cast_slice(&device.read_buffer(&out, 0, 4).unwrap()).to_vec();
-    assert_eq!(got, [0.625], "the depth texel did not round-trip through compute");
+    assert_eq!(
+        got,
+        [0.625],
+        "the depth texel did not round-trip through compute"
+    );
 }

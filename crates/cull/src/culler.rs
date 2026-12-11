@@ -1,9 +1,13 @@
 //! The culler: its pipelines, its per-frame data, and the passes it declares and records.
 
 use render_core::gpu::{
-    BindingKind, BindingLayout, BindingLayoutDesc, BufferUsage, ComputePipeline, ComputePipelineDesc, Device, Features, SampleKind, TextureDimension,
+    BindingKind, BindingLayout, BindingLayoutDesc, BufferUsage, ComputePipeline,
+    ComputePipelineDesc, Device, Features, SampleKind, TextureDimension,
 };
-use render_core::graph::{BufferAccess, BufferInfo, BufferRes, FrameGraph, PassBinding, PassContext, PassOwner, PersistentKey, Scope, TextureAccess, TextureRes};
+use render_core::graph::{
+    BufferAccess, BufferInfo, BufferRes, FrameGraph, PassBinding, PassContext, PassOwner,
+    PersistentKey, Scope, TextureAccess, TextureRes,
+};
 use render_core::shaders::compose::Link;
 use render_core::{FeatureError, Mode, ShaderLibrary};
 
@@ -70,7 +74,10 @@ pub struct CullPyramid {
 
 impl From<HiZPyramid> for CullPyramid {
     fn from(pyramid: HiZPyramid) -> Self {
-        CullPyramid { texture: pyramid.texture, valid: pyramid.valid }
+        CullPyramid {
+            texture: pyramid.texture,
+            valid: pyramid.valid,
+        }
     }
 }
 
@@ -226,24 +233,59 @@ impl Culler {
     /// Adds the `cull::cull` module (its `precision` import is in the standard library) to
     /// `shaders` and creates the pipelines. Deterministic mode packs lists in slot order. Draws
     /// carry `first_instance` when the device has `INDIRECT_FIRST_INSTANCE`.
-    pub fn new(device: &Device, shaders: &mut ShaderLibrary, mode: Mode) -> Result<Culler, FeatureError> {
+    pub fn new(
+        device: &Device,
+        shaders: &mut ShaderLibrary,
+        mode: Mode,
+    ) -> Result<Culler, FeatureError> {
         shaders.add("cull::cull", crate::WGSL);
         let shader = shaders.shader(device, "cull", &Link::new("cull::cull"))?;
         let immediate_size = std::mem::size_of::<Params>() as u32;
         let make = |label: &'static str, entry: &'static str, layout: &BindingLayout| {
-            device.create_compute_pipeline(&ComputePipelineDesc { label, shader: &shader, entry, sets: &[layout], immediate_size })
+            device.create_compute_pipeline(&ComputePipelineDesc {
+                label,
+                shader: &shader,
+                entry,
+                sets: &[layout],
+                immediate_size,
+            })
         };
-        let reset_layout = device.create_binding_layout(&BindingLayoutDesc { label: "cull reset", entries: &[storage(true), storage(false)] })?;
+        let reset_layout = device.create_binding_layout(&BindingLayoutDesc {
+            label: "cull reset",
+            entries: &[storage(true), storage(false)],
+        })?;
         let cull_layout = device.create_binding_layout(&BindingLayoutDesc {
             label: "cull",
-            entries: &[storage(true), storage(true), storage(true), storage(false), storage(false), storage(true)],
+            entries: &[
+                storage(true),
+                storage(true),
+                storage(true),
+                storage(false),
+                storage(false),
+                storage(true),
+            ],
         })?;
-        let pyramid = BindingKind::Texture { sample: SampleKind::Float { filterable: false }, dimension: TextureDimension::D2 };
+        let pyramid = BindingKind::Texture {
+            sample: SampleKind::Float { filterable: false },
+            dimension: TextureDimension::D2,
+        };
         let occlusion_layout = device.create_binding_layout(&BindingLayoutDesc {
             label: "cull occlusion",
-            entries: &[storage(true), storage(true), storage(true), storage(false), storage(false), storage(true), storage(false), pyramid],
+            entries: &[
+                storage(true),
+                storage(true),
+                storage(true),
+                storage(false),
+                storage(false),
+                storage(true),
+                storage(false),
+                pyramid,
+            ],
         })?;
-        let compact_layout = device.create_binding_layout(&BindingLayoutDesc { label: "cull compact", entries: &[storage(true), storage(false), storage(false)] })?;
+        let compact_layout = device.create_binding_layout(&BindingLayoutDesc {
+            label: "cull compact",
+            entries: &[storage(true), storage(false), storage(false)],
+        })?;
         let reset = make("cull reset", "reset", &reset_layout)?;
         let cull = make("cull", "cull", &cull_layout)?;
         let cull_slots = make("cull slots", "cull_slots", &cull_layout)?;
@@ -253,9 +295,18 @@ impl Culler {
             layout: occlusion_layout,
         };
         let compact = make("cull compact", "compact", &compact_layout)?;
-        let supported = device.caps().features.contains(Features::INDIRECT_FIRST_INSTANCE);
+        let supported = device
+            .caps()
+            .features
+            .contains(Features::INDIRECT_FIRST_INSTANCE);
         Ok(Culler {
-            pipelines: Pipelines { reset: (reset_layout, reset), cull: (cull_layout, cull), cull_slots, occlusion, compact: (compact_layout, compact) },
+            pipelines: Pipelines {
+                reset: (reset_layout, reset),
+                cull: (cull_layout, cull),
+                cull_slots,
+                occlusion,
+                compact: (compact_layout, compact),
+            },
             deterministic: mode == Mode::Deterministic,
             first_instance_supported: supported,
             first_instance: supported,
@@ -308,7 +359,12 @@ impl Culler {
     /// Declares single-phase culling: upload, reset, cull, and compact (deterministic mode
     /// only). This is also the automatic fallback whenever occlusion input is absent, a pyramid
     /// is invalid, or the renderer is deterministic.
-    pub fn build(&mut self, graph: &mut FrameGraph, owner: impl Fn(u32) -> PassOwner, frame: &CullFrame) -> Result<CullOutput, FeatureError> {
+    pub fn build(
+        &mut self,
+        graph: &mut FrameGraph,
+        owner: impl Fn(u32) -> PassOwner,
+        frame: &CullFrame,
+    ) -> Result<CullOutput, FeatureError> {
         self.build_inner(graph, owner, frame, None)
     }
 
@@ -316,22 +372,38 @@ impl Culler {
     /// previous-frame contents (and the renderer is not deterministic), rows for the phase-2
     /// retest are allocated and the caller must declare [`Culler::build_phase2`] after building
     /// this frame's partial pyramid. Otherwise the output is exactly [`Culler::build`]'s.
-    pub fn build_phase1(&mut self, graph: &mut FrameGraph, owner: impl Fn(u32) -> PassOwner, frame: &CullFrame, occlusion: &CullOcclusion) -> Result<CullOutput, FeatureError> {
+    pub fn build_phase1(
+        &mut self,
+        graph: &mut FrameGraph,
+        owner: impl Fn(u32) -> PassOwner,
+        frame: &CullFrame,
+        occlusion: &CullOcclusion,
+    ) -> Result<CullOutput, FeatureError> {
         self.build_inner(graph, owner, frame, Some(occlusion))
     }
 
     /// Validates and records the occlusion inputs. Returns the active participant count.
-    fn prepare_occlusion(&mut self, frame: &CullFrame, occlusion: Option<&CullOcclusion>) -> Result<u32, FeatureError> {
+    fn prepare_occlusion(
+        &mut self,
+        frame: &CullFrame,
+        occlusion: Option<&CullOcclusion>,
+    ) -> Result<u32, FeatureError> {
         self.occlusion_views.clear();
         self.two_phase = false;
-        let Some(occlusion) = occlusion else { return Ok(0) };
+        let Some(occlusion) = occlusion else {
+            return Ok(0);
+        };
         let count = occlusion.pyramids.len() as u32;
         self.occlusion_seen.clear();
         self.occlusion_seen.resize(occlusion.pyramids.len(), false);
         for (vi, view) in frame.views.iter().enumerate() {
             let shadow = (view.flags & VIEW_SHADOW) != 0;
             if shadow && view.hiz >= 0 {
-                return Err(format!("cull: shadow cull view {vi} names occlusion pyramid {}", view.hiz).into());
+                return Err(format!(
+                    "cull: shadow cull view {vi} names occlusion pyramid {}",
+                    view.hiz
+                )
+                .into());
             }
             if shadow {
                 continue;
@@ -341,10 +413,16 @@ impl Culler {
             }
             let hiz = view.hiz as u32;
             if hiz as usize >= occlusion.pyramids.len() {
-                return Err(format!("cull: view {vi}'s occlusion index {hiz} is outside {} pyramids", occlusion.pyramids.len()).into());
+                return Err(format!(
+                    "cull: view {vi}'s occlusion index {hiz} is outside {} pyramids",
+                    occlusion.pyramids.len()
+                )
+                .into());
             }
             if self.occlusion_seen[hiz as usize] {
-                return Err(format!("cull: occlusion index {hiz} is used by two camera views").into());
+                return Err(
+                    format!("cull: occlusion index {hiz} is used by two camera views").into(),
+                );
             }
             self.occlusion_seen[hiz as usize] = true;
             let pyramid = occlusion.pyramids[hiz as usize];
@@ -352,7 +430,11 @@ impl Culler {
         }
         let used = self.occlusion_seen.iter().filter(|used| **used).count();
         if used != occlusion.pyramids.len() {
-            return Err(format!("cull: {} occlusion pyramids but only {used} camera views use them", occlusion.pyramids.len()).into());
+            return Err(format!(
+                "cull: {} occlusion pyramids but only {used} camera views use them",
+                occlusion.pyramids.len()
+            )
+            .into());
         }
         self.occlusion_views.sort_by_key(|(hiz, _, _)| *hiz);
         let valid = occlusion.pyramids.iter().all(|pyramid| pyramid.valid);
@@ -364,14 +446,30 @@ impl Culler {
         Ok(0)
     }
 
-    fn build_inner(&mut self, graph: &mut FrameGraph, owner: impl Fn(u32) -> PassOwner, frame: &CullFrame, occlusion: Option<&CullOcclusion>) -> Result<CullOutput, FeatureError> {
+    fn build_inner(
+        &mut self,
+        graph: &mut FrameGraph,
+        owner: impl Fn(u32) -> PassOwner,
+        frame: &CullFrame,
+        occlusion: Option<&CullOcclusion>,
+    ) -> Result<CullOutput, FeatureError> {
         if self.phase2_pending {
             return Err("cull: the previous frame's phase-2 pass was never declared".into());
         }
         let view_count = frame.views.len() as u32;
-        let rows_in = frame.views.iter().map(|v| v.view + 1).max().unwrap_or(0);
-        if (frame.frames.len() as u64) < rows_in as u64 * frame.frame_count as u64 {
-            return Err(format!("cull: the frame table has {} entries; views name {rows_in} rows of {} frames", frame.frames.len(), frame.frame_count).into());
+        let rows_in = frame
+            .views
+            .iter()
+            .map(|v| v.view as u64 + 1)
+            .max()
+            .unwrap_or(0);
+        if (frame.frames.len() as u64) < rows_in * frame.frame_count as u64 {
+            return Err(format!(
+                "cull: the frame table has {} entries; views name {rows_in} rows of {} frames",
+                frame.frames.len(),
+                frame.frame_count
+            )
+            .into());
         }
         let occlusion_count = self.prepare_occlusion(frame, occlusion)?;
         let output_rows = view_count + occlusion_count;
@@ -379,28 +477,48 @@ impl Culler {
         self.batches.clear();
         let mut total: u64 = 0;
         for b in frame.batches {
-            self.batches.push(Batch { base: total as u32, ..*b });
+            self.batches.push(Batch {
+                base: total as u32,
+                ..*b
+            });
             total += b.capacity as u64;
         }
         if total * output_rows as u64 > u32::MAX as u64 / 2 {
-            return Err(format!("cull: {total} slots × {output_rows} output rows is too many for u32 indices").into());
+            return Err(format!(
+                "cull: {total} slots × {output_rows} output rows is too many for u32 indices"
+            )
+            .into());
         }
         if self.two_phase && frame.item_count as u64 * occlusion_count as u64 > u32::MAX as u64 {
-            return Err(format!("cull: {} items × {occlusion_count} occlusion views is too many visibility bits", frame.item_count).into());
+            return Err(format!(
+                "cull: {} items × {occlusion_count} occlusion views is too many visibility bits",
+                frame.item_count
+            )
+            .into());
         }
         let total = total as u32;
-        let mut flags = if self.first_instance { FLAG_FIRST_INSTANCE } else { 0 } | if self.frustum { 0 } else { FLAG_NO_FRUSTUM };
+        let mut flags = if self.first_instance {
+            FLAG_FIRST_INSTANCE
+        } else {
+            0
+        } | if self.frustum { 0 } else { FLAG_NO_FRUSTUM };
 
         // Generously rounded capacity: growth within a power-of-two bit count reuses the buffer.
         // `Persistent::valid` is false after a recreation, so stale or zero contents never hide
         // items; the shader treats invalid bits as previously visible.
         let bits = if self.two_phase {
-            let bit_count = (frame.item_count as u64 * occlusion_count as u64).max(1).next_power_of_two();
+            let bit_count = (frame.item_count as u64 * occlusion_count as u64)
+                .max(1)
+                .next_power_of_two();
             let size = bit_count.div_ceil(32).max(1) * 4;
             let persistent = graph.persistent_buffer(
                 VISIBILITY_BITS_KEY,
                 Scope::Shared(owner(PASS_UPLOAD).0),
-                BufferInfo { label: "cull visibility bits", size, usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC },
+                BufferInfo {
+                    label: "cull visibility bits",
+                    size,
+                    usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+                },
             );
             if persistent.valid {
                 flags |= FLAG_BITS_VALID;
@@ -421,20 +539,32 @@ impl Culler {
             pad: [0; 4],
         };
         self.view_bytes.clear();
-        self.view_bytes.extend_from_slice(bytemuck::cast_slice(frame.views));
+        self.view_bytes
+            .extend_from_slice(bytemuck::cast_slice(frame.views));
         self.frame_bytes.clear();
-        self.frame_bytes.extend_from_slice(bytemuck::cast_slice(frame.frames));
+        self.frame_bytes
+            .extend_from_slice(bytemuck::cast_slice(frame.frames));
         non_empty(&mut self.view_bytes);
         non_empty(&mut self.frame_bytes);
         let batch_bytes = (self.batches.len().max(1) * std::mem::size_of::<Batch>()) as u64;
 
-        let buffer = |graph: &mut FrameGraph, label: &'static str, size: u64| graph.create_buffer(BufferInfo { label, size, usage: BufferUsage::empty() });
+        let buffer = |graph: &mut FrameGraph, label: &'static str, size: u64| {
+            graph.create_buffer(BufferInfo {
+                label,
+                size,
+                usage: BufferUsage::empty(),
+            })
+        };
         let views = buffer(graph, "cull views", self.view_bytes.len() as u64);
         let frames = buffer(graph, "cull frames", self.frame_bytes.len() as u64);
         let batches = buffer(graph, "cull batches", batch_bytes);
         let draws = (output_rows as u64 * self.params.batch_count as u64).max(1);
         let args = buffer(graph, "cull args", draws * DRAW_ARGS_SIZE);
-        let visible = buffer(graph, "cull visible", (output_rows as u64 * total as u64).max(1) * 4);
+        let visible = buffer(
+            graph,
+            "cull visible",
+            (output_rows as u64 * total as u64).max(1) * 4,
+        );
 
         graph
             .transfer_pass("cull upload", owner(PASS_UPLOAD))
@@ -442,7 +572,11 @@ impl Culler {
             .buffer(frames, BufferAccess::CopyDst)
             .buffer(batches, BufferAccess::CopyDst)
             .finish()?;
-        graph.compute_pass("cull reset", owner(PASS_RESET)).buffer(batches, BufferAccess::StorageRead).buffer(args, BufferAccess::StorageWrite).finish()?;
+        graph
+            .compute_pass("cull reset", owner(PASS_RESET))
+            .buffer(batches, BufferAccess::StorageRead)
+            .buffer(args, BufferAccess::StorageWrite)
+            .finish()?;
         if self.two_phase {
             let bits = bits.expect("two-phase culling has visibility bits");
             let mut pass = graph
@@ -478,7 +612,15 @@ impl Culler {
                 .buffer(visible, BufferAccess::StorageWrite)
                 .finish()?;
         }
-        self.frame = Some(Frame { items: frame.items, views, frames, batches, args, visible, bits });
+        self.frame = Some(Frame {
+            items: frame.items,
+            views,
+            frames,
+            batches,
+            args,
+            visible,
+            bits,
+        });
         Ok(CullOutput {
             args,
             visible,
@@ -496,7 +638,11 @@ impl Culler {
     /// pyramid from phase-1 depth and before the phase-2 draws. It is an error to call it when
     /// [`Culler::build_phase1`] fell back to single-phase operation, or not to call it when it
     /// did not (the phase-2 rows would otherwise never be written).
-    pub fn build_phase2(&mut self, graph: &mut FrameGraph, owner: impl Fn(u32) -> PassOwner) -> Result<(), FeatureError> {
+    pub fn build_phase2(
+        &mut self,
+        graph: &mut FrameGraph,
+        owner: impl Fn(u32) -> PassOwner,
+    ) -> Result<(), FeatureError> {
         if !self.phase2_pending {
             return Err("cull: phase 2 declared without an active two-phase phase 1".into());
         }
@@ -526,7 +672,11 @@ impl Culler {
         let params = bytemuck::bytes_of(&self.params);
         match pass {
             PASS_UPLOAD => {
-                let (views, frames, batches) = (ctx.buffer(f.views)?.clone(), ctx.buffer(f.frames)?.clone(), ctx.buffer(f.batches)?.clone());
+                let (views, frames, batches) = (
+                    ctx.buffer(f.views)?.clone(),
+                    ctx.buffer(f.frames)?.clone(),
+                    ctx.buffer(f.batches)?.clone(),
+                );
                 let enc = ctx.encoder()?;
                 enc.upload(&views, 0, &self.view_bytes)?;
                 enc.upload(&frames, 0, &self.frame_bytes)?;
@@ -537,11 +687,15 @@ impl Culler {
                 }
             }
             PASS_RESET => {
-                let draws = (self.params.view_count + self.params.occlusion_count) * self.params.batch_count;
+                let draws = (self.params.view_count + self.params.occlusion_count)
+                    * self.params.batch_count;
                 if draws == 0 {
                     return Ok(());
                 }
-                let set = ctx.binding_set(&p.reset.0, [PassBinding::Buffer(f.batches), PassBinding::Buffer(f.args)])?;
+                let set = ctx.binding_set(
+                    &p.reset.0,
+                    [PassBinding::Buffer(f.batches), PassBinding::Buffer(f.args)],
+                )?;
                 let cp = ctx.compute()?;
                 cp.set_pipeline(&p.reset.1);
                 cp.set_binding_set(1, &set);
@@ -565,10 +719,18 @@ impl Culler {
                         ],
                     )?;
                     let cp = ctx.compute()?;
-                    cp.set_pipeline(if self.deterministic { &p.cull_slots } else { &p.cull.1 });
+                    cp.set_pipeline(if self.deterministic {
+                        &p.cull_slots
+                    } else {
+                        &p.cull.1
+                    });
                     cp.set_binding_set(1, &set);
                     cp.set_immediates(0, params);
-                    cp.dispatch(self.params.item_count.div_ceil(64), self.params.view_count, 1);
+                    cp.dispatch(
+                        self.params.item_count.div_ceil(64),
+                        self.params.view_count,
+                        1,
+                    );
                 } else {
                     self.execute_phase(ctx, f, true)?;
                 }
@@ -592,9 +754,18 @@ impl Culler {
     /// Records one realtime/deterministic occlusion phase. Participant camera views are
     /// dispatched one at a time so each binds exactly its own pyramid. Non-participant views
     /// (shadow views) need no occlusion result and are covered by the full phase-1 dispatch.
-    fn execute_phase(&self, ctx: &mut PassContext, f: Frame, phase1: bool) -> Result<(), FeatureError> {
+    fn execute_phase(
+        &self,
+        ctx: &mut PassContext,
+        f: Frame,
+        phase1: bool,
+    ) -> Result<(), FeatureError> {
         let bits = f.bits.expect("two-phase culling has visibility bits");
-        let first_texture = self.occlusion_views.first().map(|(_, _, texture)| *texture).ok_or("cull: two-phase frame without occlusion views")?;
+        let first_texture = self
+            .occlusion_views
+            .first()
+            .map(|(_, _, texture)| *texture)
+            .ok_or("cull: two-phase frame without occlusion views")?;
         let bindings = |texture| {
             [
                 PassBinding::Buffer(f.items),
@@ -607,7 +778,11 @@ impl Culler {
                 PassBinding::SampledTexture(texture),
             ]
         };
-        let pipeline = if phase1 { &self.pipelines.occlusion.phase1 } else { &self.pipelines.occlusion.phase2 };
+        let pipeline = if phase1 {
+            &self.pipelines.occlusion.phase1
+        } else {
+            &self.pipelines.occlusion.phase2
+        };
         {
             let cp = ctx.compute()?;
             cp.set_pipeline(pipeline);
@@ -617,7 +792,11 @@ impl Culler {
             let cp = ctx.compute()?;
             cp.set_binding_set(1, &set);
             cp.set_immediates(0, bytemuck::bytes_of(&self.params));
-            cp.dispatch(self.params.item_count.div_ceil(64), self.params.view_count, 1);
+            cp.dispatch(
+                self.params.item_count.div_ceil(64),
+                self.params.view_count,
+                1,
+            );
         }
         for (_, view, texture) in &self.occlusion_views {
             let set = ctx.binding_set(&self.pipelines.occlusion.layout, bindings(*texture))?;
@@ -637,7 +816,14 @@ impl Culler {
         if self.params.view_count == 0 || self.batches.is_empty() {
             return Ok(());
         }
-        let set = ctx.binding_set(&self.pipelines.compact.0, [PassBinding::Buffer(f.batches), PassBinding::Buffer(f.args), PassBinding::Buffer(f.visible)])?;
+        let set = ctx.binding_set(
+            &self.pipelines.compact.0,
+            [
+                PassBinding::Buffer(f.batches),
+                PassBinding::Buffer(f.args),
+                PassBinding::Buffer(f.visible),
+            ],
+        )?;
         let cp = ctx.compute()?;
         cp.set_pipeline(&self.pipelines.compact.1);
         cp.set_binding_set(1, &set);

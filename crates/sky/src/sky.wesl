@@ -23,7 +23,10 @@ import lighting::lights::{
     LIGHT_TRANSMITTED, NO_ATMOSPHERE, AtmosphereView, atmospheres, light_range, light_ranges,
     light_records, sun_transmittance,
 };
-import sky::map::{aerial_path_max, aerial_range, aerial_slice_coord, decode_sky_light, direction_to_lut_uv};
+import sky::map::{
+    AERIAL_HORIZON_BOOST, AERIAL_HORIZON_WIDTH, aerial_path_max, aerial_range, aerial_slice_coord,
+    decode_sky_light, direction_to_lut_uv, horizon_screen_y, warp_volume_y,
+};
 
 struct SkyDraw {
     view: u32,
@@ -242,7 +245,12 @@ fn sky_fs(in: SkyVertex) -> SkyOut {
             }
         } else {
             let distance = min(length(pixel_position(view, ndc, depth)), 1e30);
-            let aerial = sample_aerial(view, uv, distance, av.up, av.r, atm);
+            let horizon = horizon_screen_y(view, av.r, av.up, atm.bottom_radius);
+            let volume_uv = vec2f(
+                uv.x,
+                warp_volume_y(uv.y, horizon, AERIAL_HORIZON_WIDTH, AERIAL_HORIZON_BOOST),
+            );
+            let aerial = sample_aerial(view, volume_uv, distance, av.up, av.r, atm);
             inscatter = aerial.luminance;
             transmittance = aerial.transmittance;
         }

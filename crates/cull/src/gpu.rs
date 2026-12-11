@@ -57,7 +57,10 @@ pub struct FrameEntry {
 fn frame_view_bits_eq(a: &FrameView, b: &FrameView) -> bool {
     a.origin_hi == b.origin_hi
         && a.origin_lo == b.origin_lo
-        && a.axes.iter().zip(&b.axes).all(|(ac, bc)| ac.iter().zip(bc).all(|(x, y)| x.to_bits() == y.to_bits()))
+        && a.axes
+            .iter()
+            .zip(&b.axes)
+            .all(|(ac, bc)| ac.iter().zip(bc).all(|(x, y)| x.to_bits() == y.to_bits()))
 }
 
 impl FrameEntry {
@@ -66,8 +69,18 @@ impl FrameEntry {
         match current {
             Some(c) => {
                 let previous = previous.unwrap_or(c);
-                let flags = if frame_view_bits_eq(&c, &previous) { FRAME_PREVIOUS_EQUALS_CURRENT } else { 0 };
-                FrameEntry { current: c, previous, valid: 1, flags, pad: [0; 2] }
+                let flags = if frame_view_bits_eq(&c, &previous) {
+                    FRAME_PREVIOUS_EQUALS_CURRENT
+                } else {
+                    0
+                };
+                FrameEntry {
+                    current: c,
+                    previous,
+                    valid: 1,
+                    flags,
+                    pad: [0; 2],
+                }
             }
             None => FrameEntry::default(),
         }
@@ -123,7 +136,10 @@ impl CullView {
 
     /// A shadow view (a cascade) of camera view `view`: only shadow casters survive.
     pub fn shadow(view: u32, clip_from_render: Mat4) -> Self {
-        CullView { flags: VIEW_SHADOW, ..CullView::camera(view, clip_from_render) }
+        CullView {
+            flags: VIEW_SHADOW,
+            ..CullView::camera(view, clip_from_render)
+        }
     }
 }
 
@@ -162,7 +178,11 @@ pub fn frustum_planes(clip_from_render: Mat4) -> [[f32; 4]; 6] {
     raw.map(|p| {
         let n = p.truncate().length();
         // A direction-free plane (|n| ≈ 0 against its offset) can't cull anything.
-        if n <= 1e-12 * p.w.abs().max(1.0) { [0.0; 4] } else { (p / n).as_vec4().to_array() }
+        if n <= 1e-12 * p.w.abs().max(1.0) {
+            [0.0; 4]
+        } else {
+            (p / n).as_vec4().to_array()
+        }
     })
 }
 
@@ -173,19 +193,34 @@ mod tests {
 
     /// Reversed-Z orthographic box: x, y in ±half, z from 0 (clip 1) to −depth (clip 0).
     pub(crate) fn ortho(half_x: f32, half_y: f32, depth: f32) -> Mat4 {
-        Mat4::from_cols(Vec4::new(1.0 / half_x, 0.0, 0.0, 0.0), Vec4::new(0.0, 1.0 / half_y, 0.0, 0.0), Vec4::new(0.0, 0.0, 1.0 / depth, 0.0), Vec4::new(0.0, 0.0, 1.0, 1.0))
+        Mat4::from_cols(
+            Vec4::new(1.0 / half_x, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 1.0 / half_y, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0 / depth, 0.0),
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+        )
     }
 
     #[test]
     fn planes_of_an_infinite_reversed_z_perspective() {
         let proj = render_core::reversed_infinite_perspective(1.0, 1.5, 0.1);
         let p = frustum_planes(proj);
-        assert_eq!(p[5], [0.0; 4], "the far plane of an infinite projection is skipped");
+        assert_eq!(
+            p[5], [0.0; 4],
+            "the far plane of an infinite projection is skipped"
+        );
         // The near plane: z = −0.1 in view space, inside toward −z.
         let near = Vec3::from_slice(&p[4][..3]);
-        assert!((near - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-6 && (p[4][3] + 0.1).abs() < 1e-6, "{:?}", p[4]);
+        assert!(
+            (near - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-6 && (p[4][3] + 0.1).abs() < 1e-6,
+            "{:?}",
+            p[4]
+        );
         // A point straight ahead is inside every plane; one behind is outside the near plane.
-        let inside = |q: Vec3| p.iter().all(|pl| Vec3::from_slice(&pl[..3]).dot(q) + pl[3] >= 0.0);
+        let inside = |q: Vec3| {
+            p.iter()
+                .all(|pl| Vec3::from_slice(&pl[..3]).dot(q) + pl[3] >= 0.0)
+        };
         assert!(inside(Vec3::new(0.0, 0.0, -5.0)));
         assert!(!inside(Vec3::new(0.0, 0.0, 5.0)));
         assert!(!inside(Vec3::new(100.0, 0.0, -5.0)));
@@ -195,8 +230,14 @@ mod tests {
     fn planes_of_an_orthographic_cascade() {
         let proj = ortho(10.0, 5.0, 100.0);
         let p = frustum_planes(proj);
-        assert!(p.iter().all(|pl| pl != &[0.0; 4]), "an orthographic box has six planes");
-        let inside = |q: Vec3| p.iter().all(|pl| Vec3::from_slice(&pl[..3]).dot(q) + pl[3] >= -1e-5);
+        assert!(
+            p.iter().all(|pl| pl != &[0.0; 4]),
+            "an orthographic box has six planes"
+        );
+        let inside = |q: Vec3| {
+            p.iter()
+                .all(|pl| Vec3::from_slice(&pl[..3]).dot(q) + pl[3] >= -1e-5)
+        };
         assert!(inside(Vec3::new(9.9, 4.9, -50.0)));
         assert!(!inside(Vec3::new(0.0, 0.0, -101.0)));
         assert!(!inside(Vec3::new(0.0, 0.0, 0.5)));
