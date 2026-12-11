@@ -45,17 +45,18 @@ The renderer is a stack of crates in levels. **Each level is usable without the 
 | **0. Standalone libraries** (no renderer; most need no GPU) | `host` (service traits), `precision` (f64 frames, `GpuPos`, render space), `lod` (cube-sphere quadtree, error metric, selection under a budget), `provider` (requests, priorities, cancellation, budgets, stacking; generic over keys and values), `cluster-bake` (virtual-geometry DAG builder over meshopt), `bsdf` (OpenPBR layer-stack math on the CPU, LUT generation), `query` (height, normal, material and raycasts against provider data), `shaders` (the WESL library: BSDF, noise, precision helpers) | Building blocks that make sense alone | Anyone: another engine's terrain, a physics engine needing terrain queries, an offline baker, a CPU path tracer |
 | **1. GPU** | `gpu` | Our own GPU types over wgpu ([0002](decisions/0002-gpu-seam.md); binding model [0003](decisions/0003-binding-model.md)) | Someone writing GPU code with our device setup, bindless tables, prewarming and timers |
 | **2. Render kit** | `graph` (render graph), `gpu-scene` (GPU-driven scene buffers, the single culling path for patches, instances and clusters, virtual-geometry streaming and raster, the visibility/material-resolve stage), `pipeline` (manifest, prewarm, permutation keys) | Everything needed to build a GPU-driven renderer, without our shading or features | Someone building their own renderer on our foundations |
-| **3. Renderer** | `core` (`Renderer`, frames, views, outputs, update queue, observe channel, feature registry, residency), `material` (layer-stack contract, material types, texture and sampler tables), `lighting` (lights, shadows, clustering, ambient) | The renderer with no features installed | Someone rendering their own kind of world |
+| **3. Renderer** | `render-core` (`Renderer`, frames, views, outputs, update queue, observe channel, feature registry, residency), `material` (layer-stack contract, material types, texture and sampler tables), `lighting` (lights, shadows, clustering, ambient) | The renderer with no features installed | Someone rendering their own kind of world |
 | **4. Features** | `terrain`, `layers` (aggregate-first content layers: vegetation, rocks, ground cover), `atmosphere`, `clouds`, `ocean`, `voxel`, `skinning`, `particles`, `post`, `upscale`, `sensors`, `fieldviz` | Each a `RenderFeature`; mix, omit or replace | Most game and tool users |
 | **5. Apps and presets** | `apps/explorer` (fly, land, walk), `apps/viewer` (simulator inspection), presets (game starter, sensor rig) | Ready-to-run starting points | Quick starts, education, the simulator team |
 
 **Beside the levels** (they may depend on any level; nothing in the levels depends on them):
 - **Integrations:** `planet-adapter` (simulator worlds), `py` (Python), `bevy-bridge`, later a C ABI.
 - **Beyond rendering (optional, later):** crates that connect a physics engine, input or audio to our data. They consume level-0 interfaces such as `query`, so they never need the renderer. Physics also serves RL later.
+- **Tools:** `tools/check-layers` (these rules) and `tools/conformance`, which holds the GPU tests of level-0 crates. Rule 1 counts dev-dependencies, so a level-0 crate can't test itself on the GPU through `gpu`; its shader code is tested there instead (first user: `precision`, [0004](decisions/0004-precision.md)).
 
 **Rules** (checked by `cargo run -p check-layers`; no CI runs it yet):
 1. A crate depends only on crates at its own level or below. A check over `cargo metadata` fails the build otherwise. This generalizes the "only `gpu` depends on wgpu" rule from 0002, which stays.
-2. Level 0 crates have no GPU dependency, except `shaders`, which is text.
+2. Level 0 crates have no GPU dependency. Shader text is allowed: `shaders`, and a level-0 crate's own WGSL library (such as `precision::WGSL`).
 3. Every crate at levels 0–4 has its own tests, benchmarks and a standalone example, and is also used by `apps/explorer`.
 
 ## 5. The GPU layer (wgpu + `gpu`)
@@ -125,7 +126,8 @@ Versions and licenses were checked on crates.io on 2026-12-10 (details in [resea
 | Image metric | FLIP (nv-flip crate, or our own port of the BSD-3 reference) | 0.1.2 (2023) | test harness | **To evaluate**: stale crate |
 | GPU buffer layout | encase | 0.13, MIT-0 | `gpu`, `material` | Selected (the same crate Bevy uses) |
 | Plain-data casting | bytemuck | 1.25, Zlib/MIT/Apache | everywhere | Selected |
-| Generational handles | slotmap | 1.1, Zlib | `core` | Selected |
+| Generational handles | own allocator (slotmap rejected) | – | `render-core` | Built: handles must be reserved from any thread before the renderer sees them (0005 §1), which slotmap's `&mut` insert can't do |
+| Job pool default | rayon | 1.12, MIT/Apache | `host` (`ThreadJobs`, only for hosts without a job system) | Selected |
 | Mega-buffer suballocation | offset-allocator | 0.2, MIT | `gpu` | Selected (port of Aaltonen's allocator) |
 | GPU timer scopes | wgpu-profiler | 0.28, MIT/Apache | `gpu` | Selected (wgpu-typed, so used only inside `gpu`) |
 | Debug UI on wgpu | egui-wgpu | 0.38, MIT/Apache | viewer, through `gpu::interop` | Selected |

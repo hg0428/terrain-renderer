@@ -1,0 +1,15 @@
+[package]
+name = "post"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 4: post-processing and output features: tonemapping writes each view's HDR colour into its target (decision 0008 §5)."
+
+[dependencies]
+render-core.workspace = true
+log.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+glam.workspace = true

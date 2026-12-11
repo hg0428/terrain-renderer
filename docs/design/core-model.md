@@ -36,20 +36,25 @@ Rules for shader code:
 - **"Up" is radial,** computed per position from the body centre. No shader may assume +Y is up. This is a porting rule for everything taken from Bevy.
 - Rotations stay f32 quaternions or matrices; only translations need the split form.
 
-### The split position on the GPU (proposed)
+### The exact position on the GPU (decided: [0004](../decisions/0004-precision.md))
+
+The sector-plus-f32-offset proposal that stood here was replaced after measurement by a 64-bit fixed-point position, split into words a shader can use:
 
 ```rust
-/// Exact position, GPU-friendly. The sector size S is a power of two (proposed S = 4096 m).
+/// Exact position: 64-bit fixed point per axis, 2^-19 m (≈1.9 µm) steps.
 #[repr(C)]
 pub struct GpuPos {
-    pub sector: [i32; 3], // whole sectors
-    pub offset: [f32; 3], // within the sector, |offset| <= S/2 → about 0.1 mm precision
+    pub hi: [i32; 3], // ⌊x / 8192 m⌋
+    pub lo: [u32; 3], // the fraction of that 8192 m unit, × 2^32
 }
 ```
 
-- **Converting to render space**, done on the GPU per view: `(sector − cam.sector) · S + (offset − cam.offset)`. The integer subtraction is exact, so precision is best near the camera, which is where it matters.
-- **Range:** i32 sectors of 4096 m cover about ±59 AU from the world origin, which is enough for a star system. Travel between systems rebases the world origin.
-- **Alternative:** hi/lo f32 pairs (emulated doubles, as in Unreal's LWC). It is also viable. Sectors are simpler and exact. The phase-0/2 lab confirms the choice and the sector size.
+- **Converting to render space**, on the GPU per view: a 64-bit subtraction with borrow in 32-bit words, then one conversion to f32. Within 4096 m of the camera the result is the correctly rounded f32 of the exact difference; beyond, within about 2 ulp.
+- **Frames:** each view carries a `FrameView` per frame it sees (the camera in that frame, plus f32 axes), so a rotating body's terrain stays in body-fixed coordinates.
+- **Mesh data:** i32 offsets from a chunk origin, added exactly on the GPU, so neighbouring chunks agree on shared vertices bit for bit.
+- **Range:** ±2^30 units, about ±59 AU from the world origin. Travel between systems rebases the world origin.
+- **Not for storage:** `GpuPos` is a GPU format; saved data uses f64 or the frame-relative form.
+- Why not sectors or hi/lo floats, with measurements: 0004 and `lab/precision-spike`. Code: `crates/precision`; GPU checks: `tools/conformance`.
 
 ## 3. Crates and what they own
 
@@ -101,12 +106,18 @@ pub struct ViewDesc {
 }
 
 pub struct Camera {
-    pub position: DVec3,              // world space, f64
+    pub position: DVec3,              // world space, f64 (but see the note below)
     pub orientation: DQuat,
     pub model: CameraModel,
     pub exposure: Exposure,           // physical: EV100 or aperture / shutter / ISO
     pub temporal: TemporalMode,       // Jittered (TAA/upscaling) or Off (deterministic mode)
 }
+
+// Note (decision 0004): f64 alone limits cameras far from the world origin. Its spacing is
+// 30 µm at 1 AU and 1 mm at 30 AU, which a camera centimetres from the ground can see. So
+// `Camera` (and instance placement) also needs a frame-relative form: a position in a
+// body's frame, which the renderer turns into a `FrameView` without going through world f64.
+// The exact shape is open until F3.
 
 pub enum CameraModel {
     Perspective { fov_y: f32, aspect: f32, near: f32 },  // reversed-Z, infinite far

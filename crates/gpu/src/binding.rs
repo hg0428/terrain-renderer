@@ -6,13 +6,18 @@ use crate::error::{Error, Result};
 use crate::format::{Format, SampleKind};
 use crate::resource::{Buffer, BufferUsage, Sampler, TextureDimension, TextureView};
 
-/// Highest pass-set group index callers may use (group 3 is reserved).
-pub const MAX_PASS_SETS: usize = 2;
+/// Highest pass-set group index callers may use: groups 1 to 3, after the bindless group 0.
+/// Four groups is WebGPU's minimum `max_bind_groups` (decision 0003 §3, amended by 0009 §1).
+pub const MAX_PASS_SETS: usize = 3;
 
+/// How shaders may access a storage texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageAccess {
+    /// `read` in WGSL. Visible to every stage.
     ReadOnly,
+    /// `write` in WGSL. Fragment and compute only.
     WriteOnly,
+    /// `read_write` in WGSL. Fragment and compute only; not every format allows it.
     ReadWrite,
 }
 
@@ -20,16 +25,46 @@ pub enum StorageAccess {
 /// to fragment and compute shaders only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingKind {
+    /// A `var<uniform>` buffer. The buffer needs `BufferUsage::UNIFORM`.
     Uniform,
-    Storage { read_only: bool },
-    Texture { sample: SampleKind, dimension: TextureDimension },
-    StorageTexture { format: Format, access: StorageAccess, dimension: TextureDimension },
-    Sampler { filtering: bool },
+    /// A `var<storage>` buffer. The buffer needs `BufferUsage::STORAGE`.
+    Storage {
+        /// `var<storage, read>` if true, `var<storage, read_write>` if false.
+        read_only: bool,
+    },
+    /// A sampled (non-multisampled) texture.
+    Texture {
+        /// The sample type the shader declares; must be compatible with the view's format
+        /// (`Format::sample_kind`).
+        sample: SampleKind,
+        /// The view dimension the shader declares.
+        dimension: TextureDimension,
+    },
+    /// A `texture_storage_*` binding.
+    StorageTexture {
+        /// The texel format the shader declares; the view must have it.
+        format: Format,
+        /// How the shader accesses it.
+        access: StorageAccess,
+        /// The view dimension the shader declares.
+        dimension: TextureDimension,
+    },
+    /// A `sampler`.
+    Sampler {
+        /// `true` allows linear-filtering samplers. `false` requires every filter to be
+        /// `Filter::Nearest`, and is what unfilterable textures (e.g. `R32Float`) need.
+        filtering: bool,
+    },
+    /// A `sampler_comparison` (shadow maps), filled with a [`crate::ComparisonSampler`].
+    ComparisonSampler,
 }
 
+/// Describes a pass-set layout for `Device::create_binding_layout`.
 #[derive(Clone, Debug)]
 pub struct BindingLayoutDesc<'a> {
+    /// Debug label; also names the layout in error messages.
     pub label: &'a str,
+    /// One entry per binding: entry `i` is `@binding(i)` in WGSL.
     pub entries: &'a [BindingKind],
 }
 
@@ -43,41 +78,64 @@ pub struct BindingLayout {
 
 impl std::fmt::Debug for BindingLayout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BindingLayout").field("label", &self.label).field("kinds", &self.kinds).finish()
+        f.debug_struct("BindingLayout").field("label", &self.label).field("kinds", &self.kinds).finish_non_exhaustive()
     }
 }
 
 impl BindingLayout {
+    /// Whether these handles refer to the same layout.
+    pub fn same(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+
+    /// The label it was created with.
     pub fn label(&self) -> &str {
         &self.label
     }
+    /// Its entries, in binding order.
     pub fn kinds(&self) -> &[BindingKind] {
         &self.kinds
     }
 }
 
 /// A resource for one binding of a set.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Binding<'a> {
+    /// The whole buffer, for a `Uniform` or `Storage` binding.
     Buffer(&'a Buffer),
-    BufferRange { buffer: &'a Buffer, offset: u64, size: u64 },
+    /// Part of a buffer, for a `Uniform` or `Storage` binding. wgpu requires `offset` to be a
+    /// multiple of the device's uniform/storage offset alignment (256 bytes is always enough);
+    /// a misaligned range fails creation with `Error::Creation`.
+    BufferRange {
+        /// The buffer.
+        buffer: &'a Buffer,
+        /// Start of the range, in bytes.
+        offset: u64,
+        /// Length in bytes. 0 means the rest of the buffer.
+        size: u64,
+    },
+    /// A texture view, for a `Texture` or `StorageTexture` binding.
     Texture(&'a TextureView),
+    /// A sampler, for a `Sampler` binding. (Shaders normally use the sampler table instead.)
     Sampler(&'a Sampler),
+    /// A comparison sampler, for a `ComparisonSampler` binding.
+    ComparisonSampler(&'a crate::ComparisonSampler),
 }
 
-/// A filled pass set.
+/// A filled pass set. Cheap to clone; keeps its resources alive while any clone exists.
 #[derive(Clone)]
 pub struct BindingSet {
     pub(crate) raw: wgpu::BindGroup,
 }
 
-fn view_dimension(d: TextureDimension) -> wgpu::TextureViewDimension {
-    match d {
-        TextureDimension::D2 => wgpu::TextureViewDimension::D2,
-        TextureDimension::D2Array => wgpu::TextureViewDimension::D2Array,
-        TextureDimension::Cube => wgpu::TextureViewDimension::Cube,
-        TextureDimension::D3 => wgpu::TextureViewDimension::D3,
+impl std::fmt::Debug for BindingSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BindingSet").finish_non_exhaustive()
     }
+}
+
+fn view_dimension(d: TextureDimension) -> wgpu::TextureViewDimension {
+    d.to_wgpu_view()
 }
 
 /// Every stage, except that writable storage is not visible to vertex shaders (that needs
@@ -96,6 +154,9 @@ fn visibility(kind: BindingKind) -> wgpu::ShaderStages {
 }
 
 impl Device {
+    /// Creates a pass-set layout. Visibility is derived per entry (see `BindingKind`). Fails
+    /// with `Error::Creation` if wgpu rejects it (e.g. a storage format or access the device
+    /// does not support), or `Error::DeviceLost`.
     pub fn create_binding_layout(&self, desc: &BindingLayoutDesc) -> Result<BindingLayout> {
         let entries: Vec<wgpu::BindGroupLayoutEntry> = desc
             .entries
@@ -140,6 +201,7 @@ impl Device {
                     } else {
                         wgpu::SamplerBindingType::NonFiltering
                     }),
+                    BindingKind::ComparisonSampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 },
             })
             .collect();
@@ -149,7 +211,10 @@ impl Device {
         Ok(BindingLayout { raw, kinds: desc.entries.to_vec(), label: desc.label.to_string() })
     }
 
-    /// Fills a set. Checks the bindings against the layout before wgpu sees them.
+    /// Fills a set. Checks the bindings against the layout before wgpu sees them: a wrong count,
+    /// a resource of the wrong kind or a buffer without the needed usage is `Error::Invalid`.
+    /// Mismatches only wgpu can see (texture sample type or dimension, range alignment) are
+    /// `Error::Creation`. A lost device gives `Error::DeviceLost`.
     pub fn create_binding_set(&self, layout: &BindingLayout, bindings: &[Binding]) -> Result<BindingSet> {
         if bindings.len() != layout.kinds.len() {
             return Err(Error::Invalid(format!(
@@ -163,13 +228,15 @@ impl Device {
             let ok = match (kind, binding) {
                 (BindingKind::Uniform, Binding::Buffer(b) | Binding::BufferRange { buffer: b, .. }) => b.usage().contains(BufferUsage::UNIFORM),
                 (BindingKind::Storage { .. }, Binding::Buffer(b) | Binding::BufferRange { buffer: b, .. }) => b.usage().contains(BufferUsage::STORAGE),
-                (BindingKind::Texture { .. } | BindingKind::StorageTexture { .. }, Binding::Texture(_)) => true,
+                (BindingKind::Texture { dimension, .. }, Binding::Texture(v)) => v.dimension == *dimension,
+                (BindingKind::StorageTexture { dimension, format, .. }, Binding::Texture(v)) => v.dimension == *dimension && v.format == *format && v.mips == 1,
                 (BindingKind::Sampler { .. }, Binding::Sampler(_)) => true,
+                (BindingKind::ComparisonSampler, Binding::ComparisonSampler(_)) => true,
                 _ => false,
             };
             if !ok {
                 return Err(Error::Invalid(format!(
-                    "binding set for '{}': binding {i} is {kind:?}, the resource given does not fit it (wrong kind or missing usage)",
+                    "binding set for '{}': binding {i} is {kind:?}, the resource given does not fit it (wrong kind, missing usage, or a view of another dimension, format or more than one mip for storage)",
                     layout.label
                 )));
             }
@@ -188,6 +255,7 @@ impl Device {
                     }),
                     Binding::Texture(view) => wgpu::BindingResource::TextureView(&view.raw),
                     Binding::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler.raw()),
+                    Binding::ComparisonSampler(sampler) => wgpu::BindingResource::Sampler(&sampler.raw),
                 },
             })
             .collect();

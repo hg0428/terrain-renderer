@@ -23,6 +23,7 @@ use serde_json::Value;
 const LEVELS: &[(&str, u32)] = &[
     ("host", 0),
     ("precision", 0),
+    ("determinism", 0),
     ("lod", 0),
     ("provider", 0),
     ("cluster-bake", 0),
@@ -33,9 +34,11 @@ const LEVELS: &[(&str, u32)] = &[
     ("graph", 2),
     ("gpu-scene", 2),
     ("pipeline", 2),
-    ("core", 3),
+    ("render-core", 3),
     ("material", 3),
     ("lighting", 3),
+    ("cull", 3),
+    ("mesh", 4),
     ("terrain", 4),
     ("layers", 4),
     ("atmosphere", 4),
@@ -60,6 +63,7 @@ const WGPU_FAMILY: &[&str] = &["wgpu", "wgpu-core", "wgpu-hal", "wgpu-types", "n
 const WGPU_EXCEPTIONS: &[(&str, &str)] = &[
     ("gpu", "the seam itself"),
     ("bindless-spike", "a spike that measures wgpu binding arrays directly (lab/bindless-spike)"),
+    ("timing-spike", "a spike that tests wgpu timestamp queries against calibrated Metal clocks (lab/timing-spike)"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,12 +288,12 @@ mod tests {
     #[test]
     fn upward_and_beside_dependencies_fail() {
         let g = graph(
-            &[("gpu", "crates/gpu"), ("core", "crates/core"), ("first-light", "lab/first-light")],
-            &[("gpu", "core", false), ("core", "first-light", true)],
+            &[("gpu", "crates/gpu"), ("render-core", "crates/render-core"), ("first-light", "lab/first-light")],
+            &[("gpu", "render-core", false), ("render-core", "first-light", true)],
         );
         let v = check(&g);
-        assert!(v.iter().any(|m| m.starts_with("gpu (level 1) depends on core (level 3)")), "{v:?}");
-        assert!(v.iter().any(|m| m.contains("core (level 3) depends on first-light")), "{v:?}");
+        assert!(v.iter().any(|m| m.starts_with("gpu (level 1) depends on render-core (level 3)")), "{v:?}");
+        assert!(v.iter().any(|m| m.starts_with("render-core (level 3) depends on first-light")), "{v:?}");
     }
 
     #[test]

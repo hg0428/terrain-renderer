@@ -1,0 +1,15 @@
+[package]
+name = "graph"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 2: the render graph (decision 0006): passes as data executed by their owners, transient/imported/persistent/history resources, derived load and store actions, culling, pooling and a per-pass profiling mode."
+
+[dependencies]
+gpu.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true
+bytemuck.workspace = true

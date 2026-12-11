@@ -45,16 +45,37 @@ fn main() {
     }
     drop(textures);
 
-    // 2. Encoder creation and submit when nothing changed.
-    let mut runs = Vec::new();
-    for _ in 0..2_000 {
-        let start = Instant::now();
-        let enc = device.encoder("empty");
-        device.submit(QueueKind::Graphics, enc);
-        runs.push(start.elapsed().as_secs_f64() * 1e6);
+    // 2. Encoder creation and submit when nothing changed, with GPU timing on (the default:
+    //    on Metal, two marker command buffers per submit) and off.
+    //    Fresh devices with default tables, so only timing differs (the big table above
+    //    changes the cost, measured separately below).
+    let timed = Device::new(&DeviceDesc { label: "bench, timed".into(), ..Default::default() }).expect("device");
+    let untimed = Device::new(&DeviceDesc { label: "bench, untimed".into(), timing: Timing::Off, ..Default::default() }).expect("device");
+    for (name, d) in [("default tables, timing on", &timed), ("default tables, timing off", &untimed), ("65,536-slot texture table, timing on", &device)] {
+        let mut runs = Vec::new();
+        for _ in 0..2_000 {
+            let start = Instant::now();
+            let enc = d.encoder("empty");
+            d.submit(QueueKind::Graphics, enc);
+            runs.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        d.wait_idle().unwrap();
+        // The same, one at a time with the GPU idle: the CPU cost of a submit without
+        // backpressure from Metal's in-flight command-buffer limit.
+        let mut isolated = Vec::new();
+        for _ in 0..500 {
+            d.wait_idle().unwrap();
+            let start = Instant::now();
+            let enc = d.encoder("empty");
+            d.submit(QueueKind::Graphics, enc);
+            isolated.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        d.wait_idle().unwrap();
+        let t = d.table_stats();
+        println!("\nempty encoder + submit, tables unchanged ({name}): {:.1} µs back to back, {:.1} µs with the GPU idle", median(runs), median(isolated));
+        println!("  table: {} textures live, {} bound, {} rebuilds so far", t.textures_live, t.textures_bound, t.rebuilds);
     }
-    device.wait_idle().unwrap();
-    println!("\nempty encoder + submit, tables unchanged: {:.1} µs", median(runs));
+    drop((timed, untimed));
 
     // 3. Uploads: 64 MiB in 1 MiB pieces, through the encoder's staging belt and through
     //    Device::write_buffer, timed to completion.

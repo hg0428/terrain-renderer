@@ -1,0 +1,21 @@
+[package]
+name = "wesl-spike"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Lab experiment: can the wesl crate be our shader composition layer? Findings in README.md."
+
+[dependencies]
+wesl = { version = "0.6.0", features = ["naga-ext"] }
+# SyntaxNode (decl.ident()) is not re-exported by wesl; same version, same features wesl turns on.
+wgsl-parse = { version = "0.6.0", features = ["wesl", "naga-ext"] }
+precision.workspace = true
+determinism.workspace = true
+gpu.workspace = true
+naga = { version = "31.0.1", default-features = false, features = ["wgsl-in"], optional = true }
+
+[features]
+# Direct naga (parse + validate without a device). tools/check-layers forbids naga outside `gpu`
+# (decision 0002), so this is off by default and the spike validates through gpu::Device.
+naga = ["dep:naga"]

@@ -231,7 +231,7 @@ Every content layer (terrain, trees, grass, rocks, snow, water, buildings) answe
 | Cost follows change and visibility | Retained scene + deltas, GPU-driven culling, one metric |
 | Multiple renderers per process | No globals; all state in `Renderer` |
 | Reproducible output | Explicit time and seeds; deterministic mode. **Open:** whether deterministic mode also returns same-frame observations (RL metadata wants them) instead of 1–2-frame-old ones |
-| Exact precision anywhere | f64 API, `GpuPos` on the GPU, render space per view |
+| Exact precision anywhere | f64 API (plus frame-relative placement far from the origin), fixed-point `GpuPos` on the GPU, render space per view ([0004](../decisions/0004-precision.md)) |
 
 ## 5. Mistakes other engines made, and what stops us repeating them
 
@@ -241,7 +241,7 @@ Each row has a **mechanism** and an **automated check**. "Verified" means checke
 |---|---|---|---|
 | **Shader/pipeline compile stutter** | Unreal: PSO precaching since 5.2, and Epic says it still needs a developer strategy (verified). Godot before 4.4 compiled on first sight; 4.4 added precompilation and ubershaders (verified). | Bounded manifest prewarmed at load; materials and features declare pipelines at registration; quality changes prewarm first | **Test:** zero pipeline creations after warm-up during reference flythroughs and quality changes. **Honest cost:** wgpu on Metal has no persistent pipeline cache, so the manifest recompiles every launch. That makes manifest size a **load-time budget** too. |
 | **Shader variant explosion** | Unity: variants are the product of keyword sets, hurting build time, size and memory (verified) | Shading model × stack-profile class, uniform branches inside a class | **CI:** manifest size budget per build; fails if exceeded |
-| **Precision retrofitted late** | Unreal 5 added double-precision Large World Coordinates on top of a float engine; the initial bound stayed ~21 km and jitter persisted before 5.4 (verified) | f64 API and split `GpuPos` from the first frame | **Golden tests:** a scene shifted by whole sectors (~1e9 m) renders bit-identically (tests the integer path); shifted by an arbitrary amount, it matches within a sub-millimetre render-space tolerance |
+| **Precision retrofitted late** | Unreal 5 added double-precision Large World Coordinates on top of a float engine; the initial bound stayed ~21 km and jitter persisted before 5.4 (verified) | f64 API and fixed-point `GpuPos` from the first frame ([0004](../decisions/0004-precision.md)) | **Conformance tests** (`tools/conformance`, running on Metal): a scene and camera shifted together by any fixed-point amount give bit-identical render-space positions (0 of 4,096 pairs differ); the shader matches its CPU mirror bit for bit on Metal; neighbouring chunks meet exactly. A shift applied in f64 rounds each position to the 1.9 µm grid, so it agrees to that. Golden images of a shifted scene: not yet (needs F3's scene) |
 | **Engine owns the loop and global state** | Common in game engines (believed) | Library design; host services; no threads; no globals | **Test:** two renderers in one process; a thread-count check that we spawn none |
 | **Rebuilding render data from the whole scene every frame** | Common in older immediate-mode designs (believed). Bevy 0.20's GPU-driven path already extracts only changed meshes (`Changed<…>` filters in `extract_meshes_for_gpu_building`, verified), which is the approach we take everywhere. | Retained scene + delta queue + dirty-range uploads | **Benchmark:** 1M static instances, steady state: zero allocations (counting allocator) and flat CPU time |
 | **Fragmented render pipelines** | Unity's built-in, URP and HDRP; Godot's three renderers (believed) | One pipeline; tiers are settings; the no-bindless fallback is the only divergence | **CI:** golden scenes on every tier |
@@ -296,7 +296,7 @@ Rust has no garbage collector, so GC hitches don't apply.
 2. GI and distant-shadow approach.
 3. High-tier layering method (parity error and frame cost).
 4. Frames in flight default (2 proposed).
-5. Sector size for `GpuPos` (4096 m proposed).
+5. ~~Sector size for `GpuPos`~~ **Answered** by [0004](../decisions/0004-precision.md): no sectors; 64-bit fixed point with 8192 m units and 1.9 µm steps.
 6. Which subsystems from §6 are needed for the first recreation target (autumn ridges): at least clouds and the display transform.
 
 ## Sources

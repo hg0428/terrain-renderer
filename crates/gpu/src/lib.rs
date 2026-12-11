@@ -1,8 +1,9 @@
 //! `gpu`: level 1 of the renderer ([architecture §4](../../../docs/architecture.md)).
 //!
 //! Our own GPU types over wgpu. wgpu is an implementation detail: no wgpu type appears in this
-//! crate's public API except in the feature-gated [`interop`] module (decision 0002), and no
-//! other crate in the workspace may depend on wgpu (checked by `tools/check-layers`).
+//! crate's public API except in the `interop` module (decision 0002; built only with the
+//! `interop` feature), and no other crate in the workspace may depend on wgpu (checked by
+//! `tools/check-layers`).
 //!
 //! # Binding model (decision 0003)
 //!
@@ -40,6 +41,8 @@
 //! # Ok::<(), gpu::Error>(())
 //! ```
 
+#![warn(missing_docs)]
+
 mod binding;
 mod device;
 mod encoder;
@@ -51,7 +54,10 @@ mod pool;
 mod readback;
 mod resource;
 mod shader;
+mod shader_info;
+mod staging;
 mod surface;
+mod sync;
 mod tables;
 mod timer;
 
@@ -59,8 +65,8 @@ mod timer;
 pub mod interop;
 
 pub use binding::{Binding, BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, MAX_PASS_SETS, StorageAccess};
-pub use device::{AdapterInfo, Backend, Caps, Device, DeviceDesc, DeviceType, Features, Limits, PowerPreference, QueueKind, Submission};
-pub use encoder::{ColorAttachment, ComputePass, DepthAttachment, Encoder, IndexFormat, Load, RenderPass, RenderPassDesc};
+pub use device::{AdapterInfo, Backend, Caps, Device, DeviceDesc, DeviceType, Features, Limits, PowerPreference, QueueKind, Submission, Timing};
+pub use encoder::{ColorAttachment, ComputePass, DepthAttachment, Encoder, IndexFormat, Load, MAX_COLOR_ATTACHMENTS, RenderPass, RenderPassDesc};
 pub use error::{Error, Result};
 pub use format::{Format, SampleKind};
 pub use memory::{MemoryPool, MemoryReport, PoolUsage};
@@ -69,13 +75,14 @@ pub use pipeline::{
     RenderPipelineDesc, StepMode, Topology, VertexAttribute, VertexFormat, VertexLayout,
 };
 pub use pool::{Pool, PoolDesc, PoolRange};
-pub use resource::{
-    AddressMode, Buffer, BufferDesc, BufferUsage, Filter, Sampler, SamplerDesc, Texture, TextureDesc, TextureDimension, TextureUsage, TextureView,
+pub use resource::{ComparisonSampler, 
+    AddressMode, Buffer, BufferDesc, BufferUsage, Filter, Sampler, SamplerDesc, Texture, TextureDesc, TextureDimension, TextureUsage, TextureView, TextureViewDesc,
 };
 pub use shader::{PRELUDE, Shader, ShaderDesc};
+pub use shader_info::{FunctionInfo, LaneOp, Reached, ShaderInfo};
 pub use surface::{PresentMode, Surface, SurfaceFrame, SurfaceOptions};
 pub use tables::{SamplerId, TableLimits, TableStats, TextureId};
-pub use timer::{PassTime, TimerReport};
+pub use timer::{Label, PassTime, SubmissionTime, TimeSource, TimerStatus};
 
 /// Handles are shared across threads (resource creation from loader threads, submission from
 /// the render thread); this fails to compile if one stops being `Send + Sync`.

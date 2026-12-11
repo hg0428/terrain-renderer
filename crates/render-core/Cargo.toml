@@ -1,0 +1,21 @@
+[package]
+name = "render-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 3: the renderer a game codes against (decision 0005): handles, the update queue, spaces, views, features and the frame loop."
+
+[dependencies]
+gpu.workspace = true
+graph.workspace = true
+host.workspace = true
+precision.workspace = true
+determinism.workspace = true
+shaders.workspace = true
+glam.workspace = true
+log.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+env_logger.workspace = true

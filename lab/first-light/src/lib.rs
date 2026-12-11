@@ -5,7 +5,7 @@
 //! reversed-Z with an infinite far plane.
 
 pub mod camera;
-pub mod heightmap;
+pub use terrain::heightmap;
 pub mod mesh;
 pub mod renderer;
 

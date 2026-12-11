@@ -1,0 +1,17 @@
+[package]
+name = "shaders"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 0: the shader library (WESL modules with bit-comparable Rust mirrors) and shader composition (wesl). No GPU dependency; GPU tests live in tools/conformance."
+
+[dependencies]
+glam.workspace = true
+precision.workspace = true
+determinism.workspace = true
+bytemuck.workspace = true
+# Composition (lab/wesl-spike, adopted 2026-12-11). naga-ext: binding_array. wgsl-parse is wesl's
+# own parser, named for `SyntaxNode` (canonical output order), which wesl doesn't re-export.
+wesl = { version = "0.6.0", features = ["naga-ext"] }
+wgsl-parse = { version = "0.6.0", features = ["wesl", "naga-ext"] }

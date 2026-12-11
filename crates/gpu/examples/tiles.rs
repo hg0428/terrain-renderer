@@ -253,7 +253,7 @@ fn main() -> std::result::Result<(), String> {
     }
     let device = Device::new(&DeviceDesc { label: "tiles".into(), ..Default::default() }).map_err(|e| e.to_string())?;
     let caps = device.caps();
-    println!("{} ({:?}), timers: {}", caps.adapter.name, caps.adapter.backend, device.timer_report().note);
+    println!("{} ({:?}), timers: {}", caps.adapter.name, caps.adapter.backend, device.timer_status().note);
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
     if shot.is_some() && exit_after.is_none() {

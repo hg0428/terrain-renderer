@@ -1,0 +1,11 @@
+[package]
+name = "host"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 0: the services a host lends the renderer (jobs, IO, memory budgets), with inline defaults. The renderer creates no threads of its own."
+
+[dependencies]
+log.workspace = true
+rayon = "1.12.0"

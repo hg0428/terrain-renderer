@@ -1,10 +1,12 @@
 // First light: planet surface. Lab shader, no quality bar.
 //
-// Render space: world-aligned axes with the camera at the origin. Chunk offsets arrive
-// already camera-relative (computed in f64 on the CPU), so no shader sees absolute planet
-// coordinates.
+// Render space: world-aligned axes with the camera at the origin. Positions arrive exact
+// (decision 0004): each chunk origin is a GpuPos and each vertex an i32 offset from it, and the
+// vertex shader converts them to render space with the view's FrameView. No shader sees an
+// absolute coordinate as a float.
 //
-// Compiled through `gpu`, which prepends its prelude (group 0: bindless tables, unused here).
+// Compiled through `gpu`, which prepends its prelude (group 0: bindless tables, unused here),
+// with the `precision` WGSL library appended (GpuPos, FrameView, fixed3_*, frame_*).
 
 struct View {
     view_proj: mat4x4<f32>,
@@ -12,19 +14,29 @@ struct View {
     sun: vec4<f32>,
     // x: vertical exaggeration, y: radius (m), z: sun illuminance scale, w: ambient.
     params: vec4<f32>,
-    // x: view index, y: chunk count.
+    // x: view index.
     index: vec4<u32>,
+    // The camera in the planet's frame (the world frame: the lab planet doesn't rotate).
+    frame: FrameView,
+};
+
+struct Chunk {
+    origin: GpuPos,
+    // Vertex offsets are in local units of 2^shift fixed-point steps.
+    shift: u32,
+    pad: u32,
 };
 
 // One entry per view in the frame; the draw's immediate says which.
 @group(1) @binding(0) var<storage, read> views: array<View>;
-@group(1) @binding(1) var<storage, read> offsets: array<vec4<f32>>;
+@group(1) @binding(1) var<storage, read> chunks: array<Chunk>;
 
 struct Draw { view: u32 };
 var<immediate> draw: Draw;
 
 struct VertexIn {
-    @location(0) local: vec3<f32>,
+    // Exact sea-level position: offset from the chunk origin in local units.
+    @location(0) local: vec3<i32>,
     @location(1) height: f32,
     @location(2) dir: vec3<f32>,
     @location(3) chunk: u32,
@@ -34,21 +46,39 @@ struct VertexIn {
 };
 
 struct VertexOut {
-    @builtin(position) clip: vec4<f32>,
+    @builtin(position) @invariant clip: vec4<f32>,
     @location(0) dir: vec3<f32>,
     @location(1) height: f32,
     @location(2) grad: vec3<f32>,
     @location(3) pos_rs: vec3<f32>,
 };
 
+// Exact: the chunk origin plus the integer offset, converted to render space once.
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     let view = views[draw.view];
+    let chunk = chunks[v.chunk];
+    let sea = frame_to_render(view.frame, fixed3_add_local(gpu_pos(chunk.origin), v.local, chunk.shift));
+    return finish(view, v, sea);
+}
+
+// Pre-F2, for comparison (`first-light cracks`): the chunk origin in render space plus an f32
+// offset. Each chunk rounds its own sum, so shared edges can disagree.
+// Its f32 offsets are a separate vertex stream (slot 1), bound only by this pipeline.
+@vertex
+fn vs_legacy(v: VertexIn, @location(6) local_f32: vec3<f32>) -> VertexOut {
+    let view = views[draw.view];
+    let chunk = chunks[v.chunk];
+    let origin = fixed3_sub(gpu_pos(chunk.origin), frame_origin(view.frame));
+    let sea = frame_dir_to_render(view.frame, origin + local_f32);
+    return finish(view, v, sea);
+}
+
+fn finish(view: View, v: VertexIn, sea: vec3<f32>) -> VertexOut {
     let exag = view.params.x;
-    let offset = offsets[view.index.x * view.index.y + v.chunk].xyz;
     // Ocean vertices sit at sea level; land is lifted by its (exaggerated) height.
     let lift = max(v.height, 0.0) * exag;
-    let pos = offset + v.local + v.dir * (lift - v.skirt);
+    let pos = sea + frame_dir_to_render(view.frame, v.dir) * (lift - v.skirt);
     var out: VertexOut;
     out.clip = view.view_proj * vec4<f32>(pos, 1.0);
     out.dir = v.dir;

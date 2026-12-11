@@ -84,7 +84,7 @@ fn synthetic_planet_matches_goldens() {
 
     let hm = Heightmap::synthetic(1024);
     let planet = mesh::build(&hm, 6.371e6, 16, 16);
-    let mut renderer = Renderer::new(device, &planet, &[Format::Rgba8UnormSrgb]).expect("renderer");
+    let mut renderer = Renderer::new(device, std::sync::Arc::new(planet), &[Format::Rgba8UnormSrgb]).expect("renderer");
     let bless = std::env::var_os("FIRST_LIGHT_BLESS").is_some();
     let mut failures = Vec::new();
 
@@ -164,7 +164,7 @@ fn rendering_is_repeatable() {
     };
     let hm = Heightmap::synthetic(256);
     let planet = mesh::build(&hm, 6.371e6, 4, 8);
-    let mut renderer = Renderer::new(device, &planet, &[Format::Rgba8UnormSrgb]).expect("renderer");
+    let mut renderer = Renderer::new(device, std::sync::Arc::new(planet), &[Format::Rgba8UnormSrgb]).expect("renderer");
     let shot = &shots()[0];
     let camera = shot.globe.camera(renderer.radius());
     let a = renderer.render_to_image(camera, 3600.0, 160, 90).unwrap();

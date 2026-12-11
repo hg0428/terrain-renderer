@@ -2,32 +2,57 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Format {
+    /// One 8-bit channel, normalized to 0..=1.
     R8Unorm,
+    /// Two 8-bit channels, normalized to 0..=1.
     Rg8Unorm,
+    /// Four 8-bit channels, normalized to 0..=1, stored linear.
     Rgba8Unorm,
+    /// Four 8-bit channels; RGB is sRGB-encoded (converted to and from linear by the GPU).
     Rgba8UnormSrgb,
+    /// `Rgba8Unorm` with blue and red swapped in memory (a common swapchain format).
     Bgra8Unorm,
+    /// `Rgba8UnormSrgb` with blue and red swapped in memory (the preferred surface format).
     Bgra8UnormSrgb,
+    /// 10 bits each for RGB and 2 for alpha, normalized; 4 bytes per texel.
     Rgb10a2Unorm,
+    /// Packed unsigned floats (11, 11 and 10 bits), no alpha; 4 bytes per texel, HDR colour.
     Rg11b10Ufloat,
+    /// One 16-bit float channel.
     R16Float,
+    /// Two 16-bit float channels.
     Rg16Float,
+    /// Four 16-bit float channels (HDR colour).
     Rgba16Float,
+    /// One 32-bit float channel. Not filterable without `Features::FLOAT32_FILTERABLE`.
     R32Float,
+    /// Two 32-bit float channels. Not filterable without `Features::FLOAT32_FILTERABLE`.
     Rg32Float,
+    /// Four 32-bit float channels. Not filterable without `Features::FLOAT32_FILTERABLE`.
     Rgba32Float,
+    /// One 32-bit unsigned integer channel, read as `u32` in WGSL.
     R32Uint,
+    /// Two 32-bit unsigned integer channels, read as `u32` in WGSL.
     Rg32Uint,
+    /// Four 32-bit unsigned integer channels, read as `u32` in WGSL.
     Rgba32Uint,
+    /// 32-bit float depth, no stencil (`texture_depth_*` in WGSL).
     Depth32Float,
 }
 
 /// What a shader gets when it reads a texture of this format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SampleKind {
-    Float { filterable: bool },
+    /// `texture_*<f32>` in WGSL.
+    Float {
+        /// Whether a filtering (linear) sampler may be used with it.
+        filterable: bool,
+    },
+    /// `texture_*<u32>` in WGSL; read with `textureLoad`, no sampler.
     Uint,
+    /// `texture_*<i32>` in WGSL; read with `textureLoad`, no sampler. No `Format` has it yet.
     Sint,
+    /// `texture_depth_*` in WGSL.
     Depth,
 }
 
@@ -86,10 +111,12 @@ impl Format {
         self.to_wgpu().block_copy_size(None).expect("our formats have one aspect")
     }
 
+    /// Whether reads and writes convert between sRGB and linear (the `*Srgb` formats).
     pub fn is_srgb(self) -> bool {
         matches!(self, Format::Rgba8UnormSrgb | Format::Bgra8UnormSrgb)
     }
 
+    /// Whether this is a depth format (usable as a `DepthAttachment`).
     pub fn is_depth(self) -> bool {
         matches!(self, Format::Depth32Float)
     }

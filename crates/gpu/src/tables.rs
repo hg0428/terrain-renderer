@@ -5,9 +5,9 @@
 //! - Freed slots are refilled with the placeholder at once and become reusable only after every
 //!   submission made before the free has completed on the GPU.
 //! - Only the prefix up to the highest slot ever used is bound (partially bound arrays). A small
-//!   uniform carries the bound lengths, and the prelude clamps every index to them, so an
-//!   out-of-range or stale index reads the placeholder instead of unbound memory. (The lengths
-//!   live in a read-only storage buffer: wgpu forbids uniform buffers next to binding arrays.)
+//!   read-only storage buffer carries the bound lengths (wgpu forbids uniform buffers next to
+//!   binding arrays), and the prelude clamps every index to them, so an out-of-range or stale
+//!   index reads the placeholder instead of unbound memory.
 //! - The bind group is rebuilt only when a table changed, at most once per encoder (tables are
 //!   snapshotted when an encoder is created). Rebuild cost grows with distinct bound textures:
 //!   0.1 ms at 1k, 2.4 ms at 16k, 20 ms at 65k on the M3 Max (`cargo bench -p gpu`).
@@ -30,6 +30,7 @@ pub struct SamplerId(pub(crate) u32);
 impl TextureId {
     /// The placeholder texture (magenta) every table starts with.
     pub const PLACEHOLDER: TextureId = TextureId(0);
+    /// The slot index, for the prelude's `tex` arguments.
     pub fn index(self) -> u32 {
         self.0
     }
@@ -38,6 +39,7 @@ impl TextureId {
 impl SamplerId {
     /// The placeholder sampler (linear, clamp to edge).
     pub const PLACEHOLDER: SamplerId = SamplerId(0);
+    /// The slot index, for the prelude's `smp` arguments.
     pub fn index(self) -> u32 {
         self.0
     }
@@ -46,7 +48,9 @@ impl SamplerId {
 /// Declared capacities of the tables. Capacity is nearly free; bound slots are what cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TableLimits {
+    /// Slots in the 2D texture table, placeholder included. Default 16384.
     pub textures_2d: u32,
+    /// Slots in the sampler table, placeholder included. Default 256.
     pub samplers: u32,
 }
 
@@ -63,9 +67,13 @@ pub struct TableStats {
     pub textures_live: u32,
     /// Length of the bound prefix (placeholder and freed slots included).
     pub textures_bound: u32,
+    /// Slots held by samplers (placeholder excluded).
     pub samplers_live: u32,
+    /// Length of the bound sampler prefix (placeholder and freed slots included).
     pub samplers_bound: u32,
+    /// Times the tables' bind group has been rebuilt.
     pub rebuilds: u64,
+    /// CPU time of the latest rebuild, in milliseconds.
     pub last_rebuild_ms: f64,
 }
 
@@ -126,10 +134,16 @@ impl<T: Clone> SlotTable<T> {
     }
 
     /// Frees `slot`. `submitted` is the number of submissions made so far.
+    ///
+    /// Freeing the placeholder or a free slot is a bug inside `gpu` (the public API frees each
+    /// slot once, on drop): debug builds panic, release builds log it and ignore the call.
     pub(crate) fn remove(&mut self, slot: u32, submitted: u64) {
-        assert!(slot != 0, "the placeholder slot is never freed");
         let i = slot as usize;
-        assert!(self.live[i], "slot {slot} of '{}' freed twice", self.name);
+        if slot == 0 || !self.live.get(i).copied().unwrap_or(false) {
+            debug_assert!(false, "slot {slot} of '{}' freed twice (or the placeholder)", self.name);
+            log::error!("gpu bug: slot {slot} of '{}' freed twice (or the placeholder); ignored", self.name);
+            return;
+        }
         self.entries[i] = self.placeholder.clone();
         self.live[i] = false;
         self.retiring.push((slot, submitted));
@@ -233,16 +247,27 @@ impl Tables {
 
     /// The current bind group, rebuilt first if anything changed.
     pub(crate) fn snapshot(&mut self, device: &wgpu::Device) -> wgpu::BindGroup {
-        if self.dirty || self.current.is_none() {
+        match &self.current {
+            Some(group) if !self.dirty => group.clone(),
+            _ => self.rebuild(device),
+        }
+    }
+
+    fn rebuild(&mut self, device: &wgpu::Device) -> wgpu::BindGroup {
+        {
             let start = Instant::now();
             let views: Vec<&wgpu::TextureView> = self.textures.bound().iter().collect();
             let samplers: Vec<&wgpu::Sampler> = self.samplers.bound().iter().collect();
             let lengths = [views.len() as u32, samplers.len() as u32, 0, 0];
-            let info = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("gpu table lengths"),
-                contents: bytemuck::cast_slice(&lengths),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+            // A new buffer each rebuild: older encoders still bind the previous one. On a lost
+            // device the mapping fails; keep the previous bind group (nothing will run anyway).
+            let Some(info) = crate::resource::init_buffer(device, "gpu table lengths", wgpu::BufferUsages::STORAGE, bytemuck::cast_slice(&lengths))
+            else {
+                if let Some(group) = &self.current {
+                    return group.clone();
+                }
+                return device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("gpu tables (lost device)"), layout: &self.layout, entries: &[] });
+            };
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gpu tables (group 0)"),
                 layout: &self.layout,
@@ -254,10 +279,10 @@ impl Tables {
             });
             self.stats.rebuilds += 1;
             self.stats.last_rebuild_ms = start.elapsed().as_secs_f64() * 1e3;
-            self.current = Some(group);
+            self.current = Some(group.clone());
             self.dirty = false;
+            group
         }
-        self.current.clone().expect("built above")
     }
 
     pub(crate) fn stats(&self) -> TableStats {
@@ -311,8 +336,9 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic(expected = "freed twice")]
-    fn double_free_panics() {
+    fn double_free_panics_in_debug_builds() {
         let mut t = SlotTable::new("t", 4, 'p');
         let a = t.insert('a', 0).unwrap();
         t.remove(a, 0);

@@ -1,0 +1,19 @@
+[package]
+name = "conformance"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "GPU conformance tests and benches for crates that may not depend on `gpu` themselves (level 0: precision, determinism)."
+
+[dependencies]
+gpu.workspace = true
+precision.workspace = true
+determinism.workspace = true
+shaders.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+
+[[bench]]
+name = "precision"
+harness = false

@@ -263,9 +263,9 @@ fn fs() -> @location(0) vec4<f32> {
     assert!(device.take_errors().is_empty());
     let (submitted, completed) = device.submission_counts();
     assert_eq!(submitted, completed, "readback waited for everything");
-    let timers = device.timer_report();
+    let timers = device.timer_status();
     if device.caps().adapter.backend == Backend::Metal {
-        assert!(!timers.enabled && timers.note.contains("Metal"));
+        assert!(timers.submissions && !timers.passes && timers.note.contains("Metal"));
     }
 }
 
@@ -307,4 +307,205 @@ fn device_creation_leaves_no_uncaptured_errors() {
     device.wait_idle().unwrap();
     assert!(device.take_errors().is_empty());
     assert!(device.lost().is_none());
+}
+
+/// Submission times come back without waiting on them, belong to the right submission, and
+/// fit inside the wall-clock time around a blocking wait.
+#[test]
+fn submission_times_come_back_and_fit_the_wall_clock() {
+    let device = device();
+    if !device.timer_status().submissions {
+        eprintln!("SKIPPED: no submission timing on this device ({})", device.timer_status().note);
+        return;
+    }
+    let out = device
+        .create_buffer(&BufferDesc { label: "out", size: 1 << 22, usage: BufferUsage::STORAGE, pool: MemoryPool::BUFFERS })
+        .unwrap();
+    let layout = device.create_binding_layout(&BindingLayoutDesc { label: "out", entries: &[BindingKind::Storage { read_only: false }] }).unwrap();
+    let set = device.create_binding_set(&layout, &[Binding::Buffer(&out)]).unwrap();
+    let shader = device
+        .create_shader(&ShaderDesc {
+            label: "busy",
+            source: "@group(1) @binding(0) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    var x = f32(g.x) * 1e-6;
+    for (var i = 0u; i < 2000u; i++) { x = fract(x * 1.0001 + 0.37) * 1.3; }
+    out[g.x] = x;
+}",
+        })
+        .unwrap();
+    let pipeline = device
+        .create_compute_pipeline(&ComputePipelineDesc { label: "busy", shader: &shader, entry: "main", sets: &[&layout], immediate_size: 0 })
+        .unwrap();
+    let mut numbers = Vec::new();
+    let start = std::time::Instant::now();
+    for k in 0..3 {
+        let mut enc = device.encoder(&format!("busy {k}"));
+        {
+            let mut pass = enc.compute_pass("busy", true);
+            pass.set_pipeline(&pipeline);
+            pass.set_binding_set(1, &set);
+            pass.dispatch(4096, 1, 1);
+        }
+        numbers.push(device.submit(QueueKind::Compute, enc).number);
+    }
+    device.wait_idle().unwrap();
+    let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+    let times: Vec<SubmissionTime> = numbers.iter().map(|&n| device.submission_time(n).expect("time came back")).collect();
+    let total: f64 = times.iter().map(|t| t.gpu_ms).sum();
+    eprintln!("3 submissions: {:?} ms GPU, {wall_ms:.3} ms wall", times.iter().map(|t| t.gpu_ms).collect::<Vec<_>>());
+    for (k, t) in times.iter().enumerate() {
+        assert_eq!(t.label.as_str(), format!("busy {k}"));
+        assert!(t.gpu_ms > 0.0);
+    }
+    assert!(total <= wall_ms, "GPU time {total} ms exceeds the wall-clock time {wall_ms} ms");
+    assert_eq!(device.latest_submission_time().unwrap().number, *numbers.last().unwrap());
+    assert!(device.take_errors().is_empty());
+}
+
+/// After the device is lost (here: destroyed), nothing panics: creation fails with
+/// `DeviceLost`, recording and submitting are harmless, and waiting reports the loss.
+#[test]
+fn a_lost_device_fails_with_values_not_panics() {
+    let device = device();
+    let buffer = device.create_buffer(&BufferDesc { label: "before", size: 256, usage: BufferUsage::STORAGE | BufferUsage::COPY_DST, pool: MemoryPool::BUFFERS }).unwrap();
+    device.destroy();
+    let reason = device.lost().expect("device reports itself lost");
+    eprintln!("lost: {reason}");
+    let created = device.create_buffer(&BufferDesc { label: "after", size: 256, usage: BufferUsage::STORAGE, pool: MemoryPool::BUFFERS });
+    assert!(matches!(created, Err(Error::DeviceLost(_))), "{:?}", created.err());
+    let texture = device.create_texture(&TextureDesc::d2("after", 4, 4, Format::Rgba8Unorm, TextureUsage::SAMPLED, MemoryPool::TEXTURES));
+    assert!(matches!(texture, Err(Error::DeviceLost(_))), "{:?}", texture.err());
+    device.write_buffer(&buffer, 0, &[0u8; 16]);
+    let mut enc = device.encoder("after loss");
+    assert!(matches!(enc.upload(&buffer, 0, &[1u8; 16]), Err(Error::DeviceLost(_))));
+    let sub = device.submit(QueueKind::Graphics, enc);
+    assert!(matches!(device.wait(&sub), Err(Error::DeviceLost(_)) | Ok(())));
+    assert!(matches!(device.read_buffer(&buffer, 0, 16), Err(Error::DeviceLost(_))));
+    let _ = device.take_errors();
+}
+
+/// Staging memory is counted in the STAGING pool, reused once the GPU is done with it (so
+/// repeated uploads don't grow it), bounded by a budget, and released by `trim_staging`.
+#[test]
+fn staging_is_counted_reused_budgeted_and_trimmed() {
+    let device = device();
+    let dst = device.create_buffer(&BufferDesc { label: "dst", size: 4 << 20, usage: BufferUsage::STORAGE | BufferUsage::COPY_DST | BufferUsage::COPY_SRC, pool: MemoryPool::BUFFERS }).unwrap();
+    let staging = |d: &Device| d.memory_report().pools.iter().find(|(p, _)| *p == "staging").map(|(_, u)| u.bytes).unwrap_or(0);
+    let data: Vec<u8> = (0..(3u32 << 20)).map(|i| (i * 7) as u8).collect();
+    let mut after_first = 0;
+    for round in 0..6 {
+        let mut enc = device.encoder("upload");
+        for k in 0..3 {
+            enc.upload(&dst, k << 20, &data[(k as usize) << 20..((k as usize) + 1) << 20]).unwrap();
+        }
+        let sub = device.submit(QueueKind::Transfer, enc);
+        device.wait(&sub).unwrap();
+        if round == 0 {
+            after_first = staging(&device);
+        }
+    }
+    assert!(after_first >= 3 << 20, "staging counted: {after_first}");
+    assert_eq!(staging(&device), after_first, "steady state reuses chunks instead of creating more");
+    assert_eq!(device.read_buffer(&dst, 0, 3 << 20).unwrap(), data, "contents arrived");
+    // An encoder dropped without submitting gives its chunks back: still counted, reused next.
+    let mut enc = device.encoder("abandoned");
+    for k in 0..3 {
+        enc.upload(&dst, k << 20, &data[..1 << 20]).unwrap();
+    }
+    drop(enc);
+    assert_eq!(staging(&device), after_first, "abandoned chunks kept, not destroyed");
+    let mut enc = device.encoder("after abandon");
+    for k in 0..3 {
+        enc.upload(&dst, k << 20, &data[(k as usize) << 20..((k as usize) + 1) << 20]).unwrap();
+    }
+    device.wait(&device.submit(QueueKind::Transfer, enc)).unwrap();
+    assert_eq!(staging(&device), after_first, "and reused");
+    assert_eq!(device.read_buffer(&dst, 0, 3 << 20).unwrap(), data);
+    // A budget stops growth: an upload needing a new chunk fails with OverBudget.
+    device.set_budget(MemoryPool::STAGING, Some(after_first));
+    let mut enc = device.encoder("over");
+    for k in 0..3 {
+        enc.upload(&dst, k << 20, &data[..1 << 20]).unwrap(); // reuses the existing chunks
+    }
+    let err = enc.upload(&dst, 3 << 20, &data[..1 << 20]);
+    assert!(matches!(err, Err(Error::OverBudget { .. })), "{:?}", err.err());
+    device.wait(&device.submit(QueueKind::Transfer, enc)).unwrap();
+    device.set_budget(MemoryPool::STAGING, None);
+    device.wait_idle().unwrap();
+    let released = device.trim_staging(0);
+    assert_eq!(released, after_first);
+    assert_eq!(staging(&device), 0);
+    assert!(device.take_errors().is_empty());
+}
+
+fn pool_bytes(device: &Device, pool: &str) -> u64 {
+    device.memory_report().pools.iter().find(|(p, _)| *p == pool).map(|(_, u)| u.bytes).unwrap_or(0)
+}
+
+/// Misuse that wgpu would panic on, or that would corrupt `gpu`'s state, is refused and
+/// reported instead (philosophy §8).
+#[test]
+fn misuse_is_refused_and_reported_not_panicked_on() {
+    let device = device();
+    // A range freed into the wrong pool.
+    let desc = PoolDesc { label: "a", capacity: 8, extra_usage: BufferUsage::empty(), memory: MemoryPool::BUFFERS };
+    let mut a: Pool<u32> = Pool::new(&device, &desc).unwrap();
+    let mut b: Pool<u32> = Pool::new(&device, &PoolDesc { label: "b", ..desc }).unwrap();
+    let range = a.alloc(4).unwrap();
+    b.free(range);
+    assert_eq!((a.used(), b.used()), (4, 0), "nothing was freed");
+    let errors = device.take_errors();
+    assert!(errors.iter().any(|e| e.contains("another pool")), "{errors:?}");
+
+    // Mips past the texture's levels.
+    let tex = device
+        .create_texture(&TextureDesc::d2("one mip", 4, 4, Format::Rgba8Unorm, TextureUsage::SAMPLED | TextureUsage::COPY_DST | TextureUsage::COPY_SRC, MemoryPool::TEXTURES))
+        .unwrap();
+    assert!(matches!(device.write_texture(&tex, 1, &[0; 16]), Err(Error::Invalid(_))));
+    assert!(matches!(device.write_texture(&tex, 40, &[0; 4]), Err(Error::Invalid(_))));
+    let dst = device.create_buffer(&BufferDesc { label: "dst", size: 4096, usage: BufferUsage::COPY_DST, pool: MemoryPool::STAGING }).unwrap();
+    let mut enc = device.encoder("mips");
+    assert!(matches!(enc.copy_texture_to_buffer(&tex, 33, &dst), Err(Error::Invalid(_))));
+
+    // A vertex or index buffer offset past the end.
+    let target = device.create_texture(&TextureDesc::d2("rt", 4, 4, Format::Rgba8Unorm, TextureUsage::RENDER_TARGET, MemoryPool::TARGETS)).unwrap();
+    let vb = device.create_buffer(&BufferDesc { label: "vb", size: 64, usage: BufferUsage::VERTEX | BufferUsage::INDEX, pool: MemoryPool::BUFFERS }).unwrap();
+    {
+        let mut pass = enc.render_pass(&RenderPassDesc {
+            label: "offsets",
+            color: &[ColorAttachment { view: target.view(), load: Load::Clear([0.0; 4]), store: true }],
+            depth: None,
+            timed: false,
+        });
+        pass.set_vertex_buffer(0, &vb, 65);
+        pass.set_index_buffer(&vb, 1 << 40, IndexFormat::U32);
+        pass.set_vertex_buffer(0, &vb, 64); // the end itself is a valid, empty slice
+    }
+    device.wait(&device.submit(QueueKind::Graphics, enc)).unwrap();
+    let errors = device.take_errors();
+    assert_eq!(errors.iter().filter(|e| e.contains("past the end")).count(), 2, "{errors:?}");
+
+    // An empty initial content still makes a 4-byte buffer, and says so.
+    let empty = device.create_buffer_init(&BufferDesc { label: "empty", size: 0, usage: BufferUsage::STORAGE, pool: MemoryPool::BUFFERS }, &[]).unwrap();
+    assert_eq!(empty.size(), 4);
+}
+
+/// A view keeps its texture's memory accounted and its table slot taken until the last handle
+/// goes, because that is when the GPU memory is actually released.
+#[test]
+fn views_keep_their_texture_accounted_until_the_last_handle_drops() {
+    let device = device();
+    let before = pool_bytes(&device, "textures");
+    let live_before = device.table_stats().textures_live;
+    let tex = solid(&device, [1, 2, 3, 4]);
+    let view = tex.view().clone();
+    let bytes = pool_bytes(&device, "textures") - before;
+    assert!(bytes > 0);
+    drop(tex);
+    assert_eq!(pool_bytes(&device, "textures") - before, bytes, "the view still holds the memory");
+    assert_eq!(device.table_stats().textures_live, live_before + 1, "and the table slot");
+    drop(view);
+    assert_eq!(pool_bytes(&device, "textures"), before);
+    assert_eq!(device.table_stats().textures_live, live_before);
 }

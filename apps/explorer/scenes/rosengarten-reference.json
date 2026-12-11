@@ -1,0 +1,13 @@
+{
+  "latitude": 46.425,
+  "longitude": 11.585,
+  "altitude_m": 1630.0,
+  "heading_degrees": 76.0,
+  "pitch_degrees": 9.0,
+  "vertical_fov_degrees": 44.0,
+  "sun_azimuth_degrees": 250.0,
+  "sun_elevation_degrees": 11.0,
+  "sun_lux": 38000.0,
+  "sun_color": [1.3, 0.9, 0.58],
+  "exposure_ev100": 12.0
+}

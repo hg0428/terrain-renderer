@@ -1,0 +1,53 @@
+{
+  "name": "Material Sandbox",
+  "camera": {
+    "position": [0.0, 2.4, 8.2],
+    "target": [0.0, 0.77, 0.0],
+    "vertical_fov_degrees": 43.0
+  },
+  "lighting": {
+    "sun_direction": [-0.45, 0.8, 0.42],
+    "sun_radiance": [3.2, 3.08, 2.85],
+    "sky_zenith": [0.22, 0.42, 0.75],
+    "sky_horizon": [0.73, 0.82, 0.93],
+    "sky_ground": [0.46, 0.45, 0.43],
+    "exposure": 1.25
+  },
+  "objects": [
+    {
+      "mesh": "plane", "position": [0.0, 0.0, 0.0], "scale": [900.0, 1.0, 900.0],
+      "material": { "base_color": [0.92, 0.92, 0.92], "roughness": 0.86, "metallic": 0.0 },
+      "show_in_empty_scene": true
+    },
+    {
+      "mesh": "sphere", "position": [-3.15, 0.53, 0.0], "scale": [0.53, 0.53, 0.53],
+      "material": { "base_color": [0.18, 0.18, 0.18], "roughness": 0.83, "metallic": 0.0 },
+      "casts_shadow": true
+    },
+    {
+      "mesh": "sphere", "position": [-1.89, 0.53, 0.0], "scale": [0.53, 0.53, 0.53],
+      "material": { "base_color": [0.06, 0.19, 0.52], "roughness": 0.47, "metallic": 0.0 },
+      "casts_shadow": true
+    },
+    {
+      "mesh": "sphere", "position": [-0.63, 0.53, 0.0], "scale": [0.53, 0.53, 0.53],
+      "material": { "base_color": [0.06, 0.19, 0.52], "roughness": 0.13, "metallic": 0.0 },
+      "casts_shadow": true
+    },
+    {
+      "mesh": "sphere", "position": [0.63, 0.53, 0.0], "scale": [0.53, 0.53, 0.53],
+      "material": { "base_color": [0.78, 0.78, 0.78], "roughness": 0.18, "metallic": 1.0 },
+      "casts_shadow": true
+    },
+    {
+      "mesh": "sphere", "position": [1.89, 0.53, 0.0], "scale": [0.53, 0.53, 0.53],
+      "material": { "base_color": [0.93, 0.60, 0.28], "roughness": 0.28, "metallic": 1.0 },
+      "casts_shadow": true
+    },
+    {
+      "mesh": "sphere", "position": [3.15, 0.53, 0.0], "scale": [0.53, 0.53, 0.53],
+      "material": { "base_color": [0.93, 0.60, 0.28], "roughness": 0.70, "metallic": 1.0 },
+      "casts_shadow": true
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+[package]
+name = "terrain"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Elevation tiles, a cooker, and host-driven terrain streaming"
+
+[features]
+heightmap = ["dep:image"]
+
+[dependencies]
+bytemuck.workspace = true
+crc32fast = "1"
+glam.workspace = true
+host.workspace = true
+image = { workspace = true, optional = true }
+lod.workspace = true
+lighting.workspace = true
+render-core.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+post.workspace = true
+
+[[bin]]
+name = "cook-elevation"
+path = "src/bin/cook_elevation.rs"
+required-features = ["heightmap"]
+
+[[example]]
+name = "stream_elevation"
+path = "examples/stream_elevation.rs"

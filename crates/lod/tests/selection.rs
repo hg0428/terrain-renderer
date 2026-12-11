@@ -1,0 +1,249 @@
+use std::collections::BTreeMap;
+
+use glam::DVec3;
+use lod::{
+    Budget, DrawCost, Node, Quality, Residency, Selection, SelectionError, Selector, Source, Sphere,
+};
+
+#[derive(Default)]
+struct Tree {
+    roots: Vec<u8>,
+    nodes: BTreeMap<u8, (Node, Vec<u8>)>,
+}
+
+impl Tree {
+    fn add(&mut self, key: u8, error: f64, residency: Residency, children: Vec<u8>) {
+        self.nodes.insert(
+            key,
+            (
+                Node {
+                    bounds: Sphere::new(DVec3::ZERO, 1.0).unwrap(),
+                    geometric_error: error,
+                    cost: DrawCost {
+                        draws: 1,
+                        triangles: 24,
+                    },
+                    residency,
+                },
+                children,
+            ),
+        );
+    }
+
+    fn set_ready(&mut self, key: u8, residency: Residency) {
+        self.nodes.get_mut(&key).unwrap().0.residency = residency;
+    }
+}
+
+impl Source<u8> for Tree {
+    fn roots(&self) -> &[u8] {
+        &self.roots
+    }
+    fn node(&self, key: u8) -> Option<Node> {
+        self.nodes.get(&key).map(|entry| entry.0)
+    }
+    fn children(&self, key: u8) -> impl IntoIterator<Item = u8> {
+        self.nodes[&key].1.iter().copied()
+    }
+}
+
+const QUALITY: Quality = Quality {
+    target_pixels: 2.0,
+    hysteresis: 0.25,
+};
+
+fn keys(result: &Selection<u8>) -> Vec<u8> {
+    result.draws.iter().map(|draw| draw.key).collect()
+}
+
+fn requests(result: &Selection<u8>) -> Vec<u8> {
+    result.requests.iter().map(|request| request.key).collect()
+}
+
+fn select<'a>(selector: &'a mut Selector<u8>, tree: &Tree, budget: Budget) -> &'a Selection<u8> {
+    selector
+        .select(tree, QUALITY, budget, |_, node| Some(node.geometric_error))
+        .unwrap()
+}
+
+#[test]
+fn out_of_order_load_failure_and_eviction_keep_complete_coverage() {
+    let mut tree = Tree::default();
+    tree.roots.push(0);
+    tree.add(0, 12.0, Residency::Ready, vec![1, 2, 3, 4]);
+    for i in 1..=4 {
+        tree.add(i, 1.0, Residency::Missing, Vec::new());
+    }
+    let mut selector = Selector::default();
+    let budget = Budget {
+        requests: 2,
+        ..Budget::UNLIMITED
+    };
+    let initial = select(&mut selector, &tree, budget);
+    assert_eq!(keys(initial), [0]);
+    assert_eq!(requests(initial), [1, 2]);
+
+    tree.set_ready(1, Residency::Pending);
+    tree.set_ready(2, Residency::Ready);
+    let waiting = select(&mut selector, &tree, budget);
+    assert_eq!(keys(waiting), [0]);
+    assert_eq!(requests(waiting), [3, 4]);
+
+    tree.set_ready(1, Residency::Unavailable);
+    let failed = select(&mut selector, &tree, budget);
+    assert_eq!(keys(failed), [0]);
+    assert!(failed.requests.is_empty());
+
+    tree.set_ready(1, Residency::Missing);
+    tree.set_ready(4, Residency::Ready);
+    tree.set_ready(3, Residency::Ready);
+    let retry = select(&mut selector, &tree, budget);
+    assert_eq!(keys(retry), [0]);
+    assert_eq!(requests(retry), [1]);
+
+    tree.set_ready(1, Residency::Ready);
+    let fine = select(&mut selector, &tree, budget);
+    assert_eq!(keys(fine), [1, 2, 3, 4]);
+    assert_eq!(
+        fine.cost,
+        DrawCost {
+            draws: 4,
+            triangles: 96
+        }
+    );
+    assert!(fine.requests.is_empty());
+
+    // Even an offscreen sibling must be ready. A subsequent camera move may reveal it.
+    tree.set_ready(3, Residency::Missing);
+    let evicted = selector
+        .select(&tree, QUALITY, budget, |key, node| {
+            (key != 3).then_some(node.geometric_error)
+        })
+        .unwrap();
+    assert_eq!(keys(evicted), [0]);
+    assert_eq!(requests(evicted), [3]);
+}
+
+#[test]
+fn shared_draw_budgets_favor_the_highest_error_regardless_of_root_order() {
+    let mut tree = Tree::default();
+    tree.roots.extend([10, 20]);
+    tree.add(10, 2.5, Residency::Ready, vec![11, 12]);
+    tree.add(20, 3.5, Residency::Ready, vec![21, 22]);
+    for leaf in [11, 12, 21, 22] {
+        tree.add(leaf, 1.0, Residency::Ready, Vec::new());
+    }
+    let mut selector = Selector::default();
+    for draw in [
+        DrawCost {
+            draws: 3,
+            triangles: 200,
+        },
+        DrawCost {
+            draws: 50,
+            triangles: 72,
+        },
+    ] {
+        let budget = Budget {
+            draw,
+            ..Budget::UNLIMITED
+        };
+        assert_eq!(keys(select(&mut selector, &tree, budget)), [10, 21, 22]);
+        tree.roots.reverse();
+        assert_eq!(keys(select(&mut selector, &tree, budget)), [10, 21, 22]);
+    }
+    let budget = Budget {
+        checks: 0,
+        ..Budget::UNLIMITED
+    };
+    assert_eq!(keys(select(&mut selector, &tree, budget)), [10, 20]);
+}
+
+#[test]
+fn refine_and_coarsen_have_separate_thresholds() {
+    let mut tree = Tree::default();
+    tree.roots.push(10);
+    tree.add(10, 2.1, Residency::Ready, vec![11, 12]);
+    tree.add(11, 0.7, Residency::Ready, Vec::new());
+    tree.add(12, 0.6, Residency::Ready, Vec::new());
+    let mut selector = Selector::default();
+    assert_eq!(
+        keys(select(&mut selector, &tree, Budget::UNLIMITED)),
+        [11, 12]
+    );
+    tree.nodes.get_mut(&10).unwrap().0.geometric_error = 1.7;
+    assert_eq!(
+        keys(select(&mut selector, &tree, Budget::UNLIMITED)),
+        [11, 12]
+    );
+    tree.nodes.get_mut(&10).unwrap().0.geometric_error = 1.4;
+    assert_eq!(keys(select(&mut selector, &tree, Budget::UNLIMITED)), [10]);
+    tree.nodes.get_mut(&10).unwrap().0.geometric_error = 1.7;
+    assert_eq!(keys(select(&mut selector, &tree, Budget::UNLIMITED)), [10]);
+}
+
+#[test]
+fn request_budget_keeps_the_highest_priority_even_if_discovered_later() {
+    let mut tree = Tree::default();
+    tree.roots.extend([0, 30]);
+    tree.add(0, 10.0, Residency::Ready, vec![2, 1]);
+    tree.add(30, 5.0, Residency::Ready, vec![31]);
+    tree.add(31, 16.0, Residency::Ready, vec![34, 33, 32]);
+    for key in [1, 2, 32, 33, 34] {
+        tree.add(key, 0.8, Residency::Missing, Vec::new());
+    }
+    let mut selector = Selector::default();
+    let budget = Budget {
+        requests: 2,
+        ..Budget::UNLIMITED
+    };
+    let result = select(&mut selector, &tree, budget);
+    assert_eq!(keys(result), [0, 31]);
+    assert_eq!(requests(result), [32, 33]);
+    assert!(
+        result
+            .requests
+            .iter()
+            .all(|request| request.parent == 31 && request.priority_pixels == 16.0)
+    );
+}
+
+#[test]
+fn rejects_missing_coverage_invalid_metadata_and_cycles() {
+    let mut tree = Tree::default();
+    tree.roots.push(7);
+    let mut selector = Selector::default();
+    let project = |_, node: &Node| Some(node.geometric_error);
+    assert!(matches!(
+        selector.select(&tree, QUALITY, Budget::UNLIMITED, project),
+        Err(SelectionError::MissingMetadata(7))
+    ));
+    tree.add(7, 8.0, Residency::Pending, vec![7]);
+    assert!(matches!(
+        selector.select(&tree, QUALITY, Budget::UNLIMITED, project),
+        Err(SelectionError::UnreadyRoot(7))
+    ));
+    tree.set_ready(7, Residency::Ready);
+    assert!(matches!(
+        selector.select(&tree, QUALITY, Budget::UNLIMITED, project),
+        Err(SelectionError::RepeatedKey(7))
+    ));
+    let budget = Budget {
+        draw: DrawCost {
+            draws: 1,
+            triangles: 0,
+        },
+        ..Budget::UNLIMITED
+    };
+    assert!(matches!(
+        selector.select(&tree, QUALITY, budget, project),
+        Err(SelectionError::InsufficientRootBudget(DrawCost {
+            draws: 1,
+            triangles: 24
+        }))
+    ));
+    assert!(matches!(
+        selector.select(&tree, QUALITY, Budget::UNLIMITED, |_, _| Some(f64::NAN)),
+        Err(SelectionError::InvalidError(7))
+    ));
+}

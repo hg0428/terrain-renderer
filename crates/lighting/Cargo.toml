@@ -1,0 +1,16 @@
+[package]
+name = "lighting"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 3: lights in physical units, their update queue, and shadow cascades in render space (decision 0008)."
+
+[dependencies]
+render-core.workspace = true
+glam.workspace = true
+log.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+half.workspace = true

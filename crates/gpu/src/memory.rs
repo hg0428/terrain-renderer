@@ -9,32 +9,48 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 
-/// A named memory pool. Use the constants or your own `&'static str`.
+/// A named memory pool. Use the constants or your own `&'static str`. Pools are created on
+/// first use; the name is the identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MemoryPool(pub &'static str);
+pub struct MemoryPool(
+    /// The pool's name, as it appears in `MemoryReport` and `Error::OverBudget`.
+    pub &'static str,
+);
 
 impl MemoryPool {
+    /// General GPU buffers (vertex, index, storage, uniform, `Pool`s).
     pub const BUFFERS: MemoryPool = MemoryPool("buffers");
+    /// Textures that are not render targets.
     pub const TEXTURES: MemoryPool = MemoryPool("textures");
     /// Render targets and depth buffers.
     pub const TARGETS: MemoryPool = MemoryPool("targets");
     /// Staging and readback buffers.
     pub const STAGING: MemoryPool = MemoryPool("staging");
-    /// `gpu`'s own objects (table placeholders, timer buffers).
+    /// Reserved for `gpu`'s own objects (table placeholders, the table-lengths buffer, timer
+    /// buffers). Not used yet: those are not counted anywhere (README, known gaps).
     pub const INTERNAL: MemoryPool = MemoryPool("internal");
 }
 
+/// One pool's accounting. Bytes are what was requested (buffer sizes; texel bytes summed over
+/// mips and layers), not the driver's real allocations, which add alignment and metadata.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PoolUsage {
+    /// Bytes currently held by live objects.
     pub bytes: u64,
+    /// Highest `bytes` ever reached. Never reset.
     pub peak: u64,
+    /// Live objects counted in the pool.
     pub count: u32,
+    /// Budget in bytes, if one is set (`Device::set_budget`).
     pub budget: Option<u64>,
 }
 
+/// A snapshot of every pool's usage (`Device::memory_report`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MemoryReport {
+    /// Every pool that was ever allocated in or given a budget, sorted by name.
     pub pools: Vec<(&'static str, PoolUsage)>,
+    /// Sum of `bytes` over all pools.
     pub total_bytes: u64,
 }
 
@@ -67,7 +83,7 @@ impl MemoryTracker {
 /// Reserves `bytes` in `pool`, failing if a budget would be exceeded. The lease returns the
 /// bytes when dropped.
 pub(crate) fn reserve(tracker: &SharedTracker, pool: MemoryPool, bytes: u64) -> Result<MemoryLease> {
-    let mut t = tracker.lock().expect("memory tracker poisoned");
+    let mut t = crate::sync::lock(tracker);
     let usage = t.pools.entry(pool.0).or_default();
     if let Some(budget) = usage.budget
         && usage.bytes + bytes > budget {
@@ -87,11 +103,11 @@ pub(crate) struct MemoryLease {
 
 impl Drop for MemoryLease {
     fn drop(&mut self) {
-        if let Ok(mut t) = self.tracker.lock()
-            && let Some(u) = t.pools.get_mut(self.pool.0) {
-                u.bytes -= self.bytes;
-                u.count -= 1;
-            }
+        let mut t = crate::sync::lock(&self.tracker);
+        if let Some(u) = t.pools.get_mut(self.pool.0) {
+            u.bytes -= self.bytes;
+            u.count -= 1;
+        }
     }
 }
 

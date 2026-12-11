@@ -1,0 +1,15 @@
+[package]
+name = "precision"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 0: exact positions for the GPU (decision 0004): fixed-point GpuPos, reference frames, per-view origins, and the WGSL that converts them to render space."
+
+[dependencies]
+glam.workspace = true
+bytemuck.workspace = true
+
+[[bench]]
+name = "costs"
+harness = false

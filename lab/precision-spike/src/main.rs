@@ -12,10 +12,13 @@
 //! - `float S B`:      (p_off + (p_sec − c_sec)·S) − c_off                   (sector shift first)
 //! - `float S B+res`:  B, then minus the camera's f64 rounding residual
 //! - `fixed S`:        64-bit fixed point split as (hi: i32 = floor(x/S), lo: u32 = frac·2^32);
-//!                     integer subtraction with borrow, converted to f32 once at the end.
+//!   integer subtraction with borrow, converted to f32 once at the end.
 //! - `fixed S+res`:    the same, minus the camera's residual (sub-micrometre)
 //!
 //! `cargo run -p precision-spike --release`
+
+// Per-component loops over parallel arrays read more clearly with an index.
+#![allow(clippy::needless_range_loop)]
 
 use gpu::*;
 use std::time::Instant;
@@ -558,7 +561,9 @@ fn range(lab: &Lab) -> Result<()> {
 }
 
 /// ALU cost: each thread converts 256 positions held in registers, so memory traffic is
-/// negligible. Reported per conversion (one vec3), relative to the plain f32 subtraction.
+/// negligible. The loop also synthesizes its inputs (float-to-int conversions, bitcasts), so
+/// the figures are rough upper bounds, not a ranking; the hilo row in particular is not
+/// meaningful (its inputs are not a real hi/lo pair).
 fn cost(lab: &Lab) -> Result<()> {
     println!("\n== Cost: register-resident conversions (ALU only), median wall time of one dispatch ==");
     let body = |kind: &str| -> String {
@@ -606,7 +611,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
             }
             let t = Instant::now();
             lab.device.submit(QueueKind::Compute, enc);
-            lab.device.wait_idle();
+            lab.device.wait_idle()?;
             times.push(t.elapsed().as_secs_f64());
         }
         times.sort_by(f64::total_cmp);

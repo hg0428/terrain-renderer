@@ -1,0 +1,10 @@
+[package]
+name = "determinism"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 0: simulation time without f32 drift, stable and per-frame seeds, and the frozen pcg4d hash with its WGSL twin (decision 0007)."
+
+[dependencies]
+bytemuck.workspace = true

@@ -1,7 +1,8 @@
 # The renderer is its own Cargo workspace, separate from the simulator's.
 [workspace]
 resolver = "3"
-members = ["crates/gpu", "lab/first-light", "lab/bindless-spike", "lab/precision-spike", "tools/check-layers"]
+members = ["crates/gpu", "crates/precision", "crates/lod", "crates/shaders", "crates/determinism", "crates/host", "crates/graph", "crates/render-core", "crates/lighting", "crates/cull", "crates/material", "crates/mesh", "crates/post", "crates/terrain", "apps/explorer", "lab/first-light", "lab/bindless-spike", "lab/precision-spike",
+    "lab/timing-spike", "lab/wesl-spike", "tools/check-layers", "tools/conformance"]
 
 [workspace.package]
 edition = "2024"
@@ -22,7 +23,21 @@ serde_json = "1.0.157"
 bitflags = "2.9"
 raw-window-handle = "0.6.2"
 offset-allocator = "0.2.0"
+half = { version = "2.7.1", features = ["bytemuck"] }
 gpu = { path = "crates/gpu" }
+graph = { path = "crates/graph" }
+host = { path = "crates/host" }
+render-core = { path = "crates/render-core" }
+lighting = { path = "crates/lighting" }
+cull = { path = "crates/cull" }
+material = { path = "crates/material" }
+mesh = { path = "crates/mesh" }
+post = { path = "crates/post" }
+terrain = { path = "crates/terrain" }
+precision = { path = "crates/precision" }
+lod = { path = "crates/lod" }
+determinism = { path = "crates/determinism" }
+shaders = { path = "crates/shaders" }
 
 [profile.dev]
 opt-level = 1

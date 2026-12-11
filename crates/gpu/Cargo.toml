@@ -12,13 +12,20 @@ description = "Level 1: our GPU types over wgpu (decisions 0002 and 0003). The o
 interop = []
 
 [dependencies]
-wgpu.workspace = true
+# naga-ir: device-free shader analysis (src/shader_info.rs) without a second naga dependency.
+wgpu = { workspace = true, features = ["naga-ir"] }
 bitflags.workspace = true
 raw-window-handle.workspace = true
 pollster.workspace = true
 log.workspace = true
 bytemuck.workspace = true
 offset-allocator.workspace = true
+
+# Metal command-buffer markers for GPU timing (src/timer.rs). Both are already in the build
+# through wgpu-hal; versions match it.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2 = "0.6.3"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLCommandQueue", "MTLCommandBuffer", "objc2-core-foundation"] }
 
 [dev-dependencies]
 image.workspace = true

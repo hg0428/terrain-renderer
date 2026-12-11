@@ -1,6 +1,6 @@
 # Renderer — Plan
 
-Status: **draft 4, 2026-12-10.** Nothing is built.
+Status: **draft 4, 2026-12-11.** Foundations F1–F5 are built but not promoted (§4). Later tracks are in progress.
 - Draft 3 (approved) made **wgpu our only GPU layer, with no backends to maintain** ([decision 0001](decisions/0001-wgpu-only.md)).
 - Draft 4 replaces fixed phases with **open-ended tracks**: foundations first, then features by priority, then optional work beyond rendering (§4). The first external milestone is the game prototype (§4.4).
 
@@ -59,7 +59,8 @@ Related documents:
 **Status (2026-12-10): working, with one gap.** Details, commands and findings: `lab/first-light/README.md`.
 - Done: workspace and lab crate; heightmap loader; cube-sphere chunk mesh with camera-relative f64 offsets; reversed-Z infinite projection; explicit-time sun; placeholder ramp; globe camera; window app; `render(views, time)`; offscreen shots; golden-image test (three views of a synthetic planet, shown to fail on a deliberate change); chunk skirts against precision cracks; 13 tests in all.
 - Window verified by capturing its last presented frame; resize and interactive controls not yet exercised by a person.
-- Gap: **GPU frame time on Metal.** wgpu's timestamp queries gave out-of-order or implausible values on the M3, so the lab shows none there instead of a wrong number. `first-light bench` reports wall-clock frame time (an upper bound). Trustworthy per-pass GPU timing moves into F4.
+- Gap closed (2026-12-10): **GPU frame time on Metal.** wgpu's pass timestamps are wrong on the M3 (render passes end before they begin; passes in one encoder overlap). `gpu` now times each submission with Metal command-buffer markers, verified against wall time (`lab/timing-spike`). Per-pass times on Metal come from F4's profiling mode (one submission per pass), built 2026-12-11.
+- Ported onto `render-core` (2026-12-11): the planet is a `RenderFeature`. Goldens unchanged (same 1 and 3 pixels off by 1/255 as before), resize test passes, frame cost in the pre-port range.
 - Findings for the foundations: the M3 has 64-bit texture atomics and `SHADER_INT64_ATOMIC_MIN_MAX` (F9's software raster can exist there) but **not** `MULTI_DRAW_INDIRECT_COUNT` (F6 must not depend on it).
 
 **Not in week one:** level of detail, streaming, atmosphere, materials, multiple views. Those come next, as the foundations track (§4.1).
@@ -106,20 +107,78 @@ The plan is **open-ended**: three tracks instead of a fixed sequence of phases.
   - 21 `gpu` tests pass on the M3 Max (Metal), including cross-thread creation errors and a wrapped host device;
   - first-light runs on `gpu` with no wgpu dependency.
 - **Port result:** two of three golden views match the pre-port renderer exactly. The third has one pixel off by 1/255, traced to Metal compiling the dynamically indexed view array differently. Frame cost is unchanged.
+- **Gaps closed (2026-12-10):**
+  - GPU timing: per-submission times on Metal from command-buffer markers, verified against wall time (`lab/timing-spike`);
+  - errors as values: no panics on poisoned locks, misuse is recorded and returned by `take_errors`, and a lost device fails creation, waits, uploads and readback with `DeviceLost` (tested by destroying the device);
+  - staging memory: `gpu`'s own belt replaces wgpu's (which panics on a lost device); it is counted in `MemoryPool::STAGING`, bounded by budgets and trimmable;
+  - per-frame allocations: measured against the same frame in raw wgpu, `gpu`'s code makes none; using it adds 2 per submission inside wgpu (the boxed completion callback, and recording the group-0 bind);
+  - the resize path is exercised (`first-light --exit-after N --resize-test`);
+  - API docs: every public item documented (`missing_docs` on, 0 warnings), every public type `Debug`;
+  - misuse wgpu would panic on is refused and reported (buffer offsets past the end, mips past the levels, ranges freed into the wrong pool);
+  - the no-bindless fallback seam is checked against the built API ([0003 §4](decisions/0003-binding-model.md#4-hardware-without-bindless-seam-now-implementation-later)).
 - **Open against "done":**
   - tested only on Metal;
-  - GPU timing has never produced a number (off on Metal; the other path is unrun);
-  - per-frame allocations remain (listed in the README);
-  - 332 public items lack docs;
-  - no CI;
-  - no device-loss recovery;
+  - ~~per-pass GPU times on Metal~~: closed by F4's profiling mode (2026-12-11);
+  - no CI (it lives at the repository root, outside `renderer/`);
+  - ~~device loss is reported, not recovered from~~: `render-core`'s `recover` re-registers features on a new device (tested, 2026-12-11);
   - no no-bindless fallback, so browsers, GL and older mobile can't run it;
-  - `apps/explorer` doesn't exist, so first-light is the only user.
+  - `apps/explorer` exists and uses `gpu`, but another agent builds it; this track hasn't checked it as a user.
 - **Measured finding that changes guidance:** table rebuilds cost 2.4 ms at 16k distinct textures and 20 ms at 65k, so table changes must be batched.
+
+**F2 status (2026-12-10): built and tested on one machine; not promoted.** Decision [0004](decisions/0004-precision.md); details in [`crates/precision/README.md`](../crates/precision/README.md).
+- **Built:**
+  - `lab/precision-spike`: f32, hi/lo and sector-plus-float variants measured against fixed point on the GPU; the sector proposal lost (bound broken in 13–20 of 1,120 cases, CPU mismatch in ~170);
+  - the `precision` crate (level 0): `GpuPos` (64-bit fixed point, 1.9 µm steps, ±59 AU), `Pose` and `FrameView`, exact i32 local offsets, stable cell and periodic coordinates for procedural noise, and the WGSL library;
+  - `tools/conformance`, where level-0 crates get their GPU tests, with 7 precision tests;
+  - first-light ported: chunk origins uploaded once, one `FrameView` per view, i32 vertex offsets, `@invariant`.
+- **Measured:**
+  - GPU matches its CPU mirror bit for bit on Metal (25,600 cases); shifting scene and camera together changes no bits (4,096 pairs);
+  - crack pixels at chunk seams, 64 grazing views without skirts: 2,663 with f32 offsets (a mode that emulates pre-F2), 0 with exact positions;
+  - CPU `render` with 16 views: a third to a half less than the pre-F2 build (load not controlled), from removing 6,144 subtractions and a 98 KB upload per view; with 1 view, within noise;
+  - GPU cost, once Metal timing worked: exact positions add 6–9% to first-light's GPU frame time (16 views: 10.9 → 11.8 ms), a frame that is almost all vertex work.
+- **Open against "done":**
+  - tested only on Metal; on other backends only the error bound is promised, not bit equality;
+  - the vertex cost could be cut by sending only chunk-edge vertices through the exact path (an F6/F7 option);
+  - ~~the frame-relative camera API~~: settled as the spaces tree (decision 0005 §3) and built in `render-core`; a camera 2 m from a rock 30 AU out is exact to under 1 µm through a parent ship (tested). Instances in spaces wait for F6's GPU scene;
+  - F7's shift policy for LOD chunks of different sizes is open;
+  - golden images of a shifted scene wait for F3's scene;
+  - no CI.
+
+**F3, F4, F5 status (2026-12-11): built and tested on one machine; not promoted.** Decisions [0005](decisions/0005-core-api.md), [0006](decisions/0006-render-graph.md), [0007](decisions/0007-time-and-seeds.md).
+- **Built:**
+  - `host` (level 0): job, IO and budget traits a host lends the renderer, with inline defaults and a rayon pool for hosts without a job system (a panicking task is logged, not fatal);
+  - `determinism` (level 0): `SimTime` (f64; shaders get phases, offsets and a 4096 s local time, never absolute time), `Seed` with a frozen, versioned pcg4d derivation, and a WGSL twin;
+  - `graph` (level 2): passes as data, transient/imported/persistent/history resources, culling, pooled and aliased transients, derived load/store actions, a cached compiled form, a typed blackboard, and a profiling mode with per-pass GPU times on Metal;
+  - `render-core` (level 3): handles reservable from any thread, an ordered update queue, the spaces tree, views with history, features, the frame loop with frames in flight, the frame report, and device-loss recovery;
+  - First Light and Explorer both use the shared frame API. Explorer writes to the standard HDR and depth targets and uses the shared SDR output feature for both the window and captures;
+  - the graph resolves pass bindings against declared resources and caches the binding sets by their physical resources and layout. The steady-frame allocation check exercises this path.
+- **Measured:**
+  - determinism: 65,536 hash inputs bit-identical CPU vs GPU on Metal;
+  - graph: a steady frame allocates exactly what recording the same passes directly does (the graph's own overhead is zero);
+  - first-light through `render-core`: goldens unchanged, CPU 0.06 ms per frame with 1 view and 0.32 ms with 16 (pre-port range), GPU unchanged.
+- **Open against "done":**
+  - tested only on Metal; no CI;
+  - observations (core-model §8a), sensor outputs beyond colour, quality presets and prewarm manifests (F12) have slots in the design, not code;
+  - recording runs on one thread; per-group encoders for parallel recording (0006 §1) are not built;
+  - spaces can't be re-parented yet (a ship entering a planet's sphere of influence); it is additive (a `SetParent` update with a cycle check).
+
+**F11 and the lit path (2026-12-11): built and tested on one machine; not promoted.** Decisions [0008](decisions/0008-opaque-path-and-material-contract.md), [0009](decisions/0009-lit-path-contracts.md).
+- **Built:**
+  - `shaders` (level 0) now composes WESL (`shaders::compose`: imports, feature flags, constants, canonical output, cache keys, error attribution) and holds the shading contract (`shaders::surface`), MaterialX's BSDF lobes (`pbr::microfacet`) and the OpenPBR stack (`pbr::layered`), each with a Rust mirror and GPU conformance; `bsdf`, planned as its own level-0 crate, is this module;
+  - `render-core` gained the shader library (`ShaderLibrary`: compile once per link key, `shader_checked` rejects implicit derivatives, quad and subgroup operations reachable from material code) and `GpuTable` (dirty-run uploads);
+  - `material` (level 3): OpenPBR materials with handles and textures, `openpbr_evaluate`;
+  - `lighting` (level 3): directional lights in lux or candela placed in spaces, cascades anchored to a space at rest, one shadow atlas, gather-PCF, `light_surface`;
+  - `post` (level 4): tonemapping of every view into its target (six operators); `mesh` (level 4): static meshes forward-lit with shadows, the reference the lit path is tested with.
+- **Measured:** layered BSDF energy (white dielectric within 0.016 of 1, every layer combination ≤ 1.016); GPU vs mirror for 4096 random layer stacks (worst 34 % of a 1e-3 bound, with thin film); a sunlit sphere on a plane matching the mirrors per pixel (plane 3.2e-4, sphere 4.9e-3) with a black shadow.
+- **Open:** sky and ambient light (shadows are black), subsurface and transmission passes, environment layers (wet, snow), the visibility-buffer resolve (F10), point/spot/area lights, culling of shadow casters, custom shading models, the far-field contract; Metal only.
 
 **Rule before F10 freezes:** every later feature that interacts with the opaque path gets a one-page interface sketch first: particles and VFX, transparency and order-independent transparency, decals, water, UI composition, hair. They stay low priority to build, but their constraints are known before the foundation is fixed. Retrofits are what this plan exists to avoid.
 
 **First light (§3) is the harness:** the foundations are built, measured and compared inside it. Its first check answered whether wgpu exposes 64-bit texture atomics on the M3: it does (2026-12-10, wgpu 31), so F9's software rasterizer can exist there. It also showed `MULTI_DRAW_INDIRECT_COUNT` is missing on the M3.
+
+**F7 CPU reference (2026-12-11).** [`lod`](../crates/lod/README.md) owns cube-sphere addresses and screen-space selection across visible views. It keeps the parent selected until its replacement group is resident, applies shared draw and request budgets, and tests delayed loads, eviction, hysteresis, and shared edges. First Light consumes the cube projection. Terrain renders the CPU-selected cut through the shared GPU frame pipeline. GPU-driven selection remains open.
+
+**F8 elevation data path (2026-12-11).** [`terrain`](../crates/terrain/README.md) cooks simulator elevation into budgeted, asynchronously loaded height pages. The terrain feature uploads into a bounded GPU arena and publishes residency after submission. Explorer exercises regular rendering with shared lighting, 2:1 stitching, and an orbit-to-region capture path. High-resolution regional elevation, atmosphere, and other content providers remain open.
 
 ### 4.2 Features (pulled in by priority)
 
@@ -180,7 +239,7 @@ Measure performance along a repeatable camera path and record the hardware, qual
 | D1 | GPU layer | wgpu only: [0001](decisions/0001-wgpu-only.md). |
 | D2 | Shaders | WGSL composed with WESL (`wesl` 0.6, MIT/Apache). naga translates them for every backend. Slang dropped for now. |
 | D3 | Planet terrain | Cube-sphere quadtree. Neighbours differ by at most one level; vertices morph smoothly with distance; shared edges come from one f64 position function. GPU culling and indirect drawing. Voxel volume chunks only where caves or overhangs exist. |
-| D4 | Precision | f64 positions on the CPU; patch-relative f32 on the GPU, made camera-relative each frame; reversed-Z with an infinite far plane; origin rebasing between bodies. |
+| D4 | Precision | **Decided in [0004](decisions/0004-precision.md):** f64 positions on the CPU, plus frame-relative placement for cameras and instances far from the world origin; 64-bit fixed-point `GpuPos` on the GPU, converted to render space per view on the GPU; mesh data as exact i32 offsets from chunk origins; `@invariant` clip positions; reversed-Z with an infinite far plane; origin rebasing between star systems. |
 | D5 | Streaming | Providers are asynchronous, prioritized and cancellable, and stack (a coarse source plus detail providers). Per-frame budgets. Parents always resident. Deterministic providers allow regenerating instead of storing; only edits persist. Software virtual texturing later. |
 | D6 | Views and outputs | Batches of (world, camera) views with typed outputs into buffers the host owns. A deterministic mode. Camera as a ray-generation model. |
 | D7 | Temporal and upscaling | Our TAA (ported) plus an FSR 3.1 port. DLSS and MetalFX through narrow `as_hal` paths. |

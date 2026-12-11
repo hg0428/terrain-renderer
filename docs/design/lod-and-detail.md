@@ -128,7 +128,7 @@ Who uses it:
 - **One shared budget per frame:** triangles and clusters drawn, tile generations, upload bytes, memory pools. Layers don't each get their own fixed distances.
 - **Priority:** screen error × visibility × predicted approach (camera velocity, look direction). Tiles the camera is heading toward are refined first.
 - **Hysteresis** stops levels flickering at the boundary.
-- **Multiple views:** the metric is the minimum over all views in the batch that see a tile, so split-screen and RL batches share work.
+- **Multiple views:** use the maximum projected error across views that see a tile. The view that needs the most detail drives a shared cut for split-screen and batched rendering.
 - **Quality scale per tier:** a single error target (pixels) per tier, plus each layer's density scale.
 
 ## 7. Virtual geometry (Nanite-like) for authored assets

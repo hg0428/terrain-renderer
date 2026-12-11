@@ -11,10 +11,14 @@ use glam::DVec3;
 
 /// Elevation in metres relative to sea level, on an equirectangular grid.
 pub struct Heightmap {
+    /// Number of longitude samples, across a full turn.
     pub width: u32,
+    /// Number of latitude samples, from north to south.
     pub height: u32,
     data: Vec<f32>,
+    /// Lower bound of the source elevation range, in metres.
     pub min: f32,
+    /// Upper bound of the source elevation range, in metres.
     pub max: f32,
     /// Where the data came from, for labelling outputs.
     pub source: String,
@@ -50,10 +54,23 @@ impl Heightmap {
             .map_err(|e| format!("reading {}: {e}", png.display()))?
             .into_luma16();
         let (width, height) = img.dimensions();
-        if width != 2 * height {
-            return Err(format!("{}: expected a 2:1 map, got {width}x{height}", png.display()));
+        if height == 0 || height.checked_mul(2) != Some(width) {
+            return Err(format!(
+                "{}: expected a 2:1 map, got {width}x{height}",
+                png.display()
+            ));
         }
         let span = sidecar.max - sidecar.min;
+        if !span.is_finite()
+            || span < 0.0
+            || !(sidecar.min as f32).is_finite()
+            || !(sidecar.max as f32).is_finite()
+        {
+            return Err(format!(
+                "{}: invalid elevation range",
+                sidecar_path.display()
+            ));
+        }
         let data: Vec<f32> = img
             .into_raw()
             .into_iter()
@@ -83,7 +100,14 @@ impl Heightmap {
         let (min, max) = data
             .iter()
             .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-        Self { width, height, data, min, max, source: format!("synthetic {width}x{height}") }
+        Self {
+            width,
+            height,
+            data,
+            min,
+            max,
+            source: format!("synthetic {width}x{height}"),
+        }
     }
 
     /// Bilinear elevation (metres) in the direction `dir` (need not be normalized).
@@ -100,7 +124,7 @@ impl Heightmap {
         let ty = fy - y0;
         let px = |x: f64| ((x as i64).rem_euclid(self.width as i64)) as u32;
         let py = |y: f64| (y.max(0.0) as u32).min(self.height - 1);
-        let at = |x: u32, y: u32| self.data[(y * self.width + x) as usize] as f64;
+        let at = |x: u32, y: u32| self.data[y as usize * self.width as usize + x as usize] as f64;
         let (xa, xb) = (px(x0), px(x0 + 1.0));
         let (ya, yb) = (py(y0), py(y0 + 1.0));
         let top = at(xa, ya) * (1.0 - tx) + at(xb, ya) * tx;
@@ -134,7 +158,8 @@ fn synthetic_elevation(d: DVec3) -> f64 {
         let t = (d.dot(c.normalize()) - (1.0 - width)) / width;
         e += amp * 2.0 * t.clamp(0.0, 1.0).powf(0.7);
     }
-    let ridge = (1.0 - ((d.x * 7.0 + d.y * 3.0).sin() * (d.z * 5.0 - d.x * 2.0).cos()).abs()).powi(4);
+    let ridge =
+        (1.0 - ((d.x * 7.0 + d.y * 3.0).sin() * (d.z * 5.0 - d.x * 2.0).cos()).abs()).powi(4);
     e + ridge * 1500.0 + (d.x * 23.0).sin() * (d.y * 19.0).cos() * (d.z * 17.0).sin() * 400.0
 }
 

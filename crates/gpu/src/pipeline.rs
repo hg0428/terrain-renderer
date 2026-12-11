@@ -10,20 +10,39 @@ use crate::shader::Shader;
 /// Per-draw immediate data limit (decision 0003 §3; Vulkan guarantees 128 bytes).
 pub const MAX_IMMEDIATE_SIZE: u32 = 128;
 
+/// Type of one vertex attribute in the buffer. The shader sees the WGSL type noted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum VertexFormat {
+    /// `f32`, 4 bytes.
     Float32,
+    /// `vec2<f32>`, 8 bytes.
     Float32x2,
+    /// `vec3<f32>`, 12 bytes.
     Float32x3,
+    /// `vec4<f32>`, 16 bytes.
     Float32x4,
+    /// `u32`, 4 bytes.
     Uint32,
+    /// `vec2<u32>`, 8 bytes.
     Uint32x2,
+    /// `vec3<u32>`, 12 bytes.
     Uint32x3,
+    /// `vec4<u32>`, 16 bytes.
     Uint32x4,
+    /// `i32`, 4 bytes.
     Sint32,
+    /// `vec2<i32>`, 8 bytes.
+    Sint32x2,
+    /// `vec3<i32>`, 12 bytes.
+    Sint32x3,
+    /// `vec4<i32>`, 16 bytes.
+    Sint32x4,
+    /// Four bytes normalized to 0..=1, read as `vec4<f32>` (e.g. vertex colours).
     Unorm8x4,
+    /// Two halves, read as `vec2<f32>`; 4 bytes. No shader `f16` support needed.
     Float16x2,
+    /// Four halves, read as `vec4<f32>`; 8 bytes. No shader `f16` support needed.
     Float16x4,
 }
 
@@ -40,6 +59,9 @@ impl VertexFormat {
             VertexFormat::Uint32x3 => W::Uint32x3,
             VertexFormat::Uint32x4 => W::Uint32x4,
             VertexFormat::Sint32 => W::Sint32,
+            VertexFormat::Sint32x2 => W::Sint32x2,
+            VertexFormat::Sint32x3 => W::Sint32x3,
+            VertexFormat::Sint32x4 => W::Sint32x4,
             VertexFormat::Unorm8x4 => W::Unorm8x4,
             VertexFormat::Float16x2 => W::Float16x2,
             VertexFormat::Float16x4 => W::Float16x4,
@@ -47,79 +69,122 @@ impl VertexFormat {
     }
 }
 
+/// One attribute of a vertex buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VertexAttribute {
+    /// `@location(n)` of the vertex shader input. Unique across all of a pipeline's buffers.
     pub location: u32,
+    /// Type in the buffer.
     pub format: VertexFormat,
+    /// Byte offset within one element; a multiple of 4 (or of the format's size, if smaller).
     pub offset: u64,
 }
 
+/// How a vertex buffer advances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepMode {
+    /// One element per vertex.
     Vertex,
+    /// One element per instance.
     Instance,
 }
 
+/// One vertex buffer of a render pipeline; slot `i` is `RenderPipelineDesc::vertex_buffers[i]`.
 #[derive(Clone, Debug)]
 pub struct VertexLayout<'a> {
+    /// Bytes from one element to the next; a multiple of 4.
     pub stride: u64,
+    /// Per vertex or per instance.
     pub step: StepMode,
+    /// The attributes read from each element.
     pub attributes: &'a [VertexAttribute],
 }
 
+/// How fragment output combines with the target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blend {
     /// No blending.
     Replace,
     /// Straight alpha.
     Alpha,
+    /// Premultiplied alpha: `src + dst × (1 − src.a)`.
     PremultipliedAlpha,
+    /// `src + dst`, colour and alpha.
     Additive,
 }
 
+/// One colour target of a render pipeline, matched by position to the pass's attachments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorTarget {
+    /// Must equal the attachment's format.
     pub format: Format,
+    /// How output combines with the target. Writes all channels.
     pub blend: Blend,
 }
 
+/// Depth test comparison: the fragment passes if `fragment <op> stored` holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compare {
+    /// Never passes.
     Never,
+    /// `<`.
     Less,
+    /// `<=`.
     LessEqual,
+    /// `==`.
     Equal,
+    /// `>` (reverse-Z with a cleared depth of 0).
     Greater,
+    /// `>=`.
     GreaterEqual,
+    /// `!=`.
     NotEqual,
+    /// Always passes.
     Always,
 }
 
+/// Depth testing of a render pipeline. No stencil, no depth bias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DepthState {
+    /// Must equal the depth attachment's format.
     pub format: Format,
+    /// Write passing fragments' depth.
     pub write: bool,
+    /// The depth test.
     pub compare: Compare,
 }
 
+/// How vertices form primitives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Topology {
+    /// Every three vertices form a triangle.
     TriangleList,
+    /// Each vertex after the first two forms a triangle with the previous two.
     TriangleStrip,
+    /// Every two vertices form a line.
     LineList,
+    /// Each vertex is a point (one pixel; WGSL has no point size).
     PointList,
 }
 
+/// Which triangle faces are discarded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cull {
+    /// None.
     None,
+    /// Back faces.
     Back,
+    /// Front faces.
     Front,
 }
 
+/// Primitive assembly and culling. The default is triangle lists, back faces culled,
+/// counter-clockwise front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Primitive {
+    /// How vertices form primitives.
     pub topology: Topology,
+    /// Which faces are discarded (triangles only).
     pub cull: Cull,
     /// Counter-clockwise triangles are front-facing (default).
     pub front_ccw: bool,
@@ -131,51 +196,84 @@ impl Default for Primitive {
     }
 }
 
+/// Describes a render pipeline for `Device::create_render_pipeline`.
 #[derive(Clone, Debug)]
 pub struct RenderPipelineDesc<'a> {
+    /// Debug label; also names the pipeline in error messages.
     pub label: &'a str,
+    /// Module holding both entry points.
     pub shader: &'a Shader,
+    /// Name of the `@vertex` function.
     pub vertex_entry: &'a str,
     /// `None` for depth-only pipelines.
     pub fragment_entry: Option<&'a str>,
+    /// Vertex buffers by slot. Empty when the shader builds vertices itself (e.g. from
+    /// `@builtin(vertex_index)` or a storage buffer).
     pub vertex_buffers: &'a [VertexLayout<'a>],
+    /// Colour targets, `@location(i)` of the fragment output.
     pub targets: &'a [ColorTarget],
+    /// Depth testing, or `None` for no depth attachment.
     pub depth: Option<DepthState>,
+    /// Primitive assembly and culling.
     pub primitive: Primitive,
     /// Pass sets, bound as groups 1, 2 in order.
     pub sets: &'a [&'a BindingLayout],
-    /// Bytes of immediate data per draw (0..=128).
+    /// Bytes of immediate data per draw (0..=128), a multiple of 4; above 0 needs
+    /// `Features::IMMEDIATES`.
     pub immediate_size: u32,
 }
 
+/// Describes a compute pipeline for `Device::create_compute_pipeline`.
 #[derive(Clone, Debug)]
 pub struct ComputePipelineDesc<'a> {
+    /// Debug label; also names the pipeline in error messages.
     pub label: &'a str,
+    /// Module holding the entry point.
     pub shader: &'a Shader,
+    /// Name of the `@compute` function.
     pub entry: &'a str,
+    /// Pass sets, bound as groups 1, 2 in order.
     pub sets: &'a [&'a BindingLayout],
+    /// Bytes of immediate data per dispatch: a multiple of 4, at most `MAX_IMMEDIATE_SIZE`;
+    /// above 0 needs `Features::IMMEDIATES`.
     pub immediate_size: u32,
 }
 
+/// A compiled render pipeline. Cheap to clone.
 #[derive(Clone)]
 pub struct RenderPipeline {
     pub(crate) raw: wgpu::RenderPipeline,
     pub(crate) label: String,
 }
 
+impl std::fmt::Debug for RenderPipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderPipeline").field("label", &self.label).finish_non_exhaustive()
+    }
+}
+
+/// A compiled compute pipeline. Cheap to clone.
 #[derive(Clone)]
 pub struct ComputePipeline {
     pub(crate) raw: wgpu::ComputePipeline,
     pub(crate) label: String,
 }
 
+impl std::fmt::Debug for ComputePipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComputePipeline").field("label", &self.label).finish_non_exhaustive()
+    }
+}
+
 impl RenderPipeline {
+    /// The label it was created with.
     pub fn label(&self) -> &str {
         &self.label
     }
 }
 
 impl ComputePipeline {
+    /// The label it was created with.
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -184,7 +282,7 @@ impl ComputePipeline {
 impl Device {
     fn pipeline_layout(&self, label: &str, sets: &[&BindingLayout], immediate_size: u32) -> Result<wgpu::PipelineLayout> {
         if sets.len() > MAX_PASS_SETS {
-            return Err(Error::Invalid(format!("pipeline '{label}': {} pass sets, at most {MAX_PASS_SETS} (group 3 is reserved)", sets.len())));
+            return Err(Error::Invalid(format!("pipeline '{label}': {} pass sets, at most {MAX_PASS_SETS} (groups 1..={MAX_PASS_SETS})", sets.len())));
         }
         if immediate_size > MAX_IMMEDIATE_SIZE || !immediate_size.is_multiple_of(4) {
             return Err(Error::Invalid(format!("pipeline '{label}': immediate size {immediate_size} must be a multiple of 4, at most {MAX_IMMEDIATE_SIZE}")));
@@ -202,6 +300,10 @@ impl Device {
 
     /// Creates a render pipeline. Pipelines are meant to be created at load time (prewarm);
     /// creation compiles the shader for this backend and can take milliseconds.
+    ///
+    /// Fails with `Error::Invalid` (more than `MAX_PASS_SETS` sets, a bad `immediate_size`, or
+    /// immediates without `Features::IMMEDIATES`), `Error::Creation` (wgpu rejected the layout
+    /// or pipeline: entry point missing, shader and layout disagree, …) or `Error::DeviceLost`.
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDesc) -> Result<RenderPipeline> {
         let layout = self.pipeline_layout(desc.label, desc.sets, desc.immediate_size)?;
         let attributes: Vec<Vec<wgpu::VertexAttribute>> = desc
@@ -296,6 +398,7 @@ impl Device {
         Ok(RenderPipeline { raw, label: desc.label.to_string() })
     }
 
+    /// Creates a compute pipeline. Same costs and errors as `create_render_pipeline`.
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDesc) -> Result<ComputePipeline> {
         let layout = self.pipeline_layout(desc.label, desc.sets, desc.immediate_size)?;
         let raw = self.scoped("compute pipeline", desc.label, || {
@@ -312,7 +415,7 @@ impl Device {
     }
 }
 
-fn compare(c: Compare) -> wgpu::CompareFunction {
+pub(crate) fn compare(c: Compare) -> wgpu::CompareFunction {
     match c {
         Compare::Never => wgpu::CompareFunction::Never,
         Compare::Less => wgpu::CompareFunction::Less,

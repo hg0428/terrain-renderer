@@ -10,10 +10,14 @@ description = "Lab experiment: a simulator planet rendered by our own code on wg
 # Our GPU layer only: first-light is the first user of `gpu` and holds no wgpu dependency
 # (checked by tools/check-layers).
 gpu.workspace = true
+graph.workspace = true
+render-core.workspace = true
+determinism.workspace = true
+precision.workspace = true
+lod.workspace = true
+terrain = { workspace = true, features = ["heightmap"] }
 winit.workspace = true
 glam.workspace = true
 image.workspace = true
 bytemuck.workspace = true
 env_logger.workspace = true
-serde.workspace = true
-serde_json.workspace = true

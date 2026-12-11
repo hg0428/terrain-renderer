@@ -36,16 +36,39 @@ fn tex2d_load(tex: u32, texel: vec2<i32>, mip: i32) -> vec4<f32> {
 fn tex2d_size(tex: u32, mip: u32) -> vec2<u32> {
     return textureDimensions(gpu_textures_2d[gpu_tex2d_slot(tex)], mip);
 }
+// Textures bound in pass sets, read with a table sampler: the four depths around `uv`
+// (textureGather order: (0,1), (1,1), (1,0), (0,0) texel offsets), for filtering in ALU.
+fn depth_gather(t: texture_depth_2d, smp: u32, uv: vec2<f32>) -> vec4<f32> {
+    return textureGather(t, gpu_samplers[gpu_sampler_slot(smp)], uv);
+}
+fn pass_tex2d_sample_level(t: texture_2d<f32>, smp: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(t, gpu_samplers[gpu_sampler_slot(smp)], uv, lod);
+}
+fn pass_tex2d_sample_grad(t: texture_2d<f32>, smp: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(t, gpu_samplers[gpu_sampler_slot(smp)], uv, ddx, ddy);
+}
+fn pass_tex2d_array_sample_level(t: texture_2d_array<f32>, smp: u32, uv: vec2<f32>, layer: u32, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(t, gpu_samplers[gpu_sampler_slot(smp)], uv, layer, lod);
+}
+fn pass_cube_sample_level(t: texture_cube<f32>, smp: u32, dir: vec3<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(t, gpu_samplers[gpu_sampler_slot(smp)], dir, lod);
+}
+fn pass_cube_array_sample_level(t: texture_cube_array<f32>, smp: u32, dir: vec3<f32>, cube: u32, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(t, gpu_samplers[gpu_sampler_slot(smp)], dir, cube, lod);
+}
 // ---- end of gpu prelude ----
 "#;
 
+/// Describes a shader for `Device::create_shader`.
 #[derive(Clone, Debug)]
 pub struct ShaderDesc<'a> {
+    /// Debug label; also names the shader in `Error::Shader`.
     pub label: &'a str,
     /// WGSL. Leading `enable ...;` directives are moved above the prelude.
     pub source: &'a str,
 }
 
+/// A compiled WGSL module (prelude included). Cheap to clone.
 #[derive(Clone)]
 pub struct Shader {
     pub(crate) raw: wgpu::ShaderModule,
@@ -54,11 +77,12 @@ pub struct Shader {
 
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Shader").field("label", &self.label).finish()
+        f.debug_struct("Shader").field("label", &self.label).finish_non_exhaustive()
     }
 }
 
 impl Shader {
+    /// The label it was created with.
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -96,11 +120,25 @@ pub(crate) fn assemble(source: &str) -> (String, usize) {
 
 impl Device {
     /// Compiles WGSL with the prelude prepended. Errors are reported against the caller's lines.
+    /// Fails with `Error::Shader` (warnings alone are logged, not returned) or
+    /// `Error::DeviceLost`.
     pub fn create_shader(&self, desc: &ShaderDesc) -> Result<Shader> {
         let (text, offset) = assemble(desc.source);
+        self.compile(desc.label, text, offset)
+    }
+
+    /// Compiles WGSL as given, without prepending the prelude: for linked shaders that import
+    /// what they use of it (`import gpu::tex2d_sample_grad;` in the shader library, where
+    /// `gpu` is [`PRELUDE`]). Errors and failures as [`Device::create_shader`].
+    pub fn create_shader_standalone(&self, desc: &ShaderDesc) -> Result<Shader> {
+        self.compile(desc.label, desc.source.to_string(), 0)
+    }
+
+    fn compile(&self, label: &str, text: String, offset: usize) -> Result<Shader> {
+        self.alive()?;
         let scope = self.raw().push_error_scope(wgpu::ErrorFilter::Validation);
         let raw = self.raw().create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(desc.label),
+            label: Some(label),
             source: wgpu::ShaderSource::Wgsl(text.into()),
         });
         let info = pollster::block_on(raw.get_compilation_info());
@@ -124,12 +162,12 @@ impl Device {
             if messages.is_empty() {
                 messages.push(failed.map(|e| e.to_string()).unwrap_or_default());
             }
-            return Err(Error::Shader { label: desc.label.to_string(), messages: messages.join("\n") });
+            return Err(Error::Shader { label: label.to_string(), messages: messages.join("\n") });
         }
         for m in messages {
-            log::warn!("shader '{}': {m}", desc.label);
+            log::warn!("shader '{}': {m}", label);
         }
-        Ok(Shader { raw, label: desc.label.to_string() })
+        Ok(Shader { raw, label: label.to_string() })
     }
 }
 

@@ -1,12 +1,17 @@
 //! first-light: window app, offscreen shots and a capability report.
 //!
 //! Usage:
-//!   first-light [--heightmap PATH] [--radius-km R] [--no-vsync] [--exit-after N]   open a window
+//!   first-light [--heightmap PATH] [--radius-km R] [--no-vsync] [--exit-after N [--resize-test]]   open a window
 //!   first-light shot --out PATH [--lat D --lon D --alt-km A --heading D --tilt D
 //!                    --width W --height H --exag X --time-h T]          render one image
 //!   first-light caps                                                     print what the GPU supports
-//!   first-light bench [--width W --height H]                            GPU time along a fixed camera path
+//!   first-light bench [--width W --height H --views N]                  GPU time along a fixed camera path
 //!   first-light stats [--heightmap PATH] [--out PREVIEW.png]             elevation statistics
+//!   first-light cracks [--width W --height H --out DIR]                 count background pixels
+//!                    showing through the terrain, with and without skirts, exact vs legacy
+//!
+//! Any command: --no-skirts drops chunk-edge skirts; --legacy-positions uses the pre-F2 f32
+//! chunk offsets (comparison only).
 //!
 //! Window controls: left-drag moves over the ground, right-drag turns and tilts, scroll or
 //! Q/E change altitude, W/A/S/D travel, arrows turn/tilt, 1-4 set vertical exaggeration
@@ -19,8 +24,10 @@ use std::time::Instant;
 
 use first_light::camera::GlobeCamera;
 use first_light::heightmap::Heightmap;
-use first_light::renderer::{create_device, FrameDesc, Renderer, ViewDesc};
+use first_light::renderer::{create_device, FrameDesc, PositionMode, Renderer, ViewDesc};
+use render_core::Target;
 use first_light::{mesh, CHUNKS_PER_FACE_EDGE, QUADS_PER_CHUNK_EDGE};
+use glam::DVec3;
 use gpu::{Format, MemoryPool, PresentMode, SurfaceOptions, TextureDesc, TextureUsage};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -41,6 +48,12 @@ struct Args {
     time_h: f64,
     /// Window mode: quit after this many frames and print timing (smoke tests).
     exit_after: Option<u32>,
+    /// Bench: views rendered per frame (CPU cost per view).
+    views: usize,
+    skirts: bool,
+    legacy_positions: bool,
+    /// Window smoke test: resize the window twice during the run and check every frame.
+    resize_test: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -56,6 +69,10 @@ fn parse_args() -> Result<Args, String> {
         exag: 1.0,
         time_h: 12.0,
         exit_after: None,
+        views: 1,
+        skirts: true,
+        legacy_positions: false,
+        resize_test: false,
     };
     let mut it = std::env::args().skip(1).peekable();
     if let Some(first) = it.next_if(|a| !a.starts_with("--")) {
@@ -81,6 +98,10 @@ fn parse_args() -> Result<Args, String> {
             "--exag" => args.exag = num(it.next(), &flag)? as f32,
             "--time-h" => args.time_h = num(it.next(), &flag)?,
             "--exit-after" => args.exit_after = Some(num(it.next(), &flag)? as u32),
+            "--views" => args.views = num(it.next(), &flag)? as usize,
+            "--no-skirts" => args.skirts = false,
+            "--legacy-positions" => args.legacy_positions = true,
+            "--resize-test" => args.resize_test = true,
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -121,6 +142,7 @@ fn main() {
         "shot" => shot(&args),
         "stats" => stats(&args),
         "bench" => bench(&args),
+        "cracks" => cracks(&args),
         "window" => window(args),
         other => Err(format!("unknown command {other} (expected caps, shot, or nothing)")),
     };
@@ -140,7 +162,7 @@ fn caps() -> Result<(), String> {
     println!("driver:  {}", c.adapter.driver);
     println!("bindless tables: required and present (decision 0003); capacity {} textures, {} samplers", c.tables.textures_2d, c.tables.samplers);
     let checks: &[(&str, gpu::Features, &str)] = &[
-        ("TIMESTAMPS", gpu::Features::TIMESTAMPS, "GPU pass timing (trusted on this backend)"),
+        ("TIMESTAMPS", gpu::Features::TIMESTAMPS, "per-pass GPU timing (trusted on this backend)"),
         ("TEXTURE_INT64_ATOMIC", gpu::Features::TEXTURE_INT64_ATOMIC, "virtual-geometry software raster (F9)"),
         ("SHADER_INT64", gpu::Features::SHADER_INT64, "64-bit integers in shaders"),
         ("SHADER_INT64_ATOMIC_MIN_MAX", gpu::Features::SHADER_INT64_ATOMIC_MIN_MAX, "64-bit buffer atomics (raster fallback)"),
@@ -157,7 +179,7 @@ fn caps() -> Result<(), String> {
     for (name, flag, why) in checks {
         println!("  {:<28} {:<4} {}", name, if c.features.contains(*flag) { "yes" } else { "no" }, why);
     }
-    println!("timers: {}", device.timer_report().note);
+    println!("timers: {}", device.timer_status().note);
     let l = &c.limits;
     println!("limits: max_buffer_size {} MiB, max_storage_binding_size {} MiB, max_texture_dimension_2d {}, max_immediate_size {}",
         l.max_buffer_size >> 20, l.max_storage_binding_size >> 20, l.max_texture_dimension_2d, l.max_immediate_size);
@@ -191,7 +213,14 @@ fn bench(args: &Args) -> Result<(), String> {
             tilt: 1.3 * t,
             fov_y: 50f32.to_radians(),
         };
-        let views = [ViewDesc { camera: globe.camera(renderer.radius()), target: texture.view() }];
+        // Extra views look from nearby headings into the same target: CPU cost per view.
+        let views: Vec<ViewDesc> = (0..args.views)
+            .map(|v| {
+                let mut g = globe;
+                g.heading += v as f64 * 0.1;
+                ViewDesc { camera: g.camera(renderer.radius()), target: Target::Texture(&texture) }
+            })
+            .collect();
         let start = Instant::now();
         let stats = renderer.render(&FrameDesc { time: 10.0 * 3600.0, views: &views })?;
         cpu_ms.push(stats.cpu_ms);
@@ -209,8 +238,8 @@ fn bench(args: &Args) -> Result<(), String> {
         let p = |q: f64| v[((v.len() - 1) as f64 * q) as usize];
         format!("median {:.3} ms, p95 {:.3} ms, max {:.3} ms", p(0.5), p(0.95), p(1.0))
     };
-    println!("{} ({:?}), {w}x{h}, {frames} frames", info.name, info.backend);
-    println!("  GPU (timestamps, {} samples): {}", gpu_ms.len(), summary(&mut gpu_ms.clone()));
+    println!("{} ({:?}), {w}x{h}, {frames} frames, {} view(s) per frame", info.name, info.backend, args.views);
+    println!("  GPU (per submission, {} samples): {}", gpu_ms.len(), summary(&mut gpu_ms.clone()));
     for (k, chunk) in gpu_ms.chunks(gpu_ms.len().div_ceil(4).max(1)).enumerate() {
         println!("    path quarter {}: mean {:.3} ms", k + 1, chunk.iter().sum::<f64>() / chunk.len() as f64);
     }
@@ -218,6 +247,91 @@ fn bench(args: &Args) -> Result<(), String> {
     println!("  wall (render + submit + wait for idle, upper bound on GPU time): {}", summary(&mut wall_ms));
     if gpu_ms.is_empty() {
         println!("  no GPU timestamps on this backend; use the wall time (or an Xcode Metal capture)");
+    }
+    Ok(())
+}
+
+/// Counts "crack" pixels: background showing through the terrain, with terrain within 2 px on
+/// both sides (horizontally or vertically). Renders the same views four ways (exact or legacy
+/// positions, skirts on or off) against a magenta background. Thin gaps between real
+/// silhouettes count too, but equally in every mode, so the comparison is what matters.
+fn cracks(args: &Args) -> Result<(), String> {
+    let format = Format::Rgba8UnormSrgb;
+    let (mut renderer, hm) = build_renderer(args, create_device()?, &[format])?;
+    renderer.clear = [1.0, 0.0, 1.0, 1.0];
+    let (w, h) = (args.width, args.height);
+    // Cameras a few metres above chunk corners in open ocean (flat, at sea level), looking
+    // along the chunk edges at grazing angles: where a sub-millimetre gap is closest.
+    let (chunks, quads) = (CHUNKS_PER_FACE_EDGE, QUADS_PER_CHUNK_EDGE);
+    let res = chunks * quads;
+    let mut cameras = Vec::new();
+    'search: for k in 0..6 * chunks * chunks {
+        let face = (k * 7 % 6) as usize;
+        let (ci, cj) = (1 + (k * 13) % (chunks - 1), 1 + (k * 29) % (chunks - 1));
+        let (i, j) = (ci * quads, cj * quads);
+        let corner = mesh::face_dir(face, i, j, res);
+        let ocean = [(0, 0), (1, 0), (0, 1)].iter().all(|&(a, b)| hm.sample(mesh::face_dir(face, i + a, j + b, res)) < -50.0)
+            && hm.sample(mesh::face_dir(face, i - 1, j - 1, res)) < -50.0;
+        if !ocean {
+            continue;
+        }
+        let (lat, lon) = (corner.z.asin(), corner.y.atan2(corner.x));
+        let east = DVec3::new(-lon.sin(), lon.cos(), 0.0);
+        let north = corner.cross(east);
+        let along_i = mesh::face_dir(face, i + 1, j, res) - corner;
+        let along_j = mesh::face_dir(face, i, j + 1, res) - corner;
+        for (n, edge) in [along_i, along_j, -along_i, -along_j].into_iter().enumerate() {
+            cameras.push(GlobeCamera {
+                lat,
+                lon,
+                altitude: [2.0, 6.0, 20.0, 60.0][(cameras.len() / 4) % 4],
+                heading: edge.dot(east).atan2(edge.dot(north)) + [0.0, 0.05, -0.05, 0.02][n],
+                tilt: [1.50, 1.45, 1.53, 1.40][n],
+                fov_y: 60f32.to_radians(),
+            });
+            if cameras.len() == 64 {
+                break 'search;
+            }
+        }
+    }
+    let is_bg = |img: &image::RgbaImage, x: i64, y: i64| -> Option<bool> {
+        (x >= 0 && y >= 0 && x < w as i64 && y < h as i64).then(|| img.get_pixel(x as u32, y as u32).0 == [255, 0, 255, 255])
+    };
+    let count = |img: &image::RgbaImage| -> usize {
+        let mut n = 0;
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                if is_bg(img, x, y) != Some(true) {
+                    continue;
+                }
+                let solid = |dx: i64, dy: i64| (1..=2).any(|d| is_bg(img, x + dx * d, y + dy * d) == Some(false));
+                if (solid(-1, 0) && solid(1, 0)) || (solid(0, -1) && solid(0, 1)) {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    println!("{} views at {w}x{h}, exaggeration {}:", cameras.len(), args.exag);
+    println!("{:<22} {:>8} {:>10} {:>14}", "mode", "skirts", "crack px", "views with any");
+    for (mode, name) in [(PositionMode::Exact, "exact (F2)"), (PositionMode::LegacyF32, "legacy f32 offsets")] {
+        for skirts in [false, true] {
+            renderer.positions = mode;
+            renderer.skirts = skirts;
+            let (mut total, mut views) = (0, 0);
+            for (k, g) in cameras.iter().enumerate() {
+                let img = renderer.render_to_image(g.camera(renderer.radius()), args.time_h * 3600.0, w, h)?;
+                let c = count(&img);
+                total += c;
+                views += (c > 0) as usize;
+                if let (Some(dir), true) = (&args.out, c > 0) {
+                    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                    let tag = if mode == PositionMode::Exact { "exact" } else { "legacy" };
+                    img.save(dir.join(format!("{tag}-skirts{}-{k:02}.png", skirts as u8))).map_err(|e| e.to_string())?;
+                }
+            }
+            println!("{name:<22} {:>8} {total:>10} {views:>14}", if skirts { "on" } else { "off" });
+        }
     }
     Ok(())
 }
@@ -269,10 +383,14 @@ fn build_renderer(args: &Args, device: gpu::Device, formats: &[Format]) -> Resul
     eprintln!(
         "heightmap {} ({}x{}, {:.0}..{:.0} m); mesh {} vertices, {} triangles, {} chunks in {:.2} s",
         hm.source, hm.width, hm.height, hm.min, hm.max,
-        mesh.vertices.len(), mesh.indices.len() / 3, mesh.chunk_origins.len(), t.elapsed().as_secs_f64()
+        mesh.vertices.len(), mesh.indices.len() / 3, mesh.chunks.len(), t.elapsed().as_secs_f64()
     );
-    let mut renderer = Renderer::new(device, &mesh, formats)?;
+    let mut renderer = Renderer::new(device, Arc::new(mesh), formats)?;
     renderer.look.exaggeration = args.exag;
+    renderer.skirts = args.skirts;
+    if args.legacy_positions {
+        renderer.positions = PositionMode::LegacyF32;
+    }
     Ok((renderer, Arc::new(hm)))
 }
 
@@ -317,6 +435,25 @@ struct App {
     error: Option<String>,
     total_frames: u32,
     started: Instant,
+    resize: ResizeCheck,
+}
+
+/// Render-target memory: host targets plus the graph's transients (the depth buffer).
+fn targets_bytes(device: &gpu::Device) -> u64 {
+    device.memory_report().pools.iter().filter(|(p, _)| *p == "targets" || *p == "transient").map(|(_, u)| u.bytes).sum()
+}
+
+/// What `--resize-test` observed.
+#[derive(Default)]
+struct ResizeCheck {
+    /// `Resized` events that changed the size.
+    resizes: u32,
+    /// Distinct sizes frames were rendered at, in order.
+    sizes: Vec<(u32, u32)>,
+    /// Frames whose texture didn't match the surface size.
+    mismatched: u32,
+    /// Render-target memory (host targets and graph transients) after the first frame.
+    targets_bytes_first: Option<u64>,
 }
 
 const TIME_SPEEDS: [f64; 4] = [0.0, 600.0, 3600.0, 86_400.0];
@@ -368,8 +505,14 @@ impl App {
             }
         };
         let capture_this_frame = self.args.exit_after == Some(self.total_frames + 1);
+        if frame.texture().size() != live.surface.size() {
+            self.resize.mismatched += 1;
+        }
+        if self.resize.sizes.last() != Some(&frame.texture().size()) {
+            self.resize.sizes.push(frame.texture().size());
+        }
         let camera = self.globe.camera(live.renderer.radius());
-        let views = [ViewDesc { camera, target: frame.view() }];
+        let views = [ViewDesc { camera, target: Target::Surface(&frame) }];
         match live.renderer.render(&FrameDesc { time: self.time, views: &views }) {
             Ok(stats) => {
                 self.cpu_ms += stats.cpu_ms;
@@ -392,6 +535,23 @@ impl App {
         live.window.pre_present_notify();
         live.renderer.device.present(frame);
         self.frame_count += 1;
+        if self.resize.targets_bytes_first.is_none() {
+            self.resize.targets_bytes_first = Some(targets_bytes(&live.renderer.device));
+        }
+        // Resize test: shrink and widen at a third of the run, restore at two thirds.
+        if let (true, Some(n)) = (self.args.resize_test, self.args.exit_after) {
+            let f = self.total_frames + 1;
+            let target = if f == n / 3 {
+                Some(winit::dpi::LogicalSize::new(self.args.width * 3 / 4 + 37, self.args.height / 2 + 11))
+            } else if f == 2 * n / 3 {
+                Some(winit::dpi::LogicalSize::new(self.args.width, self.args.height))
+            } else {
+                None
+            };
+            if let Some(size) = target {
+                let _ = live.window.request_inner_size(size);
+            }
+        }
 
         let since = self.title_timer.elapsed().as_secs_f64();
         if since > 0.5 {
@@ -472,7 +632,12 @@ impl ApplicationHandler for App {
                 if let Some(live) = &mut self.live {
                     let old = live.surface.size();
                     live.surface.resize(size.width, size.height);
-                    live.renderer.forget_size(old);
+                    if live.surface.size() != old {
+                        // The depth buffer is a pooled graph transient: the old size is
+                        // released after a few frames unused, with nothing to call here.
+                        self.resize.resizes += 1;
+                    }
+                    live.window.request_redraw();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -484,6 +649,22 @@ impl ApplicationHandler for App {
                         let s = live.window.inner_size();
                         let vsync = if self.args.vsync { "vsync" } else { "no vsync" };
                         eprintln!("window smoke test: {} frames presented at {}x{} ({vsync}) in {secs:.2} s", self.total_frames, s.width, s.height);
+                        if self.args.resize_test {
+                            let r = &self.resize;
+                            let now = targets_bytes(&live.renderer.device);
+                            let first = r.targets_bytes_first.unwrap_or(0);
+                            eprintln!(
+                                "resize test: {} resizes, frame sizes {:?}, {} frames mismatched the surface, render-target memory {:.1} MB after the first frame and {:.1} MB now",
+                                r.resizes,
+                                r.sizes,
+                                r.mismatched,
+                                first as f64 / 1e6,
+                                now as f64 / 1e6
+                            );
+                            if r.resizes < 2 || r.sizes.len() < 3 || r.mismatched > 0 || now > first {
+                                self.error = Some("resize test failed (see the line above)".into());
+                            }
+                        }
                     }
                     event_loop.exit();
                 }
@@ -585,6 +766,7 @@ fn window(args: Args) -> Result<(), String> {
         error: None,
         total_frames: 0,
         started: Instant::now(),
+        resize: ResizeCheck::default(),
     };
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     match app.error {
