@@ -58,7 +58,9 @@ impl Default for TableLimits {
 /// Table usage and rebuild cost, for frame reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TableStats {
+    /// Slots held by textures (placeholder excluded).
     pub textures_live: u32,
+    /// Length of the bound prefix (placeholder and freed slots included).
     pub textures_bound: u32,
     pub samplers_live: u32,
     pub samplers_bound: u32,
@@ -136,8 +138,9 @@ impl<T: Clone> SlotTable<T> {
         &self.entries
     }
 
+    /// Slots held by callers (the placeholder is not counted).
     pub(crate) fn live_count(&self) -> u32 {
-        self.live.iter().filter(|l| **l).count() as u32
+        self.live[1..].iter().filter(|l| **l).count() as u32
     }
 }
 
@@ -292,7 +295,8 @@ mod tests {
         // All 5 completed: the lowest freed slot comes back first.
         assert_eq!(t.insert('e', 5).unwrap(), a);
         assert_eq!(t.insert('f', 5).unwrap(), b);
-        assert_eq!(t.live_count(), 6);
+        // c, d, e, f.
+        assert_eq!(t.live_count(), 4);
     }
 
     #[test]

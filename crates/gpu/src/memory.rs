@@ -62,11 +62,10 @@ impl MemoryTracker {
 pub(crate) fn reserve(tracker: &SharedTracker, pool: MemoryPool, bytes: u64) -> Result<MemoryLease> {
     let mut t = tracker.lock().expect("memory tracker poisoned");
     let usage = t.pools.entry(pool.0).or_default();
-    if let Some(budget) = usage.budget {
-        if usage.bytes + bytes > budget {
+    if let Some(budget) = usage.budget
+        && usage.bytes + bytes > budget {
             return Err(Error::OverBudget { pool: pool.0, requested: bytes, used: usage.bytes, budget });
         }
-    }
     usage.bytes += bytes;
     usage.peak = usage.peak.max(usage.bytes);
     usage.count += 1;
@@ -81,12 +80,11 @@ pub(crate) struct MemoryLease {
 
 impl Drop for MemoryLease {
     fn drop(&mut self) {
-        if let Ok(mut t) = self.tracker.lock() {
-            if let Some(u) = t.pools.get_mut(self.pool.0) {
+        if let Ok(mut t) = self.tracker.lock()
+            && let Some(u) = t.pools.get_mut(self.pool.0) {
                 u.bytes -= self.bytes;
                 u.count -= 1;
             }
-        }
     }
 }
 
