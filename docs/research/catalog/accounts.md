@@ -142,3 +142,11 @@ We found few substantive hair accounts. Most hair and fur results were VRChat or
 - **@SMOUSE_CG, @shinyflvres, @Pirat_Nation, @MizoChris, @malexc_ai:** VRChat packs, Blender add-ons or game-news posts with no technique detail.
 - **@Simone_dev_com, @gofelixpy, @screenest_ai** and similar: WebGPU demos made with AI prompts, with no write-up or code.
 - **@jgrebski, @SamGCoder, @vidar_0208, @TheRealEricHu:** already listed above.
+
+## Round 4 accounts
+
+Round 4 update (2026-12-11): Grassworks is confirmed commercial, at [$100 one-time](https://grassworks.techredux.co/). He's posting a 2.0 optimization log that explains the internals: [per-blade compute](https://x.com/Bk23544/status/2131016366098723133) · [450 → 4 draw calls](https://x.com/Bk23544/status/2131409529007227309). See x-showcase #42.
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@r4nM4_64](https://x.com/r4nM4_64) | rAnMA (profile; "technical artist, game developer, godot/blender"; ~1.1k followers). Posts in Japanese, Chinese and English. Shader-only VFX demos: **2.5D fluid** fire, smoke and fog (a 2D sim on a camera-facing plane with SDF obstacles), procedural textures, foot IK in Godot. He answers technique questions in replies. | [2.5D fire repost](https://x.com/r4nM4_64/status/2131405339463762232) · [torch original](https://x.com/r4nM4_64/status/2120431026191344067) (2.8k likes) · [interacts with 3D objects](https://x.com/r4nM4_64/status/2121168371509322107) · [fluid fog](https://x.com/r4nM4_64/status/2119862967441527084). The fire demo is three.js; no code released. |

@@ -145,6 +145,24 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
 - **Applicability:** For our impostor tier, fit the impostor card's polygon tightly to the alpha silhouette rather than drawing a full quad. That cuts overdraw in dense canopy. It also echoes RedGPU's dithered crossfade (#5).
 - **Verdict:** **Adopt** tight-fit impostor geometry when we cook impostors.
 
+### 42. Grassworks 2.0: a once-per-blade compute pre-pass, then one draw per LOD (Bk23544, 24 likes, 14 bookmarks)
+- **Posts:**
+  - [Grassworks 2.0, step 1: per-blade compute](https://x.com/Bk23544/status/2131016366098723133) (Dec 10, 8:21 AM ET; 28 s video of a wind-blown field).
+  - [Step 2: draw-call compaction](https://x.com/Bk23544/status/2131409529007227309) (Dec 11, 10:23 AM ET).
+  - [Plan post](https://x.com/Bk23544/status/2130704416131141728) (Dec 9). It says v1 "doesn't use compute shaders at all".
+- **Shows:** Three.js Grassworks (WebGPU + TSL). v1 is tile-based, camera-relative instanced grass with 4 LODs per tile.
+- **How (from the author):**
+  - **Step 1:** in v1, every vertex of a blade redid the same per-blade work in the vertex shader. That work included the terrain height lookup, wind noise, blade bend, LOD and frustum checks "and many more". He moved it into a compute shader that runs once per blade. He says this cuts those calculations by 80% and that the compute pass costs less than it saves.
+  - **Step 2:** v1 issued one draw per tile, about 450 tiles on screen. The compute pass now appends every visible blade to one list per LOD, and each list is drawn once. That's 4 draws instead of 450.
+- **Numbers (claimed, M1 Mac):**
+  - Step 1: about 10% faster on the GPU at 4K, same settings and fixed-camera run.
+  - Step 2: CPU frame time went from about 10 ms to 5.7 ms, of which about 4.3 ms had been draw submission. No fps change, since the GPU is the limit.
+  - Goal for 2.0: 30–40% faster with identical visuals, to make room for a heavier "new grass type". Nothing is published about the new type yet; a reply says visuals will come "soon".
+- **Code:** none. **Grassworks is commercial:** [$100 one-time, lifetime access](https://grassworks.techredux.co/), and owners get 2.0 free. It's sold by his agency Tech Redux. No public repo or licence. [Docs](https://grassworks.techredux.co/docs/grass) cover the features, not the internals.
+- **For us:** this is the textbook GPU-driven grass split, as in Ghost of Tsushima and #7 Spartan. Per-blade work belongs in a cull-and-expand compute pass that writes a compact instance buffer plus indirect args. The vertex shader only looks things up. It's useful as a fresh data point: the step-1 gain is modest (~10%, claimed), and most of the win comes from cutting draw calls. That fits our ~10-byte instance and GPU-culling plan. Wind computed in this pass must use the CPU/GPU-identical noise from #38.
+- **wgpu:** compute → `atomicAdd` append into per-LOD storage buffers → `draw_indirect` (or `multi_draw_indirect` where supported) for each LOD. The append order from atomics isn't deterministic, but drawing opaque blades is order-independent. For bit-exact headless output, either sort or prefix-sum compact the list, or depth-test opaque blades only.
+- **Verdict:** **Reference.** It confirms the plan; there's nothing to port. Watch for the "new grass type".
+
 ---
 
 ## Clouds, atmosphere, light
@@ -421,6 +439,43 @@ Method: we read the latest 25 original posts from each of 18 suggested accounts,
 - **Post:** https://x.com/skater105/status/2129811463749668939: a sea rising up a river valley in a hobby planet simulator. No code or write-up.
 - **Also:** Hello Games gave a GPC 2026 talk on dynamic water on a sphere in No Man's Sky ([Griff_](https://x.com/Griff_/status/2122628238694609352)). The recording wasn't found yet.
 - **Verdict:** **Watch.** Get the NMS talk video when it's posted.
+
+### 43. "2.5D" fire and smoke: a 2D fluid sim on a camera-facing plane (r4nM4_64, 212 likes; originals 2,786 and 1,211)
+- **Posts:**
+  - [Dec 11 repost](https://x.com/r4nM4_64/status/2131405339463762232) (10:06 AM ET, in Japanese). It tags "this year's best-performing post" and says: real 3D fluids are usually too expensive for real-time games, but this uses a 2D fluid to fake a 3D look, at very low cost and with good looks (claimed).
+  - The two videos are 20.5 s and 19.3 s. They match the durations of the original posts, so they look like reposts of the November demos:
+    - [Nov 11 torch demo](https://x.com/r4nM4_64/status/2120431026191344067) (2,786 likes).
+    - [Nov 13 follow-up: interacts with 3D objects](https://x.com/r4nM4_64/status/2121168371509322107) (1,211 likes; brazier and a moving ring).
+  - The Nov 11 post quotes his [Ocarina-of-Time-remake fluid fog demo](https://x.com/r4nM4_64/status/2119862967441527084) (2,448 likes).
+- **Shows:** a torch and a brazier with flame, smoke and embers. Mid-video, a debug view shows the sim as a **flat black quad that turns to face the camera** as the view orbits. In the brazier clip a torus moves through the plane and the flame wraps around it.
+- **Engine:** **three.js.** He says in a [reply](https://x.com/r4nM4_64/status/2121809268655677711) that it's "three.js and too many hard code". It's "just a tech demo, far from a functional plugin" ([reply](https://x.com/r4nM4_64/status/2121648328656240727)). His bio says Godot/Blender technical artist, but this demo isn't Godot. It isn't Unity or UE either.
+- **How (from his replies):**
+  - **Display:** "it's like a billboard". One 2D Eulerian sim lives on a camera-facing plane.
+  - **Forces:** 3D forces are projected onto the 2D plane, so he says viewing from above "works fine too" (claimed; not shown in the clips).
+  - **Obstacles:** 3D objects interact via an SDF: "I used SDF to get the 'projection' of this geometry on the plane. Then set obstacles in that fluid sim."
+  - **Source:** he learned the idea from [Ubisoft La Forge's SCA 2020 talk](https://x.com/r4nM4_64/status/2120437332885283310). A next step he suggests but didn't do is depth maps, so fluid and objects occlude each other.
+  - A replier's point is worth keeping: the sim is always changing, so the reorientation as the camera turns goes unnoticed.
+  - Not stated: resolution, solver, frame cost.
+- **Prior art (web):**
+  - **Torch 2.5D**, A. H. Rabbani and S. Khiat, Ubisoft La Forge, SCA 2020: [video](https://www.youtube.com/watch?v=_3eyPUyqluc), [paper PDF](https://shahinrabbani.ca/uploads/8/9/0/5/89055470/fast_eulerian_fluid_simulation_in_games_using_poisson_filters.pdf), [interview](https://news.ubisoft.com/en-us/article/6AhZ4eDE5IdXCfqYjVUHVQ/animating-the-future-developer-interview).
+    - **Display:** a 2D sim with camera-aware UV and 3D transforms, so the fire looks invariant to camera moves.
+    - **Forces:** 3D forces (wind, motion) are projected into 2D, with Perlin noise for the missing axis. A persistent global wind direction keeps the look stable as the plane turns.
+    - **Collision:** comes from depth-buffer edge detection.
+    - **Pressure solve:** **separable Poisson filters** replace the Jacobi pressure solve. Claimed figures on a GTX 1060 at 128²: 17.4 µs vs 350 µs for the projection, and 95 µs vs 418 µs per full step.
+    - **Follow-up:** [Compact Poisson Filters, SIGGRAPH 2022](https://dl.acm.org/doi/fullHtml/10.1145/3528233.3530737), whose demo has 60 independent camera-facing billboard fire sims.
+  - **Commercial plugins doing the same:**
+    - [FluidNinja LIVE](https://majorsmash.github.io/fnl-docs-v2/descriptors/ninjalive2-params/) (UE). Its "CameraFacing" mode has a documented torch-in-moving-air setup. A replier pointed out it "did this a long time ago".
+    - [FluXY](https://www.virtualmethodstudio.com/fluxy/docs/index.html) (Unity). It's 2.5D, projects objects and forces into the plane, and its pressure step uses a separable Poisson filter from the Ubisoft talk.
+  - **Open code:**
+    - [artcodev/three-fluid-fx](https://github.com/artcodev/three-fluid-fx/) is 2D stable fluids with a WGSL compute path, but has no 3D coupling.
+    - [smoke-studies](https://github.com/zuanyang0809-droid/smoke-studies) does 2.5D cards, but its sim runs on the CPU.
+    - We didn't find an open implementation of the full camera-facing plus projection technique. Licences are unchecked.
+  - **The full-3D alternative** is GPU Gems 3 ch. 30, "Real-Time Simulation and Rendering of 3D Fluids" (Crane, Llamas, Tariq): a 3D grid plus raymarching. It costs far more. [dgreenheck/threejs-fire-pro](https://github.com/dgreenheck/threejs-fire-pro) is a current WebGPU sparse-3D example.
+  - **Baked flipbooks** (EmberGen-style) are cheaper still, but don't react to wind or objects. Torch 2.5D also offers a bake option. We didn't research EmberGen this round.
+- **For us:** this is the right tier for torches, campfires, chimneys and braziers in the game track. Per emitter it costs one small 2D grid (for example 128²) plus a quad. It reacts to wind from the same wind field as grass (#38) and to nearby objects via the SDF.
+- **Headless/RL caveat:** the sim plane follows the camera, so the sim state depends on the view. Two cameras see different fire. Pick one: orient each emitter's plane to a fixed "primary" camera, or freeze the plane orientation per emitter. Use world-facing mode, as in FluidNinja, for research runs.
+- **wgpu:** ping-pong storage textures in compute: advect, buoyancy, vorticity, then either a 2-pass separable Poisson filter or fixed-count Jacobi. It needs no atomics, so with a fixed dt, fixed iteration counts and seeded noise it's deterministic on a given backend. Bit-exactness across vendors isn't guaranteed. Draw as a depth-tested, alpha-blended quad sampling density/temperature through a blackbody ramp.
+- **Verdict:** **Adopt for the game track** (effects tier). Build from the Ubisoft papers, not the demo; there's no code.
 
 ## Terrain, snow and texturing
 
