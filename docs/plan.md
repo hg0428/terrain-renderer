@@ -96,6 +96,27 @@ The plan is **open-ended**: three tracks instead of a fixed sequence of phases.
 - It has its own tests, benchmarks and a standalone example.
 - It is used by `apps/explorer` from the start. Components built in isolation get APIs designed in a vacuum; one real consumer keeps them honest.
 
+**F1 status (2026-12-10): built and tested on one machine; not done by the definition above.** Details: [`crates/gpu/README.md`](../crates/gpu/README.md).
+- **Built:**
+  - the `gpu` crate: device and capabilities, resources, bindless texture and sampler tables with deferred slot reuse and bounds-safe ids, typed pools, pass sets, shaders with a prelude, derived pipeline layouts, encoders with staging uploads, memory budgets, surfaces, blocking readback, and the interop door;
+  - decision [0003](decisions/0003-binding-model.md);
+  - `tools/check-layers`;
+  - a window example and benchmarks.
+- **Tests:**
+  - 21 `gpu` tests pass on the M3 Max (Metal), including cross-thread creation errors and a wrapped host device;
+  - first-light runs on `gpu` with no wgpu dependency.
+- **Port result:** two of three golden views match the pre-port renderer exactly. The third has one pixel off by 1/255, traced to Metal compiling the dynamically indexed view array differently. Frame cost is unchanged.
+- **Open against "done":**
+  - tested only on Metal;
+  - GPU timing has never produced a number (off on Metal; the other path is unrun);
+  - per-frame allocations remain (listed in the README);
+  - 332 public items lack docs;
+  - no CI;
+  - no device-loss recovery;
+  - no no-bindless fallback, so browsers, GL and older mobile can't run it;
+  - `apps/explorer` doesn't exist, so first-light is the only user.
+- **Measured finding that changes guidance:** table rebuilds cost 2.4 ms at 16k distinct textures and 20 ms at 65k, so table changes must be batched.
+
 **Rule before F10 freezes:** every later feature that interacts with the opaque path gets a one-page interface sketch first: particles and VFX, transparency and order-independent transparency, decals, water, UI composition, hair. They stay low priority to build, but their constraints are known before the foundation is fixed. Retrofits are what this plan exists to avoid.
 
 **First light (§3) is the harness:** the foundations are built, measured and compared inside it. Its first check answered whether wgpu exposes 64-bit texture atomics on the M3: it does (2026-12-10, wgpu 31), so F9's software rasterizer can exist there. It also showed `MULTI_DRAW_INDIRECT_COUNT` is missing on the M3.
@@ -146,7 +167,11 @@ These are separate optional crates beside the levels. They consume level-0 inter
 
 ### Reference scene stretch challenges
 
-As we develop the engine, recreate the scenes in [reference-images](../reference-images/) in real time at **1920 × 1080 output and at least 40 fps** (25 ms per frame). Compare a rendered frame against each reference from a similar viewpoint, focusing on composition, lighting, and the details that define the scene. Measure performance along a repeatable camera path and record the hardware, quality preset, internal render resolution, 99th-percentile frame time, and worst hitch.
+As we develop the engine, recreate the scenes in [reference-images](../reference-images/) in real time at **1920 × 1080 output and at least 40 fps** (25 ms per frame). The visual goal is to make it as hard as possible to tell which image is the photograph. Match the viewpoint, field of view, crop, and display scale closely enough to make differences easy to locate.
+
+Use each comparison to identify a specific visual mismatch, test what causes it, and try a targeted fix. Capture the same view again to check whether the fix moved the render closer to the photograph and what it cost. Keep the before and after images and the diagnosis so the next iteration can build on the result. See the [reference comparison workflow](../research/validation.md#reference-comparison-workflow).
+
+Measure performance along a repeatable camera path and record the hardware, quality preset, internal render resolution, 99th-percentile frame time, and worst hitch. Use the moving view to check for LOD changes, shimmer, and other artifacts that a matched still can hide.
 
 ## 5. Technical decisions (proposed)
 

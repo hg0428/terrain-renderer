@@ -1,7 +1,7 @@
 # The renderer is its own Cargo workspace, separate from the simulator's.
 [workspace]
 resolver = "3"
-members = ["crates/gpu", "lab/first-light", "lab/bindless-spike"]
+members = ["crates/gpu", "lab/first-light", "lab/bindless-spike", "lab/precision-spike", "tools/check-layers"]
 
 [workspace.package]
 edition = "2024"

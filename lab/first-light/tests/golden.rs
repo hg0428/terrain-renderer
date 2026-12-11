@@ -15,7 +15,8 @@ use std::path::PathBuf;
 use first_light::camera::GlobeCamera;
 use first_light::heightmap::Heightmap;
 use first_light::mesh;
-use first_light::renderer::{Gpu, Renderer};
+use first_light::renderer::{create_device, Renderer};
+use gpu::Format;
 
 const WIDTH: u32 = 320;
 const HEIGHT: u32 = 180;
@@ -71,19 +72,19 @@ fn out_dir() -> PathBuf {
 
 #[test]
 fn synthetic_planet_matches_goldens() {
-    let gpu = match Gpu::new() {
-        Ok(gpu) => gpu,
+    let device = match create_device() {
+        Ok(device) => device,
         Err(e) => {
             eprintln!("SKIPPED golden test: {e}");
             return;
         }
     };
-    let info = gpu.adapter.get_info();
+    let info = device.caps().adapter.clone();
     eprintln!("golden test on {} ({:?})", info.name, info.backend);
 
     let hm = Heightmap::synthetic(1024);
     let planet = mesh::build(&hm, 6.371e6, 16, 16);
-    let mut renderer = Renderer::new(gpu, &planet, &[wgpu::TextureFormat::Rgba8UnormSrgb]);
+    let mut renderer = Renderer::new(device, &planet, &[Format::Rgba8UnormSrgb]).expect("renderer");
     let bless = std::env::var_os("FIRST_LIGHT_BLESS").is_some();
     let mut failures = Vec::new();
 
@@ -114,11 +115,13 @@ fn synthetic_planet_matches_goldens() {
         }
 
         let mut differing = 0usize;
+        let mut any_difference = 0usize;
         let mut worst = 0u8;
         let diff = image::RgbaImage::from_fn(WIDTH, HEIGHT, |x, y| {
             let (a, g) = (actual.get_pixel(x, y), golden.get_pixel(x, y));
             let d = (0..3).map(|c| a[c].abs_diff(g[c])).max().unwrap();
             worst = worst.max(d);
+            any_difference += (d > 0) as usize;
             if d > TOLERANCE.channel {
                 differing += 1;
                 image::Rgba([255, 0, 255, 255])
@@ -128,7 +131,14 @@ fn synthetic_planet_matches_goldens() {
             }
         });
         let fraction = differing as f64 / (WIDTH * HEIGHT) as f64;
-        eprintln!("{}: {:.4}% of pixels differ by more than {}, worst channel difference {}", shot.name, fraction * 100.0, TOLERANCE.channel, worst);
+        eprintln!(
+            "{}: {:.4}% of pixels differ by more than {}; {} pixels differ at all; worst channel difference {}",
+            shot.name,
+            fraction * 100.0,
+            TOLERANCE.channel,
+            any_difference,
+            worst
+        );
         if fraction > TOLERANCE.fraction {
             std::fs::create_dir_all(out_dir()).unwrap();
             actual.save(out_dir().join(format!("{}.actual.png", shot.name))).unwrap();
@@ -148,13 +158,13 @@ fn synthetic_planet_matches_goldens() {
 /// The renderer is deterministic on one machine: same inputs, bit-identical pixels.
 #[test]
 fn rendering_is_repeatable() {
-    let Ok(gpu) = Gpu::new() else {
+    let Ok(device) = create_device() else {
         eprintln!("SKIPPED repeatability test: no GPU adapter");
         return;
     };
     let hm = Heightmap::synthetic(256);
     let planet = mesh::build(&hm, 6.371e6, 4, 8);
-    let mut renderer = Renderer::new(gpu, &planet, &[wgpu::TextureFormat::Rgba8UnormSrgb]);
+    let mut renderer = Renderer::new(device, &planet, &[Format::Rgba8UnormSrgb]).expect("renderer");
     let shot = &shots()[0];
     let camera = shot.globe.camera(renderer.radius());
     let a = renderer.render_to_image(camera, 3600.0, 160, 90).unwrap();

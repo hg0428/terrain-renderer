@@ -19,8 +19,9 @@ use std::time::Instant;
 
 use first_light::camera::GlobeCamera;
 use first_light::heightmap::Heightmap;
-use first_light::renderer::{FrameDesc, Gpu, Renderer, ViewDesc};
+use first_light::renderer::{create_device, FrameDesc, Renderer, ViewDesc};
 use first_light::{mesh, CHUNKS_PER_FACE_EDGE, QUADS_PER_CHUNK_EDGE};
+use gpu::{Format, MemoryPool, PresentMode, SurfaceOptions, TextureDesc, TextureUsage};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -129,66 +130,52 @@ fn main() {
     }
 }
 
-/// Prints the adapter and the features later foundations depend on.
+/// Prints the adapter and what `gpu` reports about it: the features later foundations depend
+/// on, the limits, and whether GPU timing is trusted. (Before F1 this listed raw wgpu features;
+/// the ones `gpu` doesn't model are recorded in the README.)
 fn caps() -> Result<(), String> {
-    let gpu = Gpu::new()?;
-    let info = gpu.adapter.get_info();
-    println!("adapter: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
-    println!("driver:  {} {}", info.driver, info.driver_info);
-    let f = gpu.adapter.features();
-    let checks: &[(&str, wgpu::Features, &str)] = &[
-        ("TIMESTAMP_QUERY", wgpu::Features::TIMESTAMP_QUERY, "GPU pass timing"),
-        ("TIMESTAMP_QUERY_INSIDE_ENCODERS", wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS, "timestamps between passes"),
-        ("TIMESTAMP_QUERY_INSIDE_PASSES", wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES, "fine-grained timing"),
-        ("TEXTURE_INT64_ATOMIC", wgpu::Features::TEXTURE_INT64_ATOMIC, "virtual-geometry software raster (F9)"),
-        ("SHADER_INT64", wgpu::Features::SHADER_INT64, "64-bit integers in shaders"),
-        ("SHADER_INT64_ATOMIC_MIN_MAX", wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX, "64-bit buffer atomics (raster fallback)"),
-        ("TEXTURE_ATOMIC", wgpu::Features::TEXTURE_ATOMIC, "32-bit texture atomics"),
-        ("TEXTURE_BINDING_ARRAY", wgpu::Features::TEXTURE_BINDING_ARRAY, "bindless textures (F1)"),
-        ("BUFFER_BINDING_ARRAY", wgpu::Features::BUFFER_BINDING_ARRAY, "bindless buffers (F1)"),
-        ("MULTI_DRAW_INDIRECT_COUNT", wgpu::Features::MULTI_DRAW_INDIRECT_COUNT, "GPU-driven draw counts (F6)"),
-        ("INDIRECT_FIRST_INSTANCE", wgpu::Features::INDIRECT_FIRST_INSTANCE, "GPU-driven instancing (F6)"),
-        ("STORAGE_RESOURCE_BINDING_ARRAY", wgpu::Features::STORAGE_RESOURCE_BINDING_ARRAY, "bindless storage buffers/textures"),
-        ("SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING", wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING, "per-pixel bindless indices"),
-        ("PARTIALLY_BOUND_BINDING_ARRAY", wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY, "sparse bindless tables"),
-        ("PIPELINE_CACHE", wgpu::Features::PIPELINE_CACHE, "persistent pipeline cache"),
-        ("SHADER_F16", wgpu::Features::SHADER_F16, "f16 in shaders"),
-        ("TEXTURE_COMPRESSION_BC", wgpu::Features::TEXTURE_COMPRESSION_BC, "BC textures"),
-        ("TEXTURE_COMPRESSION_ASTC", wgpu::Features::TEXTURE_COMPRESSION_ASTC, "ASTC textures"),
-        ("SUBGROUP", wgpu::Features::SUBGROUP, "subgroup operations"),
-        ("IMMEDIATES", wgpu::Features::IMMEDIATES, "immediate (push) constants"),
+    let device = gpu::Device::new(&gpu::DeviceDesc { label: "caps".into(), ..Default::default() }).map_err(|e| e.to_string())?;
+    let c = device.caps();
+    println!("adapter: {} ({:?}, {:?})", c.adapter.name, c.adapter.backend, c.adapter.device_type);
+    println!("driver:  {}", c.adapter.driver);
+    println!("bindless tables: required and present (decision 0003); capacity {} textures, {} samplers", c.tables.textures_2d, c.tables.samplers);
+    let checks: &[(&str, gpu::Features, &str)] = &[
+        ("TIMESTAMPS", gpu::Features::TIMESTAMPS, "GPU pass timing (trusted on this backend)"),
+        ("TEXTURE_INT64_ATOMIC", gpu::Features::TEXTURE_INT64_ATOMIC, "virtual-geometry software raster (F9)"),
+        ("SHADER_INT64", gpu::Features::SHADER_INT64, "64-bit integers in shaders"),
+        ("SHADER_INT64_ATOMIC_MIN_MAX", gpu::Features::SHADER_INT64_ATOMIC_MIN_MAX, "64-bit buffer atomics (raster fallback)"),
+        ("TEXTURE_ATOMIC", gpu::Features::TEXTURE_ATOMIC, "32-bit texture atomics"),
+        ("MULTI_DRAW_INDIRECT_COUNT", gpu::Features::MULTI_DRAW_INDIRECT_COUNT, "GPU-driven draw counts (F6)"),
+        ("INDIRECT_FIRST_INSTANCE", gpu::Features::INDIRECT_FIRST_INSTANCE, "GPU-driven instancing (F6)"),
+        ("SHADER_F16", gpu::Features::SHADER_F16, "f16 in shaders"),
+        ("FLOAT32_FILTERABLE", gpu::Features::FLOAT32_FILTERABLE, "filtering f32 textures"),
+        ("TEXTURE_COMPRESSION_BC", gpu::Features::TEXTURE_COMPRESSION_BC, "BC textures"),
+        ("TEXTURE_COMPRESSION_ASTC", gpu::Features::TEXTURE_COMPRESSION_ASTC, "ASTC textures"),
+        ("SUBGROUP", gpu::Features::SUBGROUP, "subgroup operations"),
+        ("IMMEDIATES", gpu::Features::IMMEDIATES, "immediate (push) constants"),
     ];
     for (name, flag, why) in checks {
-        println!("  {:<32} {:<4} {}", name, if f.contains(*flag) { "yes" } else { "no" }, why);
+        println!("  {:<28} {:<4} {}", name, if c.features.contains(*flag) { "yes" } else { "no" }, why);
     }
-    let l = gpu.adapter.limits();
-    println!("limits: max_buffer_size {} MiB, max_storage_buffer_binding_size {} MiB, max_binding_array_elements_per_shader_stage {}",
-        l.max_buffer_size >> 20, l.max_storage_buffer_binding_size >> 20, l.max_binding_array_elements_per_shader_stage);
-    println!("        max_binding_array_sampler_elements_per_shader_stage {}, max_samplers_per_shader_stage {}, max_storage_buffers_per_shader_stage {}, max_sampled_textures_per_shader_stage {}, max_bind_groups {}, max_immediate_size {}",
-        l.max_binding_array_sampler_elements_per_shader_stage, l.max_samplers_per_shader_stage, l.max_storage_buffers_per_shader_stage, l.max_sampled_textures_per_shader_stage, l.max_bind_groups, l.max_immediate_size);
+    println!("timers: {}", device.timer_report().note);
+    let l = &c.limits;
+    println!("limits: max_buffer_size {} MiB, max_storage_binding_size {} MiB, max_texture_dimension_2d {}, max_immediate_size {}",
+        l.max_buffer_size >> 20, l.max_storage_binding_size >> 20, l.max_texture_dimension_2d, l.max_immediate_size);
     Ok(())
 }
 
 /// Renders a fixed camera path offscreen (orbit → regional → low) and reports GPU time per
 /// frame. Same path every run, so numbers are comparable across commits.
 fn bench(args: &Args) -> Result<(), String> {
-    let gpu = Gpu::new()?;
-    let info = gpu.adapter.get_info();
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let (mut renderer, _) = build_renderer(args, gpu, &[format])?;
+    let device = create_device()?;
+    let info = device.caps().adapter.clone();
+    let format = Format::Rgba8UnormSrgb;
+    let (mut renderer, _) = build_renderer(args, device, &[format])?;
     let (w, h) = (args.width, args.height);
-    let texture = renderer.gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("bench target"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let target = texture.create_view(&Default::default());
+    let texture = renderer
+        .device
+        .create_texture(&TextureDesc::d2("bench target", w, h, format, TextureUsage::RENDER_TARGET, MemoryPool::TARGETS))
+        .map_err(|e| e.to_string())?;
     let frames = 240;
     let mut gpu_ms = Vec::with_capacity(frames);
     let mut cpu_ms = Vec::with_capacity(frames);
@@ -204,11 +191,11 @@ fn bench(args: &Args) -> Result<(), String> {
             tilt: 1.3 * t,
             fov_y: 50f32.to_radians(),
         };
-        let views = [ViewDesc { camera: globe.camera(renderer.radius()), target: &target, format, size: (w, h) }];
+        let views = [ViewDesc { camera: globe.camera(renderer.radius()), target: texture.view() }];
         let start = Instant::now();
         let stats = renderer.render(&FrameDesc { time: 10.0 * 3600.0, views: &views })?;
         cpu_ms.push(stats.cpu_ms);
-        let fresh = renderer.finish()?; // None on Metal: see GpuTimer
+        let fresh = renderer.finish()?; // None on Metal: see gpu's timer notes
         wall_ms.push(start.elapsed().as_secs_f64() * 1e3);
         if let Some(g) = fresh {
             gpu_ms.push(g);
@@ -275,7 +262,7 @@ fn stats(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn build_renderer(args: &Args, gpu: Gpu, formats: &[wgpu::TextureFormat]) -> Result<(Renderer, Arc<Heightmap>), String> {
+fn build_renderer(args: &Args, device: gpu::Device, formats: &[Format]) -> Result<(Renderer, Arc<Heightmap>), String> {
     let hm = load_heightmap(args)?;
     let t = Instant::now();
     let mesh = mesh::build(&hm, args.radius_km * 1e3, CHUNKS_PER_FACE_EDGE, QUADS_PER_CHUNK_EDGE);
@@ -284,15 +271,14 @@ fn build_renderer(args: &Args, gpu: Gpu, formats: &[wgpu::TextureFormat]) -> Res
         hm.source, hm.width, hm.height, hm.min, hm.max,
         mesh.vertices.len(), mesh.indices.len() / 3, mesh.chunk_origins.len(), t.elapsed().as_secs_f64()
     );
-    let mut renderer = Renderer::new(gpu, &mesh, formats);
+    let mut renderer = Renderer::new(device, &mesh, formats)?;
     renderer.look.exaggeration = args.exag;
     Ok((renderer, Arc::new(hm)))
 }
 
 fn shot(args: &Args) -> Result<(), String> {
     let out = args.out.clone().ok_or("shot needs --out PATH")?;
-    let gpu = Gpu::new()?;
-    let (mut renderer, _) = build_renderer(args, gpu, &[wgpu::TextureFormat::Rgba8UnormSrgb])?;
+    let (mut renderer, _) = build_renderer(args, create_device()?, &[Format::Rgba8UnormSrgb])?;
     let camera = args.globe.camera(renderer.radius());
     let img = renderer.render_to_image(camera, args.time_h * 3600.0, args.width, args.height)?;
     if let Some(dir) = out.parent() {
@@ -308,8 +294,7 @@ fn shot(args: &Args) -> Result<(), String> {
 
 struct Live {
     window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
+    surface: gpu::Surface,
     renderer: Renderer,
     heightmap: Arc<Heightmap>,
 }
@@ -374,18 +359,17 @@ impl App {
         self.last_frame = now;
         self.update(dt);
         let Some(live) = &mut self.live else { return };
-        let frame = match live.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                live.surface.configure(&live.renderer.gpu.device, &live.config);
+        let frame = match live.surface.acquire() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return, // occluded, timed out, or reconfigured after a resize
+            Err(e) => {
+                self.error = Some(e.to_string());
                 return;
             }
-            _ => return,
         };
-        let view = frame.texture.create_view(&Default::default());
         let capture_this_frame = self.args.exit_after == Some(self.total_frames + 1);
         let camera = self.globe.camera(live.renderer.radius());
-        let views = [ViewDesc { camera, target: &view, format: live.config.format, size: (live.config.width, live.config.height) }];
+        let views = [ViewDesc { camera, target: frame.view() }];
         match live.renderer.render(&FrameDesc { time: self.time, views: &views }) {
             Ok(stats) => {
                 self.cpu_ms += stats.cpu_ms;
@@ -396,17 +380,17 @@ impl App {
         if capture_this_frame {
             // Smoke test: read back exactly what the window is about to present.
             let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../out/window-last.png");
-            if !live.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            if !live.surface.readable() {
                 eprintln!("window capture skipped: the surface does not offer COPY_SRC");
             } else {
-                match live.renderer.read_rgba8(&frame.texture).and_then(|img| img.save(&out).map_err(|e| e.to_string())) {
+                match live.renderer.read_rgba8(frame.texture()).and_then(|img| img.save(&out).map_err(|e| e.to_string())) {
                     Ok(()) => eprintln!("captured the presented frame to {}", out.display()),
                     Err(e) => eprintln!("window capture failed: {e}"),
                 }
             }
         }
         live.window.pre_present_notify();
-        live.renderer.gpu.queue.present(frame);
+        live.renderer.device.present(frame);
         self.frame_count += 1;
 
         let since = self.title_timer.elapsed().as_secs_f64();
@@ -429,7 +413,7 @@ impl App {
     fn screenshot(&mut self) {
         let Some(live) = &mut self.live else { return };
         let camera = self.globe.camera(live.renderer.radius());
-        let (w, h) = (live.config.width, live.config.height);
+        let (w, h) = live.surface.size();
         let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../out/shot-{:03}.png", self.shots));
         self.shots += 1;
         let result = live
@@ -456,27 +440,20 @@ impl ApplicationHandler for App {
             .with_inner_size(winit::dpi::LogicalSize::new(self.args.width, self.args.height));
         let setup = (|| -> Result<Live, String> {
             let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
-            let gpu = Gpu::new()?;
-            let surface = gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+            let device = create_device()?;
             let size = window.inner_size();
-            let caps = surface.get_capabilities(&gpu.adapter);
-            let format = caps.formats.iter().copied().find(|f| f.has_srgb_suffix()).unwrap_or(caps.formats[0]);
-            let mut config = surface
-                .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
-                .ok_or("surface not supported by the adapter")?;
-            config.format = format;
-            if self.args.exit_after.is_some() && caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
-                config.usage |= wgpu::TextureUsages::COPY_SRC; // for the smoke-test capture
-            }
-            config.present_mode = if self.args.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
-            surface.configure(&gpu.device, &config);
-            let (renderer, heightmap) = build_renderer(&self.args, gpu, &[format, wgpu::TextureFormat::Rgba8UnormSrgb])?;
-            Ok(Live { window, surface, config, renderer, heightmap })
+            let options = SurfaceOptions {
+                present_mode: if self.args.vsync { PresentMode::Vsync } else { PresentMode::NoVsync },
+                readable: self.args.exit_after.is_some(), // for the smoke-test capture
+            };
+            let surface = device.create_surface(window.clone(), size.width, size.height, options).map_err(|e| e.to_string())?;
+            let (renderer, heightmap) = build_renderer(&self.args, device, &[surface.format(), Format::Rgba8UnormSrgb])?;
+            Ok(Live { window, surface, renderer, heightmap })
         })();
         match setup {
             Ok(live) => {
-                let info = live.renderer.gpu.adapter.get_info();
-                eprintln!("adapter: {} ({:?}); surface {:?}", info.name, info.backend, live.config.format);
+                let info = &live.renderer.device.caps().adapter;
+                eprintln!("adapter: {} ({:?}); surface {:?}", info.name, info.backend, live.surface.format());
                 live.window.request_redraw();
                 self.live = Some(live);
                 self.last_frame = Instant::now();
@@ -493,10 +470,8 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if let Some(live) = &mut self.live {
-                    let old = (live.config.width, live.config.height);
-                    live.config.width = size.width.max(1);
-                    live.config.height = size.height.max(1);
-                    live.surface.configure(&live.renderer.gpu.device, &live.config);
+                    let old = live.surface.size();
+                    live.surface.resize(size.width, size.height);
                     live.renderer.forget_size(old);
                 }
             }
@@ -507,7 +482,8 @@ impl ApplicationHandler for App {
                     let secs = self.started.elapsed().as_secs_f64();
                     if let Some(live) = &self.live {
                         let s = live.window.inner_size();
-                        eprintln!("window smoke test: {} frames presented at {}x{} ({:?}) in {secs:.2} s", self.total_frames, s.width, s.height, live.config.present_mode);
+                        let vsync = if self.args.vsync { "vsync" } else { "no vsync" };
+                        eprintln!("window smoke test: {} frames presented at {}x{} ({vsync}) in {secs:.2} s", self.total_frames, s.width, s.height);
                     }
                     event_loop.exit();
                 }
@@ -552,7 +528,7 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 if let (Some((x0, y0)), Some(live)) = (self.cursor, &self.live) {
                     let (dx, dy) = (position.x - x0, position.y - y0);
-                    let h = live.config.height as f64;
+                    let h = live.surface.size().1 as f64;
                     if self.buttons.contains(&MouseButton::Left) {
                         let ground = self.ground(live);
                         let span = (self.globe.altitude - ground).max(1.0) * (self.globe.fov_y as f64 * 0.5).tan() * 2.0;

@@ -24,3 +24,7 @@ offset-allocator.workspace = true
 image.workspace = true
 winit.workspace = true
 env_logger.workspace = true
+
+[[bench]]
+name = "costs"
+harness = false

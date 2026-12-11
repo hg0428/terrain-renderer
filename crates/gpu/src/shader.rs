@@ -12,10 +12,10 @@ use crate::error::{Error, Result};
 pub const PRELUDE: &str = r#"enable wgpu_binding_array;
 
 // ---- gpu prelude (decision 0003): bindless tables in group 0 ----
-struct GpuTableLengths { textures_2d: u32, samplers: u32, _pad0: u32, _pad1: u32 };
+struct GpuTableLengths { textures_2d: u32, samplers: u32, reserved0: u32, reserved1: u32 };
 @group(0) @binding(0) var gpu_textures_2d: binding_array<texture_2d<f32>>;
 @group(0) @binding(1) var gpu_samplers: binding_array<sampler>;
-@group(0) @binding(2) var<uniform> gpu_table_lengths: GpuTableLengths;
+@group(0) @binding(2) var<storage, read> gpu_table_lengths: GpuTableLengths;
 
 fn gpu_tex2d_slot(id: u32) -> u32 { return select(0u, id, id < gpu_table_lengths.textures_2d); }
 fn gpu_sampler_slot(id: u32) -> u32 { return select(0u, id, id < gpu_table_lengths.samplers); }

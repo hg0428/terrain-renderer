@@ -3,6 +3,8 @@
 // Render space: world-aligned axes with the camera at the origin. Chunk offsets arrive
 // already camera-relative (computed in f64 on the CPU), so no shader sees absolute planet
 // coordinates.
+//
+// Compiled through `gpu`, which prepends its prelude (group 0: bindless tables, unused here).
 
 struct View {
     view_proj: mat4x4<f32>,
@@ -14,8 +16,12 @@ struct View {
     index: vec4<u32>,
 };
 
-@group(0) @binding(0) var<uniform> view: View;
-@group(0) @binding(1) var<storage, read> offsets: array<vec4<f32>>;
+// One entry per view in the frame; the draw's immediate says which.
+@group(1) @binding(0) var<storage, read> views: array<View>;
+@group(1) @binding(1) var<storage, read> offsets: array<vec4<f32>>;
+
+struct Draw { view: u32 };
+var<immediate> draw: Draw;
 
 struct VertexIn {
     @location(0) local: vec3<f32>,
@@ -37,6 +43,7 @@ struct VertexOut {
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
+    let view = views[draw.view];
     let exag = view.params.x;
     let offset = offsets[view.index.x * view.index.y + v.chunk].xyz;
     // Ocean vertices sit at sea level; land is lifted by its (exaggerated) height.
@@ -87,6 +94,7 @@ fn tonemap(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(i: VertexOut) -> @location(0) vec4<f32> {
+    let view = views[draw.view];
     let exag = view.params.x;
     let up = normalize(i.dir);
     let l = normalize(view.sun.xyz);

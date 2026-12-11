@@ -6,10 +6,11 @@
 //!   submission made before the free has completed on the GPU.
 //! - Only the prefix up to the highest slot ever used is bound (partially bound arrays). A small
 //!   uniform carries the bound lengths, and the prelude clamps every index to them, so an
-//!   out-of-range or stale index reads the placeholder instead of unbound memory.
+//!   out-of-range or stale index reads the placeholder instead of unbound memory. (The lengths
+//!   live in a read-only storage buffer: wgpu forbids uniform buffers next to binding arrays.)
 //! - The bind group is rebuilt only when a table changed, at most once per encoder (tables are
-//!   snapshotted when an encoder is created). Rebuild cost is linear in bound slots (~57 ns per
-//!   texture on the M3 Max; lab/bindless-spike).
+//!   snapshotted when an encoder is created). Rebuild cost grows with distinct bound textures:
+//!   0.1 ms at 1k, 2.4 ms at 16k, 20 ms at 65k on the M3 Max (`cargo bench -p gpu`).
 
 use std::num::NonZeroU32;
 use std::time::Instant;
@@ -180,8 +181,10 @@ impl Tables {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility,
+                    // Storage, not uniform: wgpu forbids uniform buffers in a group with binding
+                    // arrays (Vulkan update-after-bind).
                     ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(16),
                     },
@@ -238,7 +241,7 @@ impl Tables {
             let info = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("gpu table lengths"),
                 contents: bytemuck::cast_slice(&lengths),
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::STORAGE,
             });
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gpu tables (group 0)"),

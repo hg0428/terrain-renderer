@@ -16,7 +16,8 @@ pub enum StorageAccess {
     ReadWrite,
 }
 
-/// One binding in a pass set. Bindings are numbered by position.
+/// One binding in a pass set. Bindings are numbered by position. Writable storage is visible
+/// to fragment and compute shaders only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingKind {
     Uniform,
@@ -79,16 +80,30 @@ fn view_dimension(d: TextureDimension) -> wgpu::TextureViewDimension {
     }
 }
 
+/// Every stage, except that writable storage is not visible to vertex shaders (that needs
+/// `VERTEX_WRITABLE_STORAGE`, which `gpu` does not request).
+fn visibility(kind: BindingKind) -> wgpu::ShaderStages {
+    let writable = matches!(
+        kind,
+        BindingKind::Storage { read_only: false }
+            | BindingKind::StorageTexture { access: StorageAccess::WriteOnly | StorageAccess::ReadWrite, .. }
+    );
+    if writable {
+        wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE
+    } else {
+        wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE
+    }
+}
+
 impl Device {
     pub fn create_binding_layout(&self, desc: &BindingLayoutDesc) -> Result<BindingLayout> {
-        let visibility = wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE;
         let entries: Vec<wgpu::BindGroupLayoutEntry> = desc
             .entries
             .iter()
             .enumerate()
             .map(|(i, kind)| wgpu::BindGroupLayoutEntry {
                 binding: i as u32,
-                visibility,
+                visibility: visibility(*kind),
                 count: None,
                 ty: match *kind {
                     BindingKind::Uniform => wgpu::BindingType::Buffer {

@@ -53,7 +53,7 @@ The renderer is a stack of crates in levels. **Each level is usable without the 
 - **Integrations:** `planet-adapter` (simulator worlds), `py` (Python), `bevy-bridge`, later a C ABI.
 - **Beyond rendering (optional, later):** crates that connect a physics engine, input or audio to our data. They consume level-0 interfaces such as `query`, so they never need the renderer. Physics also serves RL later.
 
-**Rules, enforced in CI:**
+**Rules** (checked by `cargo run -p check-layers`; no CI runs it yet):
 1. A crate depends only on crates at its own level or below. A check over `cargo metadata` fails the build otherwise. This generalizes the "only `gpu` depends on wgpu" rule from 0002, which stays.
 2. Level 0 crates have no GPU dependency, except `shaders`, which is text.
 3. Every crate at levels 0–4 has its own tests, benchmarks and a standalone example, and is also used by `apps/explorer`.

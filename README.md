@@ -2,7 +2,11 @@
 
 A rendering engine for worlds produced by the companion planetary simulation engine and for other data that fits its interfaces. The target is shipped games, plus headless rendering for research, RL and robotics.
 
-**Status: early prototype.** [First Light](lab/first-light/README.md) renders a synthetic planet or simulator elevation data through wgpu, in a window or offscreen. The workspace also includes the initial [GPU abstraction](crates/gpu/) and a [bindless experiment](lab/bindless-spike/README.md). The core model and material system are still in design.
+**Status: early prototype.**
+- [First Light](lab/first-light/README.md) renders a synthetic planet or simulator elevation data in a window or offscreen.
+- It runs on [`gpu`](crates/gpu/README.md), our GPU layer over wgpu (foundation F1: built and tested on Metal, not yet promoted; see its README for what is open).
+- The workspace also has a [bindless experiment](lab/bindless-spike/README.md) and [`tools/check-layers`](tools/check-layers/src/main.rs), which checks the crate levels and the wgpu seam (`cargo run -p check-layers`).
+- The core model and material system are still in design.
 
 ## Relationship to the simulation engine
 
@@ -22,6 +26,7 @@ A rendering engine for worlds produced by the companion planetary simulation eng
 - [docs/design/lod-and-detail.md](docs/design/lod-and-detail.md): brainstorm on LOD, progressive detail, animation, materials, lighting and optimization.
 - `reference-images/`: local photos used as quality targets and excluded from Git.
 - [docs/build-vs-framework.md](docs/build-vs-framework.md): build from scratch or on a framework, with every candidate weighed.
+- [research/](research/): categorized rendering references, lab exercises, and the integration tracker.
 - [docs/research/2026-12-survey.md](docs/research/2026-12-survey.md): research on GPU layers, terrain, streaming and batched rendering, with sources.
 - [docs/research/2026-12-frameworks.md](docs/research/2026-12-frameworks.md): research on frameworks (Bevy source review, Unreal, Diligent, Falcor and others) and candidate crates.
 

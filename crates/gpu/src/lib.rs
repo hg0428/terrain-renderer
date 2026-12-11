@@ -76,3 +76,23 @@ pub use shader::{PRELUDE, Shader, ShaderDesc};
 pub use surface::{PresentMode, Surface, SurfaceFrame, SurfaceOptions};
 pub use tables::{SamplerId, TableLimits, TableStats, TextureId};
 pub use timer::{PassTime, TimerReport};
+
+/// Handles are shared across threads (resource creation from loader threads, submission from
+/// the render thread); this fails to compile if one stops being `Send + Sync`.
+#[allow(dead_code)]
+fn _thread_safety() {
+    fn check<T: Send + Sync>() {}
+    check::<Device>();
+    check::<Buffer>();
+    check::<Texture>();
+    check::<TextureView>();
+    check::<Sampler>();
+    check::<Shader>();
+    check::<BindingLayout>();
+    check::<BindingSet>();
+    check::<RenderPipeline>();
+    check::<ComputePipeline>();
+    check::<Pool<u32>>();
+    fn send<T: Send>() {}
+    send::<Encoder>();
+}

@@ -38,6 +38,13 @@ pub struct MemoryReport {
     pub total_bytes: u64,
 }
 
+impl MemoryReport {
+    /// Usage of one pool (zero if nothing was ever allocated in it).
+    pub fn pool(&self, pool: MemoryPool) -> PoolUsage {
+        self.pools.iter().find(|(name, _)| *name == pool.0).map(|(_, u)| u.clone()).unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct MemoryTracker {
     pools: BTreeMap<&'static str, PoolUsage>,

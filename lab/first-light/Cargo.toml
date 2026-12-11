@@ -7,13 +7,13 @@ publish.workspace = true
 description = "Lab experiment: a simulator planet rendered by our own code on wgpu. No quality bar."
 
 [dependencies]
-wgpu.workspace = true
+# Our GPU layer only: first-light is the first user of `gpu` and holds no wgpu dependency
+# (checked by tools/check-layers).
+gpu.workspace = true
 winit.workspace = true
 glam.workspace = true
-pollster.workspace = true
 image.workspace = true
 bytemuck.workspace = true
-log.workspace = true
 env_logger.workspace = true
 serde.workspace = true
 serde_json.workspace = true

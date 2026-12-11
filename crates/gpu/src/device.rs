@@ -271,7 +271,14 @@ impl Device {
                 }
             });
         }
-        let tables = Tables::new(&device, &queue, desc.tables);
+        let tables = {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let tables = Tables::new(&device, &queue, desc.tables);
+            if let Some(e) = pollster::block_on(scope.pop()) {
+                return Err(Error::Creation { what: "bindless tables", label: desc.label.clone(), message: e.to_string() });
+            }
+            tables
+        };
         let timers = TimerPool::new(
             timestamps_trusted,
             if timestamps_trusted {

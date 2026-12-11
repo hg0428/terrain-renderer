@@ -20,11 +20,15 @@ You want the option to bypass wgpu in the future without paying for multiple bac
 2. **No wgpu type appears in any public signature,** except in a feature-gated `gpu::interop` module. That module:
    - creates a `gpu::Device` from host-supplied wgpu handles (Bevy or another engine sharing its device; a platform port's own wgpu build);
    - exposes raw handles for narrow interop paths (MetalFX, DLSS, CUDA and DLPack sharing).
-3. **The rule is enforced:** CI fails if any crate other than `gpu` lists `wgpu` in its Cargo.toml.
+3. **The rule is checked:** `cargo run -p check-layers` (`tools/check-layers`) fails when:
+   - any workspace crate other than `gpu` reaches wgpu, directly or through a third-party crate (dev-dependencies of the crate itself count);
+   - a crate outside `integrations/` enables `gpu`'s `interop` feature.
+
+   The lab is covered too. The one exception, `lab/bindless-spike`, measures wgpu itself. No CI runs the check yet: it is a command run by hand.
 4. **We wrap only what we use.** Each wrapper is added when the first caller needs it. No speculative API surface.
 5. **We keep the information a native path would need, even though wgpu ignores it today:**
    - **Resource access:** the render graph records every pass's reads and writes (wgpu tracks this itself; a native path would need it for barriers).
-   - **Binding model:** `gpu` exposes binding at *our* level. That means bindless tables (texture, buffer and sampler tables indexed from shaders) plus a few fixed per-pass buffers, not wgpu's bind-group-layout model. This is where wgpu-specific concepts would otherwise leak most.
+   - **Binding model:** `gpu` exposes binding at *our* level. That means bindless tables indexed from shaders plus a few fixed per-pass sets, not wgpu's bind-group-layout model. [0003](0003-binding-model.md) details it: textures and samplers are tables, while buffers became typed pools, because naga's Metal backend can't bounds-check buffer binding arrays. This is where wgpu-specific concepts would otherwise leak most.
    - **Queues:** submissions are tagged with an intended queue (graphics, compute, transfer). With wgpu they all go to the one queue.
 6. **Shaders are already independent of wgpu.** WGSL/WESL goes through naga, which runs on its own and emits MSL, SPIR-V and HLSL.
 

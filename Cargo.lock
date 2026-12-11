@@ -319,6 +319,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "check-layers"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -528,12 +535,10 @@ dependencies = [
  "bytemuck",
  "env_logger",
  "glam",
+ "gpu",
  "image",
- "log",
- "pollster",
  "serde",
  "serde_json",
- "wgpu",
  "winit",
 ]
 
@@ -1586,6 +1591,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "precision-spike"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "gpu",
 ]
 
 [[package]]
