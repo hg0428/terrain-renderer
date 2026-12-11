@@ -12,6 +12,7 @@ Started 2026-12-10. This catalog adds new material to the existing research. It 
 | [x-showcase.md](x-showcase.md) | X posts cataloged: link, what it shows, how it's done, code or paper, how it applies to us, verdict. |
 | [engine-mistakes.md](engine-mistakes.md) | Engine histories, architectural mistakes and current limitations not yet in system.md §5. |
 | [techniques.md](techniques.md) | Cutting-edge techniques by area, with wgpu support notes. |
+| [accounts.md](accounts.md) | X accounts to follow: focus, how useful their feed is, and best links. |
 
 ## Entry conventions
 
@@ -35,3 +36,29 @@ Started 2026-12-10. This catalog adds new material to the existing research. It 
 - **We could not watch videos.** Where a post's claim rests on its video, we say so.
 - About 25 web sources were opened to verify the "how". Links in these files come from the tool results of this session.
 - Not reached: Bluesky and Mastodon (much of the graphics community has moved there), YouTube transcripts beyond search snippets, and GDC Vault videos.
+
+## Changes in round 2 (2026-12-10, evening)
+
+- **Added [accounts.md](accounts.md).** It covers all 18 accounts Hudson suggested, plus 10 new accounts found by following their quotes and replies.
+- **[x-showcase.md](x-showcase.md):** added entries **#26–#40** under "Round 2":
+  - **Water and fluids:** Directed Ocean, computed flow maps, VRCFluid, the GPU grid-fluid article, planet-wide water.
+  - **Terrain and geometry:** terrain–object blending, SDF bricks, Nanite tessellation.
+  - **Lighting:** Lumen Lite.
+  - **Compression and neural:** neural→BC transcoding, AF-NTC.
+  - **Impostors and practical tricks:** impostor shape debates, a cheap-tricks thread, NMS generation time, Video Rater.
+- **[techniques.md](techniques.md):** new section "Round 2 additions", covering:
+  - water tricks (cascaded FFT, Jacobian foam, choppy height query, shoreline foam, flow maps, caustics, shallows);
+  - efficient fluids (grid, multigrid, wavelet turbulence, SPH, MLS-MPM, FLIP/APIC);
+  - snow, sand and mud deformation;
+  - terrain texturing, rocks and cliffs (hex-tiling, blending, cliff meshes);
+  - rain and wetness (Lagarde);
+  - cheap tricks;
+  - more GI and pipeline references.
+- **[must-integrate.md](must-integrate.md):**
+  - **New items #15–#18:** GPU BC compression of generated textures, a deformation heightmap, hex-tiling with object blending, and the wetness model.
+  - **Amended #8, #10, #13 and #14:** a Lumen Lite baseline for GI; Directed Ocean, flow maps and shoreline foam for water; Video Rater for the shimmer metric; the choppy-water inverse and CPU/GPU-identical noise for terrain queries.
+  - **Three Watch items.**
+- **Round 2 method:**
+  - **Account reads:** the latest 25 original posts per account (X timeline reads return at most 25). Rendering posts were filtered by keyword and t.co links were resolved with curl.
+  - **Topic searches:** 22 on X. Snow, sand, terrain and rocks searches were dominated by AI-prompt spam, so those topics are sourced from primary papers and talks found by web search.
+  - **Not covered:** videos still not watched, Bluesky still not searched.

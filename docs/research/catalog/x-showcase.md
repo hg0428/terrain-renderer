@@ -362,3 +362,155 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
 
 - Most "photorealistic UE5 environment" posts are art and kitbashing showcases with no technique (for example [80Level](https://x.com/80Level/status/1892212543596474749)), AI-generated images or prompts, or AI one-shot demos with no write-up.
 - Shader-stutter complaint threads add nothing that [system.md §5](../../design/system.md) doesn't already cover.
+
+---
+
+# Round 2 (2026-12-10, evening): suggested accounts and a wider sweep
+
+Method: we read the latest 25 original posts from each of 18 suggested accounts, plus 22 topic searches. Account notes are in [accounts.md](accounts.md). Entries below are only the items that traced to something usable. Same labels and verdicts as above.
+
+## Water and fluids
+
+### 26. Directed Ocean: a 0.37 ms 3-cascade FFT ocean in pure WebGPU (jgrebski, 278 likes)
+- **Post:** https://x.com/jgrebski/status/2127524438006530380. It's an X Article. Code: [directed-games/directed-ocean](https://github.com/directed-games/directed-ocean) (MIT). Demo: https://directedgames.com/packages/directed-ocean/
+- **How (from the article):**
+  - **Waves:** JONSWAP spectrum plus Mitsuyasu spreading, in real SI units (wind m/s, fetch km). Three periodic 128² cascades at **384 m / 72 m / 13.5 m**, with smoothstep crossover windows that sum to 1, so tiling isn't visible.
+  - **Smooth transitions:** phases are seeded once. Wave modes relax toward the target spectrum at `clamp(8/ω, 0.45, 14)`, so a wind change never pops.
+  - **FFT:** a radix-2 IFFT in workgroup shared memory.
+  - **Foam:** from the smaller eigenvalue of the displacement Jacobian. It goes into persistent ping-pong foam buffers that advect downwind and decay over about 1.9 s.
+  - **Normals:** a renormalized mip chain for normals and foam to prevent horizon shimmer.
+  - **Shallows:** Beer–Lambert absorption over an analytic shoal.
+  - **Buoyancy:** height queries on choppy waves invert the horizontal displacement with **4 fixed-point iterations** (`q = world − wave(q).xz`). Buoyancy and spray stay on the GPU with zero readback.
+- **Numbers (claimed):** 0.37 ms/frame at 1280×800 in Chrome on macOS (0.19 ms of that is the solver); 1.13 ms for the WebGL2 fallback.
+- **For us:**
+  - This is the closest existing WGSL template for the ocean tier.
+  - The fixed-point inverse is exactly what a terrain-and-water query service needs for choppy water.
+  - SI-unit spectra fit the simulator.
+- **Verdict:** **Adopt**, as a reference implementation to port. It's MIT.
+
+### 27. Flow maps computed from potential flow, not painted (vidar_0208, 220 likes)
+- **Post:** https://x.com/vidar_0208/status/2129864184225509480
+- **How:**
+  - **The map:** a velocity texture of about 7 cm per texel, computed as uniform stream plus 2D potential flow around each rock (flow past a cylinder), plus a counter-rotating eddy pair behind each rock, fading to zero at the banks.
+  - **Animation:** two texture phases half a cycle apart, cross-faded, with per-pixel noise offsetting the cycle (Vlachos, Portal 2, SIGGRAPH 2010) so the river doesn't pulse.
+- **For us:** rivers on generated terrain can get flow maps procedurally. A provider can derive them from the same terrain that places the rocks, so no hand-painting is needed. Floating debris samples the same field.
+- **Verdict:** **Adopt** (cheap; shader only).
+
+### 28. VRCFluid: 1M-particle SPH on a sparse hash grid, without compute shaders (Michael_Moroz_, 1831 likes)
+- **Thread:** https://x.com/Michael_Moroz_/status/2114634068318883866. The author is Chief Scientist at ZibraAI. The product is commercial ([Booth](https://misham.booth.pm/items/9047865)).
+- **How (thread):**
+  - A **sparse hash grid**, so fluid isn't confined to a box.
+  - Runs in fragment shaders, with 64K to 1M particle tiers.
+  - The surface is meshed with **marching cubes every frame**, then shaded in screen space with refraction, absorption and scattering.
+  - Static colliders are baked on the GPU in the editor; dynamic ones are captured live.
+- **For us:** proof that local "boundless" fluids are feasible on modest hardware. The sparse-hash layout matches our sector and tile keys. Numbers are claimed.
+- **Verdict:** **Reference** for interactive local water (splashes, streams near the player).
+
+### 29. GPU grid fluids done right: the parts tutorials skip (VL_Shch, 891 likes)
+- **Article:** https://x.com/VL_Shch/status/2127848190577930744. Interactive edition: https://vlsch.com/blog/fluid-simulation-navier-stokes
+- **Takeaways:**
+  - A Stam stable-fluids base.
+  - **Persistent pressure** (warm-start the Jacobi solve from last frame).
+  - **Dye at higher resolution than velocity** (128 velocity vs 768 density).
+  - **Drop diffusion and use dissipation only.**
+  - **Vorticity confinement** (Fedkiw, Stam & Jensen 2001).
+- **For us:** the recipe for cheap smoke, steam and dust over grids. Pair it with wavelet turbulence ([Kim et al. 2008](https://cgl.ethz.ch/Downloads/Publications/Papers/2008/Kim08/Kim08.pdf), [source](https://www.cs.cornell.edu/~tedkim/WTURB/source.html)) to add sub-grid detail.
+- **Verdict:** **Adopt**, as the baseline for grid fluids.
+
+### 30. Whole-planet GPU water simulation (skater105, 155 likes)
+- **Post:** https://x.com/skater105/status/2129811463749668939: a sea rising up a river valley in a hobby planet simulator. No code or write-up.
+- **Also:** Hello Games gave a GPC 2026 talk on dynamic water on a sphere in No Man's Sky ([Griff_](https://x.com/Griff_/status/2122628238694609352)). The recording wasn't found yet.
+- **Verdict:** **Watch.** Get the NMS talk video when it's posted.
+
+## Terrain, snow and texturing
+
+### 31. Terrain-to-object blending (TheRealEricHu, 181 likes)
+- **Post:** https://x.com/TheRealEricHu/status/2123389969062633652
+- **How:** a distance-based blend region on the object samples the terrain's runtime virtual texture with triplanar mapping. It also **lerps the object normal toward the terrain normal**.
+- **For us:** rocks, roots and props that sit in the ground instead of on it. This is a cheap trick with a large visual payoff.
+- **Verdict:** **Adopt.**
+
+### 32. SDF bricks in clipmaps, two-pass occlusion and tight brick bounds (miketuritzin, 404/311/299 likes)
+- **Posts:**
+  - [Two-pass occlusion thread](https://x.com/miketuritzin/status/2130411519980769280)
+  - [brick drawing](https://x.com/miketuritzin/status/2125374985116254283)
+  - [tight AABB paper](https://x.com/miketuritzin/status/2128240690446680103) → [NVIDIA 2023](https://research.nvidia.com/publication/2023-05_tight-bounding-boxes-voxels-and-bricks-signed-distance-field-ray-tracer)
+  - [Dreams allocator](https://x.com/miketuritzin/status/2128280939960930549)
+- **How:** rasterize each brick's bounds, then raymarch the SDF in the fragment shader. Draw near (fine) clipmap levels first to seed depth. The tight bounding box of a trilinear SDF cell skips empty space.
+- **For us:** a concrete design for the voxel tile replacement (must-integrate #2). The two-pass culling itself is already in the survey.
+- **Verdict:** **Prototype**, in the voxel or overhang track.
+
+### 33. Nanite Tessellation, written up by Brian Karis (562 likes)
+- **Posts:** https://x.com/BrianKaris/status/2018155984678736293 and https://x.com/BrianKaris/status/2033262001187954704
+- **Links:** [Blog series](https://graphicrants.blogspot.com/2026/02/nanite-tessellation.html), [Nanite REYES](https://graphicrants.blogspot.com/2026/02/nanite-reyes.html), [variable-sized work](https://graphicrants.blogspot.com/2026/03/variable-sized-work.html).
+- **For us:** the authoritative source for close-range displacement of rock, snow and bark on cluster geometry. Read it alongside Hable's tessellation talk (techniques.md).
+- **Verdict:** **Reference.** Read it before designing close-range displacement.
+
+## Lighting and GI
+
+### 34. Lumen Lite: an irradiance field with probe occlusion and automatic probes (EpicShaders, 477 likes)
+- **Post:** https://x.com/EpicShaders/status/2070573554135953556 and its [follow-up](https://x.com/EpicShaders/status/2070574037453898123). Docs: [UE 5.8 release notes](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-8-release-notes#lumenlite(beta)).
+- **What:**
+  - Medium GI quality in UE 5.8 is an irradiance field with probe occlusion.
+  - Probes are placed automatically in a camera-centred world-space clipmap (per search summaries of the docs).
+  - It's "lower quality than Lumen High, but… 2x faster", and the default on Switch 2 within a 60 fps budget (claimed).
+- **For us:** Epic's own low tier is a DDGI-style probe field. It's a strong **baseline** to compare against Radiance Cascades for our M3 target. It's cheap, stable and resolution-independent. Maxime Heckel's [WebGPU probe-GI post](https://blog.maximeheckel.com/posts/lighting-that-feels-just-right/) is a small, readable implementation of the same idea.
+- **Verdict:** **Prototype** next to Split RC (must-integrate #8).
+
+## Materials, neural, compression
+
+### 35. Neural material → BC transcoding, which is faster than plain decoding (SebAaltonen, 64/66 likes)
+- **Posts:** https://x.com/SebAaltonen/status/2125363785586352372, https://x.com/SebAaltonen/status/2125348714474766804, https://x.com/SebAaltonen/status/2125348973150109752
+- **Claims:**
+  - The decoder wrote 8 B/texel and was 100% bandwidth-bound (about 110 GB/s on UMA LPDDR5X).
+  - Adding a BC encoder in the same shader (3 B/px) made it **almost 2× faster**.
+  - A DP4a transcoder handles "17x compressed neural material → 3xBC" for 10,000 2048² textures in 1 s on an Intel iGPU.
+  - The same trick sped up Xbox 360 virtual-texture page updates through a 4× bandwidth cut.
+- **For us:** our providers **generate** tile textures on the GPU. Compressing them to BC on the GPU as they're generated cuts residency and sampling bandwidth. On UMA Apple silicon, bandwidth is the budget.
+- **wgpu:** BC sampling needs `TEXTURE_COMPRESSION_BC`. That feature exists on desktop backends and is believed to be available on Apple-silicon Macs. There are no storage writes to BC formats: write blocks to a buffer, then `copy_buffer_to_texture` (believed; verify).
+- **Verdict:** **Adopt** (see must-integrate).
+
+### 36. AMD AF-NTC: anisotropic filtering inside the neural texture decoder (GPUOpen, 28 likes)
+- **Post:** https://x.com/GPUOpen/status/2128186091379343787 ([SIGGRAPH Asia 2026 session](https://sa2026.conference-schedule.org/presentation/?id=tcom_192&sess=sess196))
+- **Claims:** "One noise-free decode per pixel at 25% of the BC7 size", with the decoder learning anisotropic filtering from the hardware sampler's inputs.
+- **Verdict:** **Watch** (needs cooperative matrices; see techniques.md).
+
+## Geometry and impostors
+
+### 37. Impostor shape debates: strips, stars and plain quads (LincolnMargison 2475 likes; ThreatInteract 216; SamGCoder 202)
+- **Posts:**
+  - [Star polygon vs strips](https://x.com/LincolnMargison/status/2127937794999799898), which builds on [kvyverse octahedral tree impostors](https://kvyverse.com/octahedral-tree-impostors)
+  - [quad overdraw counterpoint](https://x.com/ThreatInteract/status/2128277261736616060), citing [Humus on particle trimming](https://www.humus.name/index.php?page=Comments&ID=228)
+  - [SmartImposter](https://github.com/SamG-Coder/SmartImposter) ([Skyrim demo](https://x.com/SamGCoder/status/2130175844773757185))
+- **For us:** Lincoln's claimed rule of thumb is strips for ground-level views and stars for aerial views. Whether tight-fit geometry beats a plain quad depends on vertex cost vs overdraw. Measure it in our lab rather than adopting either.
+- **Verdict:** **Prototype**, as an extension of entry 10.
+
+## Cheap tricks and practical bits
+
+### 38. One scene, many cheap tricks (iced_coffee_dev thread)
+- **Thread:** https://x.com/iced_coffee_dev/status/2104596296682365085
+- **Tricks:**
+  - [Wind noise implemented identically on CPU and GPU](https://x.com/iced_coffee_dev/status/2104596303195799873), so CPU-side particles and gameplay match the grass.
+  - [An SDF volume raymarched with cloud techniques](https://x.com/iced_coffee_dev/status/2104596308980113680) for soft stylized volumes.
+  - [Terrain as one plane plus RGBA splat plus POM](https://x.com/iced_coffee_dev/status/2104596301048594900).
+  - [Rounded tree normals for softer lighting](https://x.com/iced_coffee_dev/status/2104596296682365085).
+- **For us:** CPU/GPU-identical noise is the deterministic-mode rule applied to wind. It lets a terrain-and-water query service read wind without readback.
+- **Verdict:** **Adopt**, as a rule for shared noise functions.
+
+### 39. Planet-scale load time is generation time (Griff_, 539 likes)
+- **Post:** https://x.com/Griff_/status/2116281522793627756
+- **Claim:** in No Man's Sky, "more than half of the 'loading' time is actually spent calculating the game's procedural elements". An optimization effort aims to halve it.
+- **Background:** NMS's 2017 world-generation talk describes sphere-space simulation over cube-stored voxels and triplanar texturing ([talk](https://www.youtube.com/watch?v=sCRzxEEcO2Y), [notes](https://blather-rinse-repeat.blogspot.com/2018/11/gdc-2017-part-ii-main-conference-notes.html)).
+- **For us:** confirms engine-mistakes #1. Our "disk I/O" is GPU generation, so generation throughput gets its own budget line.
+- **Verdict:** **Reference.**
+
+### 40. Video Rater: open-source quality metric for upscaler artifacts (GPUOpen, 42 likes)
+- **Post:** https://x.com/GPUOpen/status/2108294450346684704 (links to the [GPUOpen publications page](https://gpuopen.com/learn/publications/)). A related session covers [human QA and metrics for ghosting, flicker and shimmer](https://x.com/GPUOpen/status/2130372845754569073).
+- **For us:** a candidate for the foliage shimmer metric (must-integrate #13) instead of inventing our own. We haven't verified the repo.
+- **Verdict:** **Watch.**
+
+## Round 2 skips
+- **No usable rendering posts in the last 25 originals:** @cmuratori, @digitalfoundry (GTA 6 news), @80Level (promotion), @iquilezles (mostly off-topic).
+- **AI-generated content:** snow, sand and terrain search results were dominated by AI-prompt posts ("dynamic snow prompt"), which we skipped. For those topics we used primary sources from web search (techniques.md).
+- **Offline or DCC tools:** HydroFX, Fumaris and Combust (Blender GPU smoke and fire) and Sky Plus are realism targets, not real-time techniques.
+- **VRChat shader packs** ([example](https://x.com/shinyflvres/status/2128600847600820368)) claim high fps with clouds, grass and water, but give no technique details.
