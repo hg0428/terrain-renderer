@@ -41,3 +41,11 @@ Each line gives the handle, their focus, and the best links we found. **Status**
 | [@Shadertoy](https://x.com/Shadertoy) | Shadertoy platform updates | [Inline sliders and colour pickers](https://x.com/miketuritzin/status/2131089266080112814) |
 
 Accounts already in [x-showcase.md](x-showcase.md) from round 1 (follow these too): @runevision, @topotoylabs, @panoskarabelas, @_martinsh, @andkalysh, @oddjolt, @CodyJasonBennett, @BrianBreiholz, @Gsimone, @CKaramoustos, @redcamel15. Off X: Brian Karis is on [Mastodon](https://mastodon.gamedev.place/@BrianKaris), and Alex Evans (Dreams) [posts on Bluesky](https://bsky.app/profile/mmalex.bsky.social/post/3n3ps3n4nws2u). We haven't searched Bluesky yet.
+
+## Round 4 accounts
+
+Round 4 update (2026-12-11): Grassworks is confirmed commercial, at [$100 one-time](https://grassworks.techredux.co/). He's posting a 2.0 optimization log that explains the internals: [per-blade compute](https://x.com/Bk23544/status/2131016366098723133) · [450 → 4 draw calls](https://x.com/Bk23544/status/2131409529007227309). See x-showcase #42.
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@r4nM4_64](https://x.com/r4nM4_64) | rAnMA (profile; "technical artist, game developer, godot/blender"; ~1.1k followers). Posts in Japanese, Chinese and English. Shader-only VFX demos: **2.5D fluid** fire, smoke and fog (a 2D sim on a camera-facing plane with SDF obstacles), procedural textures, foot IK in Godot. He answers technique questions in replies. | [2.5D fire repost](https://x.com/r4nM4_64/status/2131405339463762232) · [torch original](https://x.com/r4nM4_64/status/2120431026191344067) (2.8k likes) · [interacts with 3D objects](https://x.com/r4nM4_64/status/2121168371509322107) · [fluid fog](https://x.com/r4nM4_64/status/2119862967441527084). The fire demo is three.js; no code released. |
