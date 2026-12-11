@@ -120,8 +120,8 @@ fn aerial_range(r: f32, bottom: f32, top: f32) -> AerialRange {
     return AerialRange(max(r - bottom, thickness) * 2.0, first);
 }
 
-const AERIAL_HORIZON_WIDTH: f32 = 0.15;
-const AERIAL_HORIZON_BOOST: f32 = 2.5;
+const AERIAL_HORIZON_WIDTH: f32 = 0.05;
+const AERIAL_HORIZON_BOOST: f32 = 6.0;
 
 // Piecewise-linear vertical warp of the screen-space aerial volume. Texture rows are uniform in
 // the warped coordinate; inside a band of half-width `width` around the horizon they cover
