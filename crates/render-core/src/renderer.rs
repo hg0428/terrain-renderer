@@ -632,17 +632,20 @@ impl Renderer {
             let view_projection = projection * view;
             let has_history = self.mode == Mode::Realtime && state.last_drawn + 1 == self.frame && state.temporal_index > 0;
             let camera_in_root = self.spaces.transform_point(placement.space, placement.position, root).map_err(|e| err(e.to_string()))?;
-            // A point at rest in the root: p = R⁻¹·r + c now, so last frame it was at
-            // R'·(p − c') = R'R⁻¹·r + R'·(c − c') in render space. Built in f64.
-            let previous_clip_from_render = match (has_history, state.previous_view_projection) {
+            // The raw previous matrix takes positions already converted into last frame's render
+            // space (through the previous frame views) to last frame's clip. The reprojection
+            // matrix instead starts in this frame's render space. A point at rest in the root is
+            // p = R⁻¹·r + c now, so last frame it was at R'·(p − c') = R'R⁻¹·r + R'·(c − c')
+            // in render space. Built in f64.
+            let (previous_clip_from_render, reproject_clip_from_render) = match (has_history, state.previous_view_projection) {
                 (true, Some(previous)) => {
                     let (r_now, r_prev) = (self.spaces.rotation_to_root(root).unwrap_or_default(), state.previous_root_rotation);
                     let a = r_prev * r_now.inverse();
                     let b = r_prev * (camera_in_root - state.previous_camera_in_root);
                     let render_to_previous = DMat4::from_rotation_translation(a, b).as_mat4();
-                    Some(previous * render_to_previous)
+                    (Some(previous), Some(previous * render_to_previous))
                 }
-                _ => None,
+                _ => (None, None),
             };
 
             // Frame views for every space of this world; last frame's become "previous".
@@ -676,6 +679,7 @@ impl Renderer {
                 projection,
                 view_projection,
                 previous_clip_from_render,
+                reproject_clip_from_render,
                 camera_in_root,
                 size,
                 render_size: size,

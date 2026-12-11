@@ -9,8 +9,10 @@ use gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, Blend, Buffer, BufferDesc,
     BufferUsage, ColorTarget, Compare, Cull, DepthState, Device, Format, IndexFormat, MemoryPool,
     Primitive, RenderPass, RenderPipeline, RenderPipelineDesc, SampleKind, Shader, StepMode,
-    TextureDesc, TextureDimension, TextureUsage, VertexAttribute, VertexFormat, VertexLayout,
+    TextureDimension, VertexAttribute, VertexFormat, VertexLayout,
 };
+#[cfg(test)]
+use gpu::{TextureDesc, TextureUsage};
 use render_core::determinism::{Seed, SimTime};
 use render_core::graph::{
     Attach, BufferAccess, BufferRes, FrameGraph, Import, PassBinding, PassContext, TextureInfo,
@@ -654,8 +656,11 @@ enum RenderContent {
         terrain: FeatureId<terrain::PlanetTerrain>,
         lights: lighting::LightQueue,
         sun: lighting::LightId,
+        star: SpaceId,
+        atmosphere: lighting::AtmosphereId,
         base_light: lighting::DirectionalLight,
         axis: glam::DVec3,
+        sun_direction: glam::DVec3,
         exposure_ev100: f32,
         applied: (f32, bool),
     },
@@ -700,15 +705,30 @@ impl PreviewRenderer {
             },
         )?;
         let space = Self::create_space(&core, "planet");
+        let star = core.queue().create_space(SpaceDesc {
+            label: "planet sun".into(),
+            parent: Some(space),
+            motion: SpaceMotion::Driven(scene.sun_pose(0.0)),
+        });
         let lighting = lighting::Lighting::new();
         let lights = lighting.queue();
-        let base_light = scene.sun(space);
+        let base_light = scene.sun(star);
         let mut initial = base_light;
         if !shadows {
             initial.shadows = None;
         }
         let sun = lights.create(initial);
+        let atmosphere = lights.create_atmosphere(scene.atmosphere(space));
+        // Skylight for shadowed terrain. The sky feature writes this environment's SH each
+        // frame, without the sun disc. Lighting is registered first so opaque sees it this frame.
+        let sky_light = lights.create_environment(lighting::EnvironmentDesc {
+            space,
+            radiance: lighting::Radiance::Atmosphere,
+            intensity: 1.0,
+        });
+        lights.set_default_environment(Some(sky_light));
         core.add_feature(lighting)?;
+        core.add_feature(sky::Sky::new())?;
         let mut terrain = terrain::PlanetTerrain::new(
             space,
             scene.asset.clone(),
@@ -720,8 +740,11 @@ impl PreviewRenderer {
             terrain,
             lights,
             sun,
+            star,
+            atmosphere,
             base_light,
             axis: scene.up(),
+            sun_direction: scene.sun_direction(),
             exposure_ev100: scene.exposure_ev100(),
             applied: (0.0, shadows),
         };
@@ -746,6 +769,13 @@ impl PreviewRenderer {
         let queue = core.queue();
         let window_view = queue.create_view();
         let capture_view = queue.create_view();
+        if let RenderContent::Planet {
+            lights, atmosphere, ..
+        } = &content
+        {
+            lights.set_view_atmosphere(window_view, Some(*atmosphere));
+            lights.set_view_atmosphere(capture_view, Some(*atmosphere));
+        }
         core.add_feature(post::Tonemap::new(formats, display))?;
         Ok(Self {
             core,
@@ -754,6 +784,14 @@ impl PreviewRenderer {
             window_view,
             capture_view,
         })
+    }
+
+    pub fn set_profiling(&mut self, on: bool) {
+        self.core.set_profiling(on);
+    }
+
+    pub fn pass_times(&mut self, out: &mut Vec<render_core::graph::PassTime>) {
+        self.core.pass_times(out);
     }
 
     pub fn terrain_report(&self) -> Option<terrain::TerrainReport> {
@@ -817,28 +855,33 @@ impl PreviewRenderer {
             RenderContent::Planet {
                 lights,
                 sun,
+                star,
                 base_light,
                 axis,
+                sun_direction,
                 exposure_ev100,
                 applied,
                 ..
             } => {
                 if *applied != (frame.light_turn, frame.shadows) {
+                    if applied.0 != frame.light_turn {
+                        let turn = glam::DQuat::from_axis_angle(*axis, f64::from(frame.light_turn));
+                        self.core.queue().set_space_pose(
+                            *star,
+                            Pose {
+                                position: turn * *sun_direction * crate::planet::SUN_DISTANCE_M,
+                                rotation: glam::DQuat::IDENTITY,
+                            },
+                        );
+                    }
+                    if applied.1 != frame.shadows {
+                        let mut light = *base_light;
+                        if !frame.shadows {
+                            light.shadows = None;
+                        }
+                        lights.set(*sun, light);
+                    }
                     *applied = (frame.light_turn, frame.shadows);
-                    let mut light = *base_light;
-                    if let lighting::Source::Direction { space, toward } = light.source {
-                        light.source = lighting::Source::Direction {
-                            space,
-                            toward: glam::DQuat::from_axis_angle(
-                                *axis,
-                                f64::from(frame.light_turn),
-                            ) * toward,
-                        };
-                    }
-                    if !frame.shadows {
-                        light.shadows = None;
-                    }
-                    lights.set(*sun, light);
                 }
                 *exposure_ev100 - frame.exposure_stops
             }
@@ -863,6 +906,7 @@ impl PreviewRenderer {
         Ok(report)
     }
 
+    #[cfg(test)]
     pub fn capture(
         &mut self,
         size: (u32, u32),

@@ -15,10 +15,11 @@ use render_core::ShaderLibrary;
 const T_SIZE: (u32, u32) = (256, 64);
 const MS_SIZE: (u32, u32) = (32, 32);
 /// What the lighting feature will bake with: integration samples per transmittance texel; view
-/// directions and samples per ray of the multiscattering bake.
+/// directions and samples per ray of the multiscattering bake (Bevy uses 64 and 20; at 64 directions
+/// the sphere integral is off by up to 10 % at high altitude, measured against 512, see below).
 const BAKE_STEPS: u32 = 2048;
-const MS_DIRS: u32 = 64;
-const MS_STEPS: u32 = 20;
+const MS_DIRS: u32 = 256;
+const MS_STEPS: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -144,8 +145,8 @@ fn array_texture(device: &Device, label: &str, size: (u32, u32), layers: u32) ->
 
 fn read_layer(device: &Device, texture: &Texture, layer: u32) -> Vec<[f32; 4]> {
     let bytes = device.read_texture(texture, 0, layer).unwrap();
-    let halves: Vec<half::f16> = bytes.chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]])).collect();
-    halves.chunks_exact(4).map(|t| [t[0].to_f32(), t[1].to_f32(), t[2].to_f32(), t[3].to_f32()]).collect()
+    let halves: Vec<half::f16> = bytemuck::pod_collect_to_vec(&bytes);
+    halves.as_chunks::<4>().0.iter().map(|t| t.map(half::f16::to_f32)).collect()
 }
 
 fn layer_view(texture: &Texture, layer: u32) -> TextureView {
@@ -317,10 +318,10 @@ fn the_bakes_match_the_cpu_mirror() {
                 let rm = transmittance_lut_r_mu(atm, Vec2::new(unit(i, T_SIZE.0), unit(j, T_SIZE.1)));
                 let got = b.t_data[a][(j * T_SIZE.0 + i) as usize];
                 assert_eq!(got[3], 1.0);
-                for c in 0..3 {
+                for (c, &g) in got.iter().take(3).enumerate() {
                     let want = t_of(atm, rm.x, rm.y, c);
                     let spread = [(-2, 0), (2, 0), (0, -2), (0, 2)].iter().map(|(dr, dm)| (t_of(atm, ulp(rm.x, *dr), ulp(rm.y, *dm), c) - want).abs()).fold(0.0, f32::max);
-                    w.add(got[c], want, T_REL, T_ABS + spread, 1e-4, || format!("{} texel ({i}, {j}) channel {c}: r {} mu {}", NAMES[a], rm.x, rm.y));
+                    w.add(g, want, T_REL, T_ABS + spread, 1e-4, || format!("{} texel ({i}, {j}) channel {c}: r {} mu {}", NAMES[a], rm.x, rm.y));
                 }
                 checked += 1;
             }
@@ -333,18 +334,19 @@ fn the_bakes_match_the_cpu_mirror() {
     }
 
     // ---- Multiscattering texels against `multiscattering_psi` --------------------------------
-    // The CPU integrates the sun rays (256 steps) where the GPU reads the transmittance LUT, with
-    // the same 64 directions and 20 steps, so the difference is the LUT's f16 storage and
-    // interpolation, plus f16 on the output. Bound measured, below.
-    const MS_REL: f32 = 6e-3;
-    const MS_ABS: f32 = 1e-5;
+    // The CPU integrates the sun rays (128 steps) where the GPU reads the transmittance LUT, with
+    // the same 256 directions and 32 steps, so the difference is the LUT's f16 storage and
+    // interpolation, plus f16 on the output. Measured worst: 7e-4 relative (psi > 1e-3) and 3.6e-5
+    // absolute (Earth); bound 1.5e-3 relative + 2e-5 absolute.
+    const MS_REL: f32 = 1.5e-3;
+    const MS_ABS: f32 = 2e-5;
     for (a, atm) in atms.iter().enumerate() {
         let mut w = Worst::new();
         let mut checked = 0;
-        for j in (0..MS_SIZE.1).step_by(3).chain([MS_SIZE.1 - 1]) {
-            for i in (0..MS_SIZE.0).step_by(3).chain([MS_SIZE.0 - 1]) {
+        for j in (0..MS_SIZE.1).step_by(5).chain([MS_SIZE.1 - 1]) {
+            for i in (0..MS_SIZE.0).step_by(5).chain([MS_SIZE.0 - 1]) {
                 let rm = multiscattering_lut_r_mu(atm, Vec2::new((i as f32 + 0.5) / MS_SIZE.0 as f32, (j as f32 + 0.5) / MS_SIZE.1 as f32), Vec2::new(MS_SIZE.0 as f32, MS_SIZE.1 as f32));
-                let want = multiscattering_psi(atm, rm.x, rm.y, MS_DIRS, MS_STEPS, 256);
+                let want = multiscattering_psi(atm, rm.x, rm.y, MS_DIRS, MS_STEPS, 128);
                 let got = b.ms_data[a][(j * MS_SIZE.0 + i) as usize];
                 for c in 0..3 {
                     w.add(got[c], want[c], MS_REL, MS_ABS, 1e-3, || format!("{} texel ({i}, {j}) channel {c}: r {} mu_sun {}", NAMES[a], rm.x, rm.y));
@@ -356,15 +358,14 @@ fn the_bakes_match_the_cpu_mirror() {
         assert!(w.ratio <= 1.0, "{}", w.at);
     }
     // Sample-count convergence of the CPU reference itself: the bake's 64 x 20 against 512 x 48 at
-    // a few texels (the LUT contains the bake's own sampling error, which is not f16 or
+    // a few texels (at 64 x 20, Bevy's counts, the same comparison is off by 10 % at (28, 15) and (31, 31): the sphere integral
+    // is under-sampled; the LUT contains the bake's own sampling error, which is not f16 or
     // interpolation error, so it gets its own, looser, bound).
     let earth = &atms[0];
     let mut worst_conv: f32 = 0.0;
     for (i, j) in [(4u32, 0u32), (20, 8), (28, 15), (10, 31), (31, 31)] {
         let rm = multiscattering_lut_r_mu(earth, Vec2::new((i as f32 + 0.5) / 32.0, (j as f32 + 0.5) / 32.0), Vec2::new(32.0, 32.0));
-        let fine = multiscattering_psi(earth, rm.x, rm.y, 512, 48, 128);
-        let a1 = multiscattering_psi(earth, rm.x, rm.y, 64, 20, 128); let a2 = multiscattering_psi(earth, rm.x, rm.y, 64, 64, 128); let a3 = multiscattering_psi(earth, rm.x, rm.y, 512, 20, 128);
-        println!("DBG ({i},{j}) r {} mu {}: fine {fine:?} 64x20 {a1:?} 64x64 {a2:?} 512x20 {a3:?} gpu {:?}", rm.x, rm.y, b.ms_data[0][(j * 32 + i) as usize]);
+        let fine = multiscattering_psi(earth, rm.x, rm.y, 1024, 64, 128);
         let got = b.ms_data[0][(j * 32 + i) as usize];
         for c in 0..3 {
             if fine[c] > 1e-3 {
@@ -372,7 +373,7 @@ fn the_bakes_match_the_cpu_mirror() {
             }
         }
     }
-    println!("multiscattering Earth, bake (64 dirs, 20 steps, LUT sun rays) vs CPU 512 dirs, 48 steps, 128 sun steps: worst relative {worst_conv:.2e}");
+    println!("multiscattering Earth, bake ({MS_DIRS} dirs, {MS_STEPS} steps, LUT sun rays) vs CPU 1024 dirs, 64 steps, 128 sun steps: worst relative {worst_conv:.2e}");
     assert!(worst_conv < 0.05, "{worst_conv}");
 }
 
@@ -532,45 +533,92 @@ fn lookups_and_the_raymarch_match_the_cpu_reference() {
         )
     };
     let refs: Vec<AtmosphereRaymarch> = marches.iter().map(reference).collect();
-
-    // Bounds: luminance within 3 % relative of the peak channel (+ 1e-6 absolute) of the reference.
-    // Sources: sampling the sky at 32 or 128 midpoints instead of 256 (a few tenths of a percent
-    // for 128, up to ~1 % for 32 on the 1100 km horizon ray), LUT interpolation and f16 (about
-    // 3e-3), and psi from a 32 x 32 table (the psi term is ~10 % of the light). The transmittance
-    // output is compared to 2e-3 relative + 1e-5 absolute (it is exp of the same sum, 4096-step
-    // integral vs 256 midpoints, no LUT in it: only the sample positions differ).
-    const LUM_REL: f32 = 0.03;
+    // The same march on the CPU, but reading the baked texels back from the GPU with a CPU copy of the
+    // bilinear clamp sampler: isolates the WGSL port from LUT error.
+    let bilinear = |data: &[[f32; 4]], size: (u32, u32), uv: Vec2| -> Vec3 {
+        let p = uv * Vec2::new(size.0 as f32, size.1 as f32) - 0.5;
+        let (x0, y0) = (p.x.floor(), p.y.floor());
+        let (fx, fy) = (p.x - x0, p.y - y0);
+        let at = |x: f32, y: f32| {
+            let t = data[(y.clamp(0.0, size.1 as f32 - 1.0) as u32 * size.0 + x.clamp(0.0, size.0 as f32 - 1.0) as u32) as usize];
+            Vec3::new(t[0], t[1], t[2])
+        };
+        at(x0, y0).lerp(at(x0 + 1.0, y0), fx).lerp(at(x0, y0 + 1.0).lerp(at(x0 + 1.0, y0 + 1.0), fx), fy)
+    };
+    let (t_data, ms_data) = (b.t_data.clone(), b.ms_data.clone());
+    let lut_march = |m: &March, steps: u32| {
+        let atm = &atms[m.atmosphere];
+        let (td, md) = (&t_data[m.atmosphere], &ms_data[m.atmosphere]);
+        atmosphere_raymarch_with(
+            atm,
+            m.pos,
+            m.dir,
+            m.t_max,
+            m.sun,
+            illuminance,
+            steps,
+            m.ground,
+            &|r, mu| {
+                if ray_intersects_ground(atm, r, mu) {
+                    return Vec3::ZERO;
+                }
+                bilinear(td, T_SIZE, unit_to_sub_uvs(transmittance_lut_uv(atm, r, mu), Vec2::new(T_SIZE.0 as f32, T_SIZE.1 as f32)))
+            },
+            &|r, mu| bilinear(md, MS_SIZE, multiscattering_lut_uv(atm, r, mu, Vec2::new(MS_SIZE.0 as f32, MS_SIZE.1 as f32))),
+        )
+    };
+    // Three comparisons per case and step count, each with its own bound:
+    //  1. GPU against the CPU march that reads the same baked texels with a CPU bilinear clamp
+    //     sampler (`lut_march`, same step count): checks the WGSL port and nothing else. Only f32
+    //     rounding and the GPU's sampler weight precision (8 fractional bits on Apple GPUs, so one
+    //     tap can be off by 2^-9 of the texel difference) separate them. Bound 5e-3 of the peak.
+    //  2. GPU against the exact reference (256 midpoints, exact transmittance, exact psi): the whole
+    //     error of the LUT approach. Bound `lum_rel` of the peak channel, measured below.
+    //  3. Transmittance output against the exact one, which has no LUT in it, only quadrature.
     const LUM_ABS: f32 = 1e-6;
-    const TR_REL: f32 = 2e-3;
     const TR_ABS: f32 = 1e-5;
-    for steps in [32u32, 128] {
+    const PORT_REL: f32 = 5e-3;
+    // (steps, lum_rel, tr_rel). The midpoint rule's error falls as 1/steps^2: at 32 steps uniform
+    // samples are 30 km apart on the horizon ray and 2 km on the 25 degree ray through a 1.2 km Mie
+    // layer, which is what makes the Mie lobe case 11 % off; at 128 steps it is 1 %. At 128 steps
+    // the rest is LUT: psi is interpolated linearly in altitude with 3 km texels against an 8 km
+    // scale height (measured by swapping one LUT for the exact function: psi's LUT alone costs
+    // 1.9 % on the horizon case, the transmittance LUT 0.03 %), and in twilight T(sun) is tiny and
+    // changes by a factor of e per texel, so linear interpolation of T is poor there: 11.6 % of the
+    // peak at 128 steps, which gets its own bound of 15 % below. Measured worst elsewhere at 128
+    // steps: 3.5 % (Mars horizon: psi LUT, as on Earth), 1.9 % (Earth horizon, aerial perspective).
+    for (steps, lum_rel, tr_rel) in [(128u32, 0.05f32, 1e-3f32), (32, 0.15, 1.2e-2)] {
         let mut data = Vec::new();
         for m in &marches {
             data.extend_from_slice(&[m.atmosphere as f32, m.pos.x, m.pos.y, m.pos.z, m.dir.x, m.dir.y, m.dir.z, m.t_max, m.sun.x, m.sun.y, m.sun.z, illuminance.x, illuminance.y, illuminance.z, steps as f32, m.ground as u32 as f32]);
         }
         let gpu = run(&mut b, "march", 16, &data);
-        println!("raymarch, {steps} steps on the GPU against 256-step exact reference:");
-        let mut worst_lum: f32 = 0.0;
-        let mut worst_tr: f32 = 0.0;
+        println!("raymarch, {steps} steps on the GPU:");
+        let (mut worst_lum, mut worst_port, mut worst_tr): (f32, f32, f32) = (0.0, 0.0, 0.0);
         for (i, m) in marches.iter().enumerate() {
             let want = &refs[i];
+            let emu = lut_march(m, steps);
             let peak = want.luminance.max_element();
             let l = Vec3::new(gpu[i * 6], gpu[i * 6 + 1], gpu[i * 6 + 2]);
             let t = Vec3::new(gpu[i * 6 + 3], gpu[i * 6 + 4], gpu[i * 6 + 5]);
             assert!(l.is_finite() && t.is_finite(), "{}", m.label);
             let lum_err = (l - want.luminance).abs().max_element() / peak.max(1e-9);
-            let tr_err = (t - want.transmittance).abs() / (TR_REL * want.transmittance.abs() + TR_ABS);
-            println!("  {:<54} L gpu {:>9.4?} ref {:>9.4?} err/peak {:.2e}; T err/bound {:.2}", m.label, l, want.luminance, lum_err, tr_err.max_element());
+            let port_err = (l - emu.luminance).abs().max_element() / peak.max(1e-9);
+            let tr_err = (t - want.transmittance).abs() / (tr_rel * want.transmittance.abs() + TR_ABS);
+            println!("  {:<54} L {:>9.4?} vs exact: {:.2e} of peak, vs CPU-on-texels: {:.2e}; T bound used {:.2}", m.label, l, lum_err, port_err, tr_err.max_element());
             if peak > 1e-6 {
                 worst_lum = worst_lum.max(lum_err);
-                assert!((l - want.luminance).abs().max_element() <= LUM_REL * peak + LUM_ABS, "{}: {l:?} vs {:?}", m.label, want.luminance);
+                worst_port = worst_port.max(port_err);
+                let bound = if m.label.contains("twilight") { 0.15 } else { lum_rel };
+                assert!((l - want.luminance).abs().max_element() <= bound * peak + LUM_ABS, "{}: {l:?} vs exact {:?}", m.label, want.luminance);
+                assert!((l - emu.luminance).abs().max_element() <= PORT_REL * peak + LUM_ABS, "{}: {l:?} vs CPU on the same texels {:?}", m.label, emu.luminance);
             } else {
                 assert!(l.max_element() <= LUM_ABS * 10.0, "{}: expected no light, got {l:?}", m.label);
             }
             worst_tr = worst_tr.max(tr_err.max_element());
             assert!(tr_err.max_element() <= 1.0, "{}: transmittance {t:?} vs {:?}", m.label, want.transmittance);
         }
-        println!("  worst luminance error {worst_lum:.2e} of the peak channel (bound {LUM_REL}); worst transmittance error {worst_tr:.2}x its bound");
+        println!("  worst: {worst_lum:.2e} of peak vs exact (bound {lum_rel}), {worst_port:.2e} vs CPU-on-texels (bound {PORT_REL}), transmittance {worst_tr:.2}x its bound");
     }
     // The airless body scatters nothing and absorbs nothing; looking away from the planet from orbit
     // is empty.

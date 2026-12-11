@@ -176,7 +176,7 @@ The "own architecture" rows reach ~ on criterion 10 only because of borrowing (�
    - the atmosphere.
 
    Use Bevy as a visual reference: render the same scene in both and compare.
-3. **Reuse libraries, not frameworks.** See [architecture.md §7](architecture.md#7-libraries).
+3. **Reuse libraries, not frameworks.** See [architecture.md §6](architecture.md#6-dependencies).
 4. **Ship a Bevy integration crate.** Bevy accepts an external wgpu device (`RenderCreation::Manual`), so Bevy users can drop our planet renderer into their apps. If the friend picks Bevy for his game, this is how he uses it.
 
 ### Backend order, revised

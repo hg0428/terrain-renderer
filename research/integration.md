@@ -1,6 +1,6 @@
 # Integration tracker
 
-**In plan** means the existing renderer plan already calls for it. **Recommended** means the research supports integrating the behavior or interface. **Experiment** means the technique needs measurements before selection. Evidence to close each entry is listed below. The foundation numbers refer to the [renderer plan](../docs/plan.md#41-foundations-first-in-order).
+**In plan** means the existing renderer plan already calls for it. **Recommended** means the research supports integrating the behavior or interface. **Experiment** means the technique needs measurements before selection. Evidence to close each entry is listed below. The foundation numbers refer to the [renderer plan](../docs/plan.md#4-core-parts).
 
 ## Ideas to carry into the renderer
 

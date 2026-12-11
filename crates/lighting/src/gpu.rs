@@ -18,6 +18,12 @@ pub const LIGHTS_WGSL: &str = include_str!("lights.wesl");
 /// The WGSL module `lighting::probe` (probe baking compute passes).
 pub const PROBE_WGSL: &str = include_str!("probe.wesl");
 
+/// The WGSL module `lighting::atmosphere` (LUT lookups and the sky raymarch).
+pub const ATMOSPHERE_WGSL: &str = include_str!("atmosphere.wesl");
+
+/// The WGSL module `lighting::atmosphere_bake` (the transmittance and multiscattering LUT bakes).
+pub const ATMOSPHERE_BAKE_WGSL: &str = include_str!("atmosphere_bake.wesl");
+
 /// Group 2 of lit passes: light ranges, light records, the shadow atlas, environments, probes,
 /// and the atmospheres (transmittance tables, parameters with each view's place in them,
 /// multiple-scattering tables). Lit features create their own layout from these entries (wgpu

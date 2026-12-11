@@ -21,13 +21,15 @@
 // - thin-walled subsurface reflection uses the energy-compensated Oren–Nayar too (MaterialX uses
 //   the uncompensated one there, which is not ported).
 // - transmission reflects nothing here (scatter mode T only); the transparent path renders it.
-// - the environment layers of `SurfaceSample` (wet, snow, …) are not applied yet.
+// Environment layers are ours rather than OpenPBR's: snow is the finite scattering slab described
+// below. It is not a white diffuse tint. Unsupported kinds are contract violations and are
+// poisoned to black, never silently approximated as another kind.
 // And two in closures: `mx_oren_nayar_diffuse_bsdf` clamps l·v to be positive, which breaks
 // EON's energy conservation; the signed value is used (see layered_oren_nayar). And GGX's
 // shadowing-masking uses the anisotropic Smith G2 instead of the average-alpha one (see
 // layered_smith_g2). Energy compensation still uses the isotropic fit at the average alpha
 // (a known gap at strong anisotropy, pinned in tests/layered.rs).
-import shaders::surface::{SurfaceSample, PROFILE_COAT, PROFILE_FUZZ, PROFILE_THIN_FILM};
+import shaders::surface::{SurfaceSample, EnvLayer, ENV_NONE, ENV_SNOW, PROFILE_COAT, PROFILE_ENV, PROFILE_FUZZ, PROFILE_THIN_FILM};
 import shaders::pbr::microfacet::{
     MX_FLOAT_EPS, MX_PI_INV,
     mx_init_fresnel_dielectric, mx_init_fresnel_schlick, mx_compute_fresnel,
@@ -46,6 +48,136 @@ struct LayerBsdf {
 struct LayeredResponse {
     diffuse: vec3f,
     specular: vec3f,
+}
+
+// ---- Snow, the first implemented environment layer -----------------------------------------
+//
+// Snow is a finite plane-parallel scattering volume under a rough dielectric air/ice interface.
+// The volume part is Kubelka–Munk two-stream transport: `color` is the albedo of the optically
+// deep volume, not a paint tint. The deep-layer albedo determines K/S exactly in that model, the
+// reference scattering coefficient below sets how optical depth grows with physical thickness,
+// and the finite slab has reflectance R and transmittance T with R + T = 1 − absorption. The
+// directional shape of the volume return is Lambertian here: repeated scattering is assumed to
+// isotropize it inside a pixel. Single-scattering forward peaks, lateral BSSRDF transport,
+// mesostructure normals and discrete glints are outside this compact contract for now (see
+// materials.md); they are refinements, not terms silently folded into `color`.
+//
+// The interface is a rough dielectric GGX lobe (`roughness`, `ior`), like OpenPBR's snow example
+// (specular IOR 1.31 over a subsurface volume). Within the renderer's albedo-scaling layer model,
+// the interface's directional throughput multiplies the volume response and the substrate
+// coupling. This is the same level of approximation as the coat over the base, documented at the
+// top of this file: it conserves energy to the accuracy of the GGX albedo fit, but it is not a
+// stochastic random walk through the slab and interface.
+//
+// `coverage` is horizontal area coverage of the pixel footprint, never an opacity multiplier:
+// the composed response is exactly `(1 − c) · R_under + c · (R_snow + T_snow · R_under)`.
+// When both layers cover fractions of one footprint their masks are treated as statistically
+// independent; the compact contract carries no spatial correlation between them.
+// `env0` is the lower environment layer and `env1` the upper one. Both sit over the coated base
+// and under fuzz (materials.md). Active unsupported kinds, and active snow with non-positive
+// thickness, violate the contract. They are poisoned to black in WGSL and the mirror; CPU
+// validation (`validate_environment_layers`) reports the precise field error before use.
+
+const SNOW_SCATTERING_COEFFICIENT: f32 = 300.0; // m^-1, canonical reference snow (see Rust mirror)
+
+struct SnowRadiativeTransfer {
+    reflectance: vec3f,
+    transmittance: vec3f,
+}
+
+// One Kubelka–Munk channel. Mirrors `snow_rt_channel`; branch structure and operation order are
+// part of the conformance contract.
+fn layered_snow_rt_channel(albedo_in: f32, thickness: f32) -> vec2f {
+    let rho = clamp(albedo_in, 0.0, 1.0);
+    if rho == 0.0 || thickness <= 0.0 {
+        return vec2f(0.0);
+    }
+    if rho >= 1.0 {
+        // K/S = 0: R = Sd/(1 + Sd), T = 1/(1 + Sd).
+        let x = SNOW_SCATTERING_COEFFICIENT * thickness;
+        return vec2f(x / (1.0 + x), 1.0 / (1.0 + x));
+    }
+
+    // rho = a − sqrt(a² − 1), so a = (rho + 1/rho) / 2, with a = 1 + K/S. The delta form is
+    // algebraically identical but does not round a to 1 near unit albedo (which makes b, and the
+    // thin-slab denominator, collapse to 0 in f32).
+    let delta = 1.0 - rho;
+    let a_minus_1 = delta * delta / (2.0 * rho);
+    let a = 1.0 + a_minus_1;
+    // Split the square root: the unsplit product overflows for extremely dark (but valid) snow.
+    let b = sqrt(a_minus_1) * sqrt(2.0 + a_minus_1);
+    let x = b * SNOW_SCATTERING_COEFFICIENT * thickness;
+    if x > 80.0 {
+        // exp(-2x) is far below f32 resolution here: the slab is optically deep.
+        return vec2f(rho, 0.0);
+    }
+    if x < 0.25 {
+        // Series forms avoid subtracting nearly equal exponentials for millimetre-scale snow.
+        let x2 = x * x;
+        let sh = x * (1.0 + x2 * (1.0 / 6.0 + x2 * (1.0 / 120.0 + x2 * (1.0 / 5040.0 + x2 / 362880.0))));
+        let ch = 1.0 + x2 * (0.5 + x2 * (1.0 / 24.0 + x2 * (1.0 / 720.0 + x2 / 40320.0)));
+        let den_series = a * sh + b * ch;
+        return vec2f(sh / den_series, b / den_series);
+    }
+    // Stable form of R = sinh(x)/(a sinh(x) + b cosh(x)), T = b/(a sinh(x) + b cosh(x)).
+    let em = exp(-x);
+    let em2 = em * em;
+    let den = (a + b) + (b - a) * em2;
+    return vec2f((1.0 - em2) / den, 2.0 * b * em / den);
+}
+
+fn layered_snow_rt(color: vec3f, thickness: f32) -> SnowRadiativeTransfer {
+    let r = layered_snow_rt_channel(color.x, thickness);
+    let g = layered_snow_rt_channel(color.y, thickness);
+    let b = layered_snow_rt_channel(color.z, thickness);
+    return SnowRadiativeTransfer(vec3f(r.x, g.x, b.x), vec3f(r.y, g.y, b.y));
+}
+
+// The full-coverage snow layer for one light direction, before horizontal coverage mixing.
+struct SnowDirect {
+    diffuse: vec3f,
+    specular: vec3f,
+    throughput: vec3f,
+}
+
+fn layered_snow_direct(n: vec3f, x: vec3f, l: vec3f, v: vec3f, e: EnvLayer) -> SnowDirect {
+    let rt = layered_snow_rt(e.color, e.thickness);
+    let boundary = layered_dielectric(n, x, l, v, 1.0, vec3f(1.0), e.ior, openpbr_alpha(e.roughness, 0.0), 0.0, 1.0);
+    let body = layered_oren_nayar(n, l, v, 1.0, rt.reflectance, 0.0);
+    return SnowDirect(body.response * boundary.throughput, boundary.response, rt.transmittance * boundary.throughput);
+}
+
+fn layered_valid_unit(x: f32) -> bool {
+    return x >= 0.0 && x <= 1.0;
+}
+
+// Exactly the supported snow payload contract, mirroring `validate_environment_layer` once
+// positive coverage makes the layer active.
+fn layered_valid_snow_contract(e: EnvLayer) -> bool {
+    return e.kind == ENV_SNOW
+        && layered_valid_unit(e.coverage)
+        && layered_valid_unit(e.color.x)
+        && layered_valid_unit(e.color.y)
+        && layered_valid_unit(e.color.z)
+        && layered_valid_unit(e.roughness)
+        && e.ior >= 1.0
+        && e.ior <= 2.0
+        && e.thickness > 0.0
+        && e.thickness <= 3.4028235e38;
+}
+
+// Applies one environment layer over `under`, with exact horizontal coverage interpolation.
+fn layered_env_apply_direct(under: LayeredResponse, n: vec3f, x: vec3f, l: vec3f, v: vec3f, e: EnvLayer) -> LayeredResponse {
+    if e.kind == ENV_NONE || e.coverage == 0.0 {
+        return under;
+    }
+    if !layered_valid_snow_contract(e) {
+        return LayeredResponse(vec3f(0.0), vec3f(0.0));
+    }
+    let c = e.coverage;
+    let snow = layered_snow_direct(n, x, l, v, e);
+    let t = vec3f(1.0 - c) + snow.throughput * c;
+    return LayeredResponse(under.diffuse * t + snow.diffuse * c, under.specular * t + snow.specular * c);
 }
 
 // `open_pbr_anisotropy`: roughness and anisotropy to GGX alphas (tangent, bitangent).
@@ -231,6 +363,14 @@ fn layered_reflection(s: SurfaceSample, l: vec3f, v: vec3f) -> LayeredResponse {
         out_specular = coat.response + out_specular * base_tint * coat.throughput;
     }
 
+    // Environment layers sit over the coated base and under fuzz; env0 is the lower layer.
+    if (s.profile & PROFILE_ENV) != 0u {
+        let after_env0 = layered_env_apply_direct(LayeredResponse(out_diffuse, out_specular), n, x, l, v, s.env0);
+        let after_env1 = layered_env_apply_direct(after_env0, n, x, l, v, s.env1);
+        out_diffuse = after_env1.diffuse;
+        out_specular = after_env1.specular;
+    }
+
     if (s.profile & PROFILE_FUZZ) != 0u {
         let fuzz = layered_sheen(n, l, v, s.fuzz.weight, s.fuzz.color, s.fuzz.roughness);
         out_diffuse *= fuzz.throughput;
@@ -278,9 +418,13 @@ fn layered_reflection(s: SurfaceSample, l: vec3f, v: vec3f) -> LayeredResponse {
 //   `Li * color * weight`. Thin-walled subsurface is scaled by 1 - (0.5 + 0.5 anisotropy), as in
 //   the direct path.
 // - Transmission reflects nothing, as in the direct path: it scales the base by
-//   `1 - transmission_weight` and contributes no weight of its own. The environment layers
-//   (`env0`, `env1`) are not applied.
-// - Profile bits gate the coat, fuzz and thin film exactly as in `layered_reflection`.
+//   `1 - transmission_weight` and contributes no weight of its own.
+// - Snow uses the same Kubelka–Munk finite volume and rough interface as the direct path. The
+//   volume folds into the diffuse irradiance lobe; each environment layer's interface is a
+//   separate specular lobe because two layers may have different roughness. Horizontal coverage
+//   interpolation is exact, as in the direct path.
+// - Profile bits gate the coat, fuzz, thin film and environment layers exactly as in
+//   `layered_reflection`.
 // - `layered_reflection` is non-zero for some light direction whatever the view direction (it
 //   flips the normal to face the viewer), so there is no early-out for back-facing views here
 //   either: the normal is flipped toward `v` and the weights are those of the back side, like the
@@ -297,10 +441,12 @@ struct IndirectLobe {
 }
 
 struct IndirectQuery {
-    diffuse: IndirectLobe,   // base diffuse and subsurface; dir = the base shading normal, roughness 1; use the cosine-weighted average radiance (irradiance / pi) around dir
+    diffuse: IndirectLobe,   // base diffuse/subsurface plus snow-volume diffuse; dir = the base shading normal, roughness 1; use the cosine-weighted average radiance (irradiance / pi) around dir
     fuzz: IndirectLobe,      // fuzz layer; dir = its normal, roughness 1; same irradiance / pi lookup
     specular: IndirectLobe,  // base dielectric specular and metal (one normal, one roughness); dir = dominant reflection direction, roughness = specular roughness after coat roughening
     coat: IndirectLobe,      // coat specular; dir = dominant reflection direction about the coat normal, roughness = coat roughness
+    env0: IndirectLobe,      // lower environment layer's interface specular; zero when absent or diffuse-only
+    env1: IndirectLobe,      // upper environment layer's interface specular; zero when absent or diffuse-only
 }
 
 // Lagarde's dominant direction of a GGX lobe of average alpha `alpha` about `n`, for view `v`
@@ -358,6 +504,92 @@ fn layered_sheen_indirect(n: vec3f, v: vec3f, weight: f32, color: vec3f, roughne
     let roughness = clamp(roughness_in, 0.01, 1.0);
     let dir_albedo = mx_zeltner_sheen_dir_albedo(n_dot_v, roughness);
     return LayerBsdf(color * dir_albedo * weight, vec3f(1.0 - dir_albedo * weight));
+}
+
+// The full-coverage snow layer's indirect weights, before horizontal coverage mixing.
+struct SnowIndirect {
+    diffuse: vec3f,
+    specular: vec3f,
+    throughput: vec3f,
+}
+
+fn layered_snow_indirect(n: vec3f, v: vec3f, e: EnvLayer) -> SnowIndirect {
+    let rt = layered_snow_rt(e.color, e.thickness);
+    let alpha = openpbr_alpha(e.roughness, 0.0);
+    let boundary = layered_dielectric_indirect(n, v, 1.0, vec3f(1.0), e.ior, alpha, 0.0, 1.0);
+    let body = layered_oren_nayar_indirect(n, v, 1.0, rt.reflectance, 0.0);
+    return SnowIndirect(body.response * boundary.throughput, boundary.response, rt.transmittance * boundary.throughput);
+}
+
+// The directional-albedo throughput of a rough dielectric interface at weight one.
+fn layered_dielectric_interface_throughput(n: vec3f, v: vec3f, ior: f32, roughness: vec2f) -> vec3f {
+    let n_dot_v = clamp(dot(n, v), MX_FLOAT_EPS, 1.0);
+    let fd = mx_init_fresnel_dielectric(ior, 0.0, 1.0);
+    let f0 = mx_ior_to_f0(ior);
+    let alpha = clamp(roughness, vec2f(MX_FLOAT_EPS), vec2f(1.0));
+    let avg_alpha = mx_average_alpha(alpha);
+    let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, fd);
+    let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, vec3f(f0), vec3f(1.0)) * comp;
+    return vec3f(1.0) - dir_albedo;
+}
+
+fn layered_snow_throughput(n: vec3f, v: vec3f, e: EnvLayer) -> vec3f {
+    let rt = layered_snow_rt(e.color, e.thickness);
+    return rt.transmittance * layered_dielectric_interface_throughput(n, v, e.ior, openpbr_alpha(e.roughness, 0.0));
+}
+
+// The factor by which emission under the environment layers escapes toward `v`. This uses the
+// same view-side albedo-scaling throughput as the layer stack, not a reverse-path random walk.
+fn layered_environment_transmission(s: SurfaceSample, v: vec3f) -> vec3f {
+    var t = vec3f(1.0);
+    if (s.profile & PROFILE_ENV) == 0u { return t; }
+    let n = layered_forward(s.geom.normal, v);
+
+    if s.env0.kind != ENV_NONE && s.env0.coverage != 0.0 {
+        if !layered_valid_snow_contract(s.env0) { return vec3f(0.0); }
+        let c0 = s.env0.coverage;
+        let full0 = layered_snow_throughput(n, v, s.env0);
+        t *= vec3f(1.0 - c0) + full0 * c0;
+    }
+    if s.env1.kind != ENV_NONE && s.env1.coverage != 0.0 {
+        if !layered_valid_snow_contract(s.env1) { return vec3f(0.0); }
+        let c1 = s.env1.coverage;
+        let full1 = layered_snow_throughput(n, v, s.env1);
+        t *= vec3f(1.0 - c1) + full1 * c1;
+    }
+    return t;
+}
+
+struct IndirectWeights {
+    diffuse: vec3f,
+    specular: vec3f,
+    coat: vec3f,
+    env0: vec3f,
+    env1: vec3f,
+}
+
+fn layered_env_apply_indirect(w_in: IndirectWeights, n: vec3f, v: vec3f, e: EnvLayer, slot: u32) -> IndirectWeights {
+    if e.kind == ENV_NONE || e.coverage == 0.0 {
+        return w_in;
+    }
+    if !layered_valid_snow_contract(e) {
+        return IndirectWeights(vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    }
+    var w = w_in;
+    let c = e.coverage;
+    let snow = layered_snow_indirect(n, v, e);
+    let t = vec3f(1.0 - c) + snow.throughput * c;
+    w.diffuse = w.diffuse * t + snow.diffuse * c;
+    w.specular *= t;
+    w.coat *= t;
+    w.env0 *= t;
+    w.env1 *= t;
+    if slot == 0u {
+        w.env0 = snow.specular * c;
+    } else {
+        w.env1 = snow.specular * c;
+    }
+    return w;
 }
 
 // The whole stack for light from a distant environment, seen from `v` (unit, toward the viewer).
@@ -418,6 +650,21 @@ fn layered_indirect(s: SurfaceSample, v: vec3f) -> IndirectQuery {
         w_coat = coat.response;
     }
 
+    // Environment layers over the coated base, under fuzz. Snow's volume folds into diffuse;
+    // each interface gets its own specular lobe.
+    var w_env0 = vec3f(0.0);
+    var w_env1 = vec3f(0.0);
+    if (s.profile & PROFILE_ENV) != 0u {
+        var w = IndirectWeights(w_diffuse, w_specular, w_coat, vec3f(0.0), vec3f(0.0));
+        w = layered_env_apply_indirect(w, n, v, s.env0, 0u);
+        w = layered_env_apply_indirect(w, n, v, s.env1, 1u);
+        w_diffuse = w.diffuse;
+        w_specular = w.specular;
+        w_coat = w.coat;
+        w_env0 = w.env0;
+        w_env1 = w.env1;
+    }
+
     // Fuzz over everything.
     var w_fuzz = vec3f(0.0);
     if (s.profile & PROFILE_FUZZ) != 0u {
@@ -425,7 +672,26 @@ fn layered_indirect(s: SurfaceSample, v: vec3f) -> IndirectQuery {
         w_diffuse *= fuzz.throughput;
         w_specular *= fuzz.throughput;
         w_coat *= fuzz.throughput;
+        w_env0 *= fuzz.throughput;
+        w_env1 *= fuzz.throughput;
         w_fuzz = fuzz.response;
+    }
+
+    var env0_roughness = 0.0;
+    var env0_dir = n;
+    if layered_valid_snow_contract(s.env0) {
+        let alpha2 = openpbr_alpha(s.env0.roughness, 0.0);
+        let alpha = mx_average_alpha(clamp(alpha2, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
+        env0_roughness = s.env0.roughness;
+        env0_dir = layered_dominant_direction(n, v, alpha);
+    }
+    var env1_roughness = 0.0;
+    var env1_dir = n;
+    if layered_valid_snow_contract(s.env1) {
+        let alpha2 = openpbr_alpha(s.env1.roughness, 0.0);
+        let alpha = mx_average_alpha(clamp(alpha2, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
+        env1_roughness = s.env1.roughness;
+        env1_dir = layered_dominant_direction(n, v, alpha);
     }
 
     let main_avg_alpha = mx_average_alpha(clamp(main_alpha, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
@@ -434,15 +700,21 @@ fn layered_indirect(s: SurfaceSample, v: vec3f) -> IndirectQuery {
     q.fuzz = IndirectLobe(w_fuzz, 1.0, n, 0.0);
     q.specular = IndirectLobe(w_specular, effective_roughness, layered_dominant_direction(n, v, main_avg_alpha), 0.0);
     q.coat = IndirectLobe(w_coat, s.coat.roughness, layered_dominant_direction(coat_n, v, coat_alpha), 0.0);
+    q.env0 = IndirectLobe(w_env0, env0_roughness, env0_dir, 0.0);
+    q.env1 = IndirectLobe(w_env1, env1_roughness, env1_dir, 0.0);
     return q;
 }
 
-// Emitted radiance toward `v`, nits: OpenPBR's emission under the coat.
+// Emitted radiance toward `v`, nits: OpenPBR's emission under the coat, then attenuated by any
+// environment layers above it.
 fn layered_emission(s: SurfaceSample, v: vec3f) -> vec3f {
-    if (s.profile & PROFILE_COAT) == 0u { return s.emission; }
-    let nc = layered_forward(s.geom.coat_normal, v);
-    let n_dot_v = clamp(dot(nc, v), MX_FLOAT_EPS, 1.0);
-    let coat_f0 = mx_ior_to_f0(s.coat.ior);
-    let coated = s.emission * s.coat.color * mx_fresnel_schlick_exp(n_dot_v, 1.0 - coat_f0, 0.0, 5.0);
-    return mix(s.emission, coated, s.coat.weight);
+    var emitted = s.emission;
+    if (s.profile & PROFILE_COAT) != 0u {
+        let nc = layered_forward(s.geom.coat_normal, v);
+        let n_dot_v = clamp(dot(nc, v), MX_FLOAT_EPS, 1.0);
+        let coat_f0 = mx_ior_to_f0(s.coat.ior);
+        let coated = s.emission * s.coat.color * mx_fresnel_schlick_exp(n_dot_v, 1.0 - coat_f0, 0.0, 5.0);
+        emitted = mix(s.emission, coated, s.coat.weight);
+    }
+    return emitted * layered_environment_transmission(s, v);
 }

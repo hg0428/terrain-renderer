@@ -23,8 +23,8 @@ fn target(device: &Device) -> Texture {
         .unwrap()
 }
 
-/// Per view: (temporal index, previous clip from render).
-type ViewSeen = (u32, Option<Mat4>);
+/// Per view: (temporal index, previous raw clip from render, reprojection clip from render).
+type ViewSeen = (u32, Option<Mat4>, Option<Mat4>);
 
 /// What the probe feature saw, per frame.
 #[derive(Clone, Debug, Default)]
@@ -56,7 +56,7 @@ impl RenderFeature for Probe {
         if self.fail_in_prepare {
             return Err("deliberate".into());
         }
-        let views = ctx.views.iter().map(|v| (v.temporal_index, v.previous_clip_from_render)).collect();
+        let views = ctx.views.iter().map(|v| (v.temporal_index, v.previous_clip_from_render, v.reproject_clip_from_render)).collect();
         let fv = self.space.and_then(|s| ctx.frame_view(0, s));
         self.seen.lock().unwrap().frames.push((ctx.frame.number, views, fv));
         Ok(())
@@ -163,7 +163,7 @@ fn views_carry_history_until_a_cut_and_none_in_deterministic_mode() {
                 // Reprojection follows the camera: at frame 2 the camera is at x = 2, last frame
                 // at x = 1. A point at rest at (0, 0, −10) is at (−2, 0, −10) in render space now
                 // and must land where last frame's camera saw it, at (−1, 0, −10).
-                let reproject = s.frames[1].1[0].1.unwrap();
+                let reproject = s.frames[1].1[0].2.unwrap();
                 let projection = Projection::Perspective { fov_y: 1.0, near: 0.1 }.matrix(1.0);
                 let now = reproject * glam::Vec4::new(-2.0, 0.0, -10.0, 1.0);
                 let then = projection * glam::Vec4::new(-1.0, 0.0, -10.0, 1.0);
@@ -431,10 +431,10 @@ impl RenderFeature for ViewDump {
             @compute @workgroup_size(1) fn main() {
                 let v = views[0];
                 m(0u, v.clip_from_render); m(16u, v.render_from_clip); m(32u, v.view_from_render);
-                m(48u, v.clip_from_view); m(64u, v.previous_clip_from_render);
-                f4(80u, v.viewport); f4(84u, v.render_size); f4(88u, v.exposure); f4(92u, v.jitter);
-                u4(96u, v.ids); u4(100u, v.seed);
-                u4(104u, frame.seed); f4(108u, frame.time);
+                m(48u, v.clip_from_view); m(64u, v.previous_clip_from_render); m(80u, v.reproject_clip_from_render);
+                f4(96u, v.viewport); f4(100u, v.render_size); f4(104u, v.exposure); f4(108u, v.jitter);
+                u4(112u, v.ids); u4(116u, v.seed);
+                u4(120u, frame.seed); f4(124u, frame.time);
             }",
         );
         let shader = ctx.shaders.shader(ctx.device, "view dump", &shaders::compose::Link::new("test::view_dump"))?;
@@ -486,18 +486,27 @@ fn shaders_see_the_view_constants_the_renderer_wrote() {
     let words: Vec<u32> = bytemuck::cast_slice(&device.read_buffer(&dump, 0, dump.size()).unwrap()).to_vec();
     let f = |i: usize| f32::from_bits(words[i]);
     // The second frame: history, a moved camera, a 6×4 viewport at (2, 1).
-    assert_eq!([f(80), f(81), f(82), f(83)], [2.0, 1.0, 6.0, 4.0]);
-    assert_eq!([f(84), f(85)], [6.0, 4.0]);
-    assert!((f(88) - cam.pre_exposure()).abs() < 1e-9 && (f(89) - cam.pre_exposure()).abs() < 1e-9 && f(90) == 12.0);
-    assert_eq!(&words[96..99], &[1, 1, 0b101], "temporal index 1, history valid, layers");
-    assert_eq!(words[99], view.index());
-    assert_eq!(&words[100..104], &Seed(7).random(determinism::tag("render-core view"), view.index(), 0));
-    assert_eq!(&words[104..108], &[7, 0, 2, 0], "frame seed words, frame number 2");
-    assert!((f(109) - 0.5).abs() < 1e-6, "dt = 0.5 s");
-    assert!((f(108) - 10.5).abs() < 1e-6, "local time");
-    // Matrices: the previous transform is the reprojection the probe saw, bit for bit.
-    let previous = seen.lock().unwrap().frames[1].1[0].1.unwrap();
-    let got: Vec<f32> = (64..80).map(f).collect();
-    assert_eq!(got, previous.to_cols_array());
+    assert_eq!([f(96), f(97), f(98), f(99)], [2.0, 1.0, 6.0, 4.0]);
+    assert_eq!([f(100), f(101)], [6.0, 4.0]);
+    assert!((f(104) - cam.pre_exposure()).abs() < 1e-9 && (f(105) - cam.pre_exposure()).abs() < 1e-9 && f(106) == 12.0);
+    // The camera translated but did not rotate: render space moved with it, so the previous and
+    // current render→clip matrices are bit-identical even though the frame views are not.
+    assert_eq!(&words[112..115], &[1, 0b11, 0b101], "temporal index 1, history flags, layers");
+    assert_eq!(words[115], view.index());
+    assert_eq!(&words[116..120], &Seed(7).random(determinism::tag("render-core view"), view.index(), 0));
+    assert_eq!(&words[120..124], &[7, 0, 2, 0], "frame seed words, frame number 2");
+    assert!((f(125) - 0.5).abs() < 1e-6, "dt = 0.5 s");
+    assert!((f(124) - 10.5).abs() < 1e-6, "local time");
+    // Matrices: the raw previous view-projection and the origin-corrected reprojection, both bit
+    // for bit as the probe saw them (and not the same matrix once the camera has moved).
+    let seen = seen.lock().unwrap();
+    let raw = seen.frames[1].1[0].1.unwrap();
+    let reproject = seen.frames[1].1[0].2.unwrap();
+    assert_ne!(raw.to_cols_array(), reproject.to_cols_array());
+    let got_raw: Vec<f32> = (64..80).map(f).collect();
+    let got_reproject: Vec<f32> = (80..96).map(f).collect();
+    assert_eq!(got_raw, raw.to_cols_array());
+    assert_eq!(got_reproject, reproject.to_cols_array());
+    drop(seen);
     assert!(r.take_gpu_errors().is_empty());
 }

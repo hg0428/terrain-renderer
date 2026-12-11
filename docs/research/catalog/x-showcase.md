@@ -44,7 +44,7 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
   - **Stutter.** He reports I/O stutter and cache thrashing as the main fight once streaming worked.
 - **Code:** none public.
 - **Applicability:** High.
-  - Our [core-model](../../design/core-model.md) fixes tile keys (face, level, x, y) but not the cube-to-sphere mapping. That mapping decides texel uniformity, provider cost and the error metric's behaviour near cube corners.
+  - Our core-model (retired) fixes tile keys (face, level, x, y) but not the cube-to-sphere mapping. That mapping decides texel uniformity, provider cost and the error metric's behaviour near cube corners.
   - The GPU read-back elevation cache is one concrete design for **F13 game queries**: "match the finest terrain level regardless of render LOD".
   - The projected-grid ocean is a cheap planetary ocean baseline.
 - **Verdict:** **Adopt** a non-normalized cube-sphere mapping decision (see must-integrate). **Prototype** the projected-grid ocean. **Reference** for F13.
@@ -165,7 +165,7 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
   - To make the air under clouds read as overcast, estimate how much sunlight passes through the cloud bottoms. That light illuminates the atmosphere and ground below. "We only need one sample really, so it is cheap."
   - The atmosphere's defining feature versus a sky shader is shadowing and fog interaction with scene objects.
 - **Code:** not yet released (the author says it will be).
-- **Applicability:** Clouds are "not designed" in [system.md §6](../../design/system.md), and the first recreation target needs them. Three cheap, high-impact rules:
+- **Applicability:** Clouds are "not designed" in system.md §6 (retired), and the first recreation target needs them. Three cheap, high-impact rules:
   1. A multiple-scattering approximation is mandatory, not a polish item.
   2. Feed cloud ambient from the atmosphere LUTs.
   3. Under-cloud irradiance is a one-sample transmittance lookup that tints sky light and ground.
@@ -211,7 +211,7 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
   - "Ray splitting" traces from visible surfaces and assigns each hit to cascades by hit distance.
   - It works single-frame or temporally accumulated.
   - Background: *Holographic Radiance Cascades* (2D), https://arxiv.org/abs/2505.02041.
-- **Applicability:** GI is our biggest open decision ([system.md §7](../../design/system.md)). RC's selling points line up with our guarantees:
+- **Applicability:** GI is our biggest open decision (system.md §7 (retired)). RC's selling points line up with our guarantees:
   - fixed cost, which fits "bounded everything";
   - no noise and a single-frame option, which fits deterministic mode with no temporal history;
   - offscreen emitters and occluders.
@@ -361,7 +361,7 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
 ## Skipped
 
 - Most "photorealistic UE5 environment" posts are art and kitbashing showcases with no technique (for example [80Level](https://x.com/80Level/status/1892212543596474749)), AI-generated images or prompts, or AI one-shot demos with no write-up.
-- Shader-stutter complaint threads add nothing that [system.md §5](../../design/system.md) doesn't already cover.
+- Shader-stutter complaint threads add nothing that system.md §5 (retired) doesn't already cover.
 
 ---
 

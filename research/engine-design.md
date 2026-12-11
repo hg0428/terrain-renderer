@@ -15,4 +15,4 @@
 - **Headless color and depth.** Use two views, explicit time, and host-owned output buffers. Prove when either buffer can be reused and which frame any image, statistic, or visibility result describes.
 - **Material or pass extension.** Register one externally written material and one small render pass. Test pipeline readiness, debug labels, and the tier fallback. Review which capabilities each extension actually needs before stabilizing a public extension interface.
 
-These examples build on the [system usage sketches](../docs/design/system.md#2-how-it-looks-using-the-renderer), [provider contract](../docs/design/core-model.md#8-providers), and [wgpu seam](../docs/decisions/0002-gpu-seam.md).
+These examples build on the system usage sketches (retired), provider contract (retired), and wgpu seam (retired).

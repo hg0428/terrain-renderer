@@ -1,6 +1,6 @@
 # Cutting-edge techniques by area
 
-New techniques and sources not covered by the [survey](../2026-12-survey.md) or the root [`research/`](../../../research/README.md) library. Each item says what it is, why it matters for our reference scenes, and its wgpu status. "Ref scenes" are the [plan's reference images](../../design/lod-and-detail.md#12-reference-images-as-quality-targets).
+New techniques and sources not covered by the [survey](../2026-12-survey.md) or the root [`research/`](../../../research/README.md) library. Each item says what it is, why it matters for our reference scenes, and its wgpu status. "Ref scenes" are the [plan's reference images](../../design/lod-and-detail.md).
 
 ## Terrain
 

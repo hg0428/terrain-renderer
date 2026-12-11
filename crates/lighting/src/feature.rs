@@ -19,7 +19,7 @@ use render_core::{
 use crate::atmosphere::{AtmosphereDesc, AtmosphereId, AtmosphereMarker, MAX_ATMOSPHERES, MULTISCATTERING_LUT_SIZE, TRANSMITTANCE_LUT_SIZE};
 use crate::cascade::{self, Cascades, MAX_CASCADES};
 use crate::environment::{
-    CAPTURE_SIZE, Environment, EnvironmentDesc, EnvironmentId, MAX_ENVIRONMENTS, MAX_PROBES, PROBE_MIPS, PROBE_SIZE, Radiance, sh_uniform,
+    AtmosphereAmbient, CAPTURE_SIZE, Environment, EnvironmentDesc, EnvironmentId, MAX_ENVIRONMENTS, MAX_PROBES, PROBE_MIPS, PROBE_SIZE, Radiance, sh_uniform,
 };
 use crate::gpu::{
     ATMOSPHERE_PARAMS_BYTES, AtlasPacker, AtmosphereViewGpu, ENVIRONMENT_BAKE_OFFSET, ENVIRONMENT_SH_BYTES, LIGHT_TRANSMITTED, NO_ATMOSPHERE, ENVIRONMENT_SH_OFFSET, ENVIRONMENTS_BYTES, EnvironmentSlotGpu, LightRecordGpu, LightingFrame,
@@ -50,7 +50,8 @@ struct EnvironmentState {
     bake: bool,
 }
 
-/// One compute pass of a probe bake, as declared in `build` and recorded in `execute`.
+/// One compute pass of a probe or atmosphere bake, as declared in `build` and recorded in
+/// `execute`.
 #[derive(Clone, Copy, Debug)]
 enum BakePass {
     Measure { src: BakeSource, dst: BufferRes, lod: f32, slot: u32 },
@@ -58,6 +59,10 @@ enum BakePass {
     Downsample { src: TextureViewRes, dst: TextureViewRes },
     Prefilter { src: TextureRes, dst: TextureViewRes, roughness: f32, samples: u32 },
     Project { src: TextureViewRes, dst: BufferRes, slot: u32 },
+    /// The transmittance table of atmosphere `slot` (one layer of the LUT array).
+    Transmittance { atm_buf: BufferRes, dst: TextureViewRes, slot: u32 },
+    /// The multiple-scattering table of atmosphere `slot`, reading the transmittance array.
+    Multiscattering { atm_buf: BufferRes, tlut: TextureRes, dst: TextureViewRes, slot: u32 },
 }
 
 /// A cube source: sampled as a cube when it can be filtered, else loaded as a 2D array of faces.
@@ -87,6 +92,23 @@ struct BakeParams {
     source_size: f32,
     slot: u32,
     pad: [u32; 2],
+}
+
+/// The immediates of `atmosphere_bake.wesl` (`BakeParams` there).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AtmBakeParams {
+    atmosphere: u32,
+    sampler: u32,
+    steps: u32,
+    dirs: u32,
+}
+
+/// The atmosphere LUT bake pipelines (decision 0011 §1): transmittance, then multiscattering.
+#[derive(Debug)]
+struct AtmBakeGpu {
+    transmittance: (BindingLayout, ComputePipeline),
+    multiscattering: (BindingLayout, ComputePipeline),
 }
 
 #[derive(Debug)]
@@ -152,6 +174,7 @@ pub struct Lighting {
     default_environment: Option<EnvironmentId>,
     // Per frame.
     view_ranges: Vec<[u32; 4]>,
+    ambient: AtmosphereAmbient,
     slot_bytes: Vec<u8>,
     sh_uploads: Vec<(u32, [[f32; 4]; 9])>,
     bake_passes: Vec<BakePass>,
@@ -183,6 +206,7 @@ struct GpuState {
     multiscattering: Texture,
     atmospheres: Buffer,
     bake: BakeGpu,
+    atm_bake: AtmBakeGpu,
 }
 
 /// Default atlas size: one view's four 2048² cascades, 64 MiB of `Depth32Float`.
@@ -229,6 +253,7 @@ impl Lighting {
             view_environments: Vec::new(),
             default_environment: None,
             view_ranges: Vec::new(),
+            ambient: AtmosphereAmbient::default(),
             slot_bytes: Vec::new(),
             sh_uploads: Vec::new(),
             bake_passes: Vec::new(),
@@ -438,6 +463,13 @@ impl Lighting {
                         state.bake = true;
                     }
                 }
+                // The sky feature writes this slot. Leaving `sh` empty keeps the upload from
+                // replacing those coefficients, and there is no probe to bake.
+                Radiance::Atmosphere => {
+                    state.sh = None;
+                    state.probe = None;
+                    state.bake = false;
+                }
             }
             state.desc = desc;
         }
@@ -508,6 +540,8 @@ impl RenderFeature for Lighting {
             ..Default::default()
         })?;
         ctx.shaders.add("lighting::probe", crate::gpu::PROBE_WGSL);
+        ctx.shaders.add("lighting::atmosphere", crate::gpu::ATMOSPHERE_WGSL);
+        ctx.shaders.add("lighting::atmosphere_bake", crate::gpu::ATMOSPHERE_BAKE_WGSL);
         let filter = ctx.device.create_sampler(&SamplerDesc {
             label: "lighting filter",
             mag: Filter::Linear,
@@ -553,7 +587,8 @@ impl RenderFeature for Lighting {
         let multiscattering = ctx.device.create_texture(&table("lighting multiscattering", MULTISCATTERING_LUT_SIZE))?;
         let atmospheres = atmosphere_buffer(ctx.device, ATMOSPHERE_PARAMS_BYTES + 16 * 32)?;
         let bake = bake_pipelines(ctx)?;
-        self.gpu = Some(GpuState { gather, filter, ranges, records, environments, probes, capture, transmittance, multiscattering, atmospheres, bake });
+        let atm_bake = atm_bake_pipelines(ctx)?;
+        self.gpu = Some(GpuState { gather, filter, ranges, records, environments, probes, capture, transmittance, multiscattering, atmospheres, bake, atm_bake });
         for (_, a) in self.atmospheres.iter_mut() {
             a.bake = true;
         }
@@ -620,6 +655,22 @@ impl RenderFeature for Lighting {
             };
             self.view_ranges.push([0, 0, slot, 0]);
         }
+        self.ambient = AtmosphereAmbient { sampler: self.gpu.as_ref().map(|g| g.filter.id().index()).unwrap_or(0), ..AtmosphereAmbient::default() };
+        let mut seen = [false; MAX_ENVIRONMENTS];
+        for (view, range) in self.view_ranges.iter().enumerate() {
+            let slot = range[2];
+            if slot == NO_ENVIRONMENT || slot as usize >= MAX_ENVIRONMENTS || seen[slot as usize] {
+                continue;
+            }
+            let atmosphere = self.environments.iter().any(|(_, state)| state.slot == slot && matches!(state.desc.radiance, Radiance::Atmosphere));
+            if !atmosphere {
+                continue;
+            }
+            seen[slot as usize] = true;
+            let i = self.ambient.count as usize;
+            self.ambient.entries[i] = (slot, view as u32);
+            self.ambient.count += 1;
+        }
         self.write_environments(ctx.spaces);
         self.write_atmospheres(ctx.views, ctx.spaces, ctx.device)?;
         self.write_records(ctx.views.len(), ctx.device)?;
@@ -642,11 +693,12 @@ impl RenderFeature for Lighting {
             .buffer(environments, BufferAccess::CopyDst)
             .buffer(atmospheres, BufferAccess::CopyDst)
             .finish()?;
-        self.declare_bakes(graph, ctx, environments, probes)?;
+        self.declare_bakes(graph, ctx, environments, probes, transmittance, multiscattering, atmospheres)?;
         // Reversed-Z: 0 is farthest, so an empty map shadows nothing.
         let atlas = graph.create_texture(TextureInfo::d2("shadow atlas", self.atlas_size, self.atlas_size, Format::Depth32Float));
         graph.render_pass("shadow atlas clear", ctx.owner(PASS_CLEAR)).depth(atlas, Attach::Clear(0.0)).finish()?;
         graph.blackboard().insert(LightingFrame { ranges, records, atlas, atlas_size: self.atlas_size, environments, probes, transmittance, atmospheres, multiscattering });
+        graph.blackboard().insert(self.ambient);
         graph.blackboard().insert(self.shadow_views);
         Ok(())
     }
@@ -670,6 +722,30 @@ impl RenderFeature for Lighting {
             }
         } else if pass >= PASS_BAKE {
             let Some(bake) = self.bake_passes.get((pass - PASS_BAKE) as usize) else { return Err("lighting: unknown bake pass".into()) };
+            // The atmosphere bakes have their own immediates (`AtmBakeParams`, 16 bytes).
+            if matches!(*bake, BakePass::Transmittance { .. } | BakePass::Multiscattering { .. }) {
+                let (params, pipeline, set, groups) = match *bake {
+                    BakePass::Transmittance { atm_buf, dst, slot } => {
+                        let params = AtmBakeParams { atmosphere: slot, sampler: 0, steps: 2048, dirs: 0 };
+                        let (layout, pipeline) = &gpu.atm_bake.transmittance;
+                        let set = ctx.binding_set(layout, [PassBinding::Buffer(atm_buf), PassBinding::StorageView(dst)])?;
+                        (params, pipeline, set, (TRANSMITTANCE_LUT_SIZE.0.div_ceil(8), TRANSMITTANCE_LUT_SIZE.1.div_ceil(8), 1))
+                    }
+                    BakePass::Multiscattering { atm_buf, tlut, dst, slot } => {
+                        let params = AtmBakeParams { atmosphere: slot, sampler: gpu.filter.id().index(), steps: 32, dirs: 256 };
+                        let (layout, pipeline) = &gpu.atm_bake.multiscattering;
+                        let set = ctx.binding_set(layout, [PassBinding::Buffer(atm_buf), PassBinding::SampledTexture(tlut), PassBinding::StorageView(dst)])?;
+                        (params, pipeline, set, (MULTISCATTERING_LUT_SIZE.0.div_ceil(8), MULTISCATTERING_LUT_SIZE.1.div_ceil(8), 1))
+                    }
+                    _ => unreachable!(),
+                };
+                let cp = ctx.compute()?;
+                cp.set_pipeline(pipeline);
+                cp.set_binding_set(1, &set);
+                cp.set_immediates(0, bytemuck::bytes_of(&params));
+                cp.dispatch(groups.0, groups.1, groups.2);
+                return Ok(());
+            }
             let mut params = BakeParams { sampler: gpu.filter.id().index(), lod: 0.0, roughness: 0.0, samples: PREFILTER_SAMPLES, source_size: CAPTURE_SIZE as f32, slot: 0, pad: [0; 2] };
             let (pipeline, set, groups) = match *bake {
                 BakePass::Measure { src, dst, lod, slot } => {
@@ -704,6 +780,7 @@ impl RenderFeature for Lighting {
                     let set = ctx.binding_set(&gpu.bake.prefilter.0, [PassBinding::SampledTexture(src), PassBinding::StorageView(dst)])?;
                     (&gpu.bake.prefilter.1, set, (size.div_ceil(8), size.div_ceil(8), 6))
                 }
+                BakePass::Transmittance { .. } | BakePass::Multiscattering { .. } => unreachable!("atmosphere bakes are handled above"),
                 BakePass::Project { src, dst, slot } => {
                     params.slot = slot;
                     let set = ctx.binding_set(&gpu.bake.project.0, [PassBinding::SampledView(src), PassBinding::Buffer(dst)])?;
@@ -753,6 +830,22 @@ fn bake_pipelines(ctx: &mut RegisterContext) -> Result<BakeGpu, FeatureError> {
         downsample: make("probe downsample", "downsample", &[array, storage])?,
         prefilter: make("probe prefilter", "prefilter", &[cube, storage])?,
         project: make("probe project", "project", &[array, env_rw])?,
+    })
+}
+
+fn atm_bake_pipelines(ctx: &mut RegisterContext) -> Result<AtmBakeGpu, FeatureError> {
+    let shader = ctx.shaders.shader(ctx.device, "lighting atmosphere bake", &Link::new("lighting::atmosphere_bake"))?;
+    let ro = BindingKind::Storage { read_only: true };
+    let storage = BindingKind::StorageTexture { format: Format::Rgba16Float, access: StorageAccess::WriteOnly, dimension: TextureDimension::D2Array };
+    let sampled = BindingKind::Texture { sample: SampleKind::Float { filterable: true }, dimension: TextureDimension::D2Array };
+    let make = |label: &'static str, entry: &'static str, entries: &[BindingKind]| -> Result<(BindingLayout, ComputePipeline), FeatureError> {
+        let layout = ctx.device.create_binding_layout(&BindingLayoutDesc { label, entries })?;
+        let pipeline = ctx.device.create_compute_pipeline(&ComputePipelineDesc { label, shader: &shader, entry, sets: &[&layout], immediate_size: std::mem::size_of::<AtmBakeParams>() as u32 })?;
+        Ok((layout, pipeline))
+    };
+    Ok(AtmBakeGpu {
+        transmittance: make("atmosphere transmittance", "transmittance_lut", &[ro, storage])?,
+        multiscattering: make("atmosphere multiscattering", "multiscattering_lut", &[ro, sampled, storage])?,
     })
 }
 
@@ -930,8 +1023,18 @@ impl Lighting {
         self.slot_bytes.extend_from_slice(bytemuck::cast_slice(&slots));
     }
 
-    /// Declares the probe bakes waiting this frame: resample, mips, prefilter and SH projection.
-    fn declare_bakes(&mut self, graph: &mut FrameGraph, ctx: &BuildContext, environments: BufferRes, probes: TextureRes) -> Result<(), FeatureError> {
+    /// Declares the probe bakes waiting this frame (resample, mips, prefilter and SH projection)
+    /// and the atmosphere table bakes (transmittance, then multiscattering, per atmosphere).
+    fn declare_bakes(
+        &mut self,
+        graph: &mut FrameGraph,
+        ctx: &BuildContext,
+        environments: BufferRes,
+        probes: TextureRes,
+        transmittance: TextureRes,
+        multiscattering: TextureRes,
+        atmospheres: BufferRes,
+    ) -> Result<(), FeatureError> {
         self.bake_passes.clear();
         let gpu = self.gpu.as_ref().ok_or("lighting: not registered")?;
         let mut capture = None;
@@ -954,6 +1057,7 @@ impl Lighting {
                     BakePass::Downsample { src, dst } => b.sample_view(src).texture_view(dst, TextureAccess::StorageWrite),
                     BakePass::Prefilter { src, dst, .. } => b.sample(src).texture_view(dst, TextureAccess::StorageWrite),
                     BakePass::Project { src, dst, .. } => b.sample_view(src).buffer(dst, BufferAccess::StorageWrite),
+                    BakePass::Transmittance { .. } | BakePass::Multiscattering { .. } => unreachable!("atmosphere bakes declare their own passes"),
                 };
                 b.finish()?;
                 self.bake_passes.push(pass);
@@ -982,6 +1086,27 @@ impl Lighting {
                 }
             }
             push(graph, BakePass::Project { src: read[SH_MIP as usize], dst: environments, slot: state.slot }, "probe SH")?;
+        }
+        for (_, a) in self.atmospheres.iter_mut() {
+            if !a.bake {
+                continue;
+            }
+            a.bake = false;
+            let slot = a.slot;
+            // One layer of each table per atmosphere; the shader writes layer 0 of the view.
+            let trans_view = graph.view(transmittance, TextureViewDesc::layers_mip(slot, 1, 0));
+            let owner = ctx.owner(PASS_BAKE + self.bake_passes.len() as u32);
+            graph.compute_pass("atmosphere transmittance", owner).buffer(atmospheres, BufferAccess::StorageRead).texture_view(trans_view, TextureAccess::StorageWrite).finish()?;
+            self.bake_passes.push(BakePass::Transmittance { atm_buf: atmospheres, dst: trans_view, slot });
+            let ms_view = graph.view(multiscattering, TextureViewDesc::layers_mip(slot, 1, 0));
+            let owner = ctx.owner(PASS_BAKE + self.bake_passes.len() as u32);
+            graph
+                .compute_pass("atmosphere multiscattering", owner)
+                .buffer(atmospheres, BufferAccess::StorageRead)
+                .sample(transmittance)
+                .texture_view(ms_view, TextureAccess::StorageWrite)
+                .finish()?;
+            self.bake_passes.push(BakePass::Multiscattering { atm_buf: atmospheres, tlut: transmittance, dst: ms_view, slot });
         }
         Ok(())
     }

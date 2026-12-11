@@ -21,7 +21,7 @@
 | **Reflective pool, peak leaves the camera** | Match reflection and refraction behavior over a moving view. Compare extra-camera cost and the loss of detail with screen-space only. [Reference](../reference-images/reflective-alpine-pool-beneath-cloudy-peaks.png) |
 | **Wet alley, many small lights** | Head-on and grazing captures, material differences, reflection stability, local-light cost, and thin transparent overlap where relevant. [Reference](../reference-images/wet-stone-alley-at-night.png) |
 
-For each run, keep camera path, time, seed, quality preset, resource cache state, renderer revision, internal and output dimensions, and the output images or timings together. Report p50, p99, and worst frame time, plus time to first usable image. The project [stretch challenge](../docs/plan.md#reference-scene-stretch-challenges) is 1920 × 1080 output at 40 rendered frames per second. Original photographs guide appearance. Controlled scene captures with known inputs isolate regressions.
+For each run, keep camera path, time, seed, quality preset, resource cache state, renderer revision, internal and output dimensions, and the output images or timings together. Report p50, p99, and worst frame time, plus time to first usable image. The project [stretch challenge](../docs/plan.md#5-slices) is 1920 × 1080 output at 40 rendered frames per second. Original photographs guide appearance. Controlled scene captures with known inputs isolate regressions.
 
 ## Reference comparison workflow
 

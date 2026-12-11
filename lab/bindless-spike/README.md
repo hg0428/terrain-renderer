@@ -30,7 +30,7 @@ SPIKE_BOUNDS=off cargo run --release -p bindless-spike  # also tries the buffer 
 
 Cost is linear in the number of **bound** entries (about 57 ns per texture), not in the declared capacity.
 
-## Conclusions → [decision 0003](../../docs/decisions/0003-binding-model.md)
+## Conclusions → [crates/gpu README](../../crates/gpu/README.md)
 
 - Textures and samplers go in bindless tables. Buffers do not: they are pools with offsets, which keep default bounds checks.
 - Capacity is cheap; bound entries are not. Rebuild at most once per submission when something changed, and keep fast-changing data (streamed pages) out of the tables.

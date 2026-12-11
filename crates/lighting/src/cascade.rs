@@ -217,6 +217,7 @@ mod tests {
             projection,
             view_projection: projection * view,
             previous_clip_from_render: None,
+            reproject_clip_from_render: None,
             camera_in_root: DVec3::ZERO,
             size,
             render_size: size,

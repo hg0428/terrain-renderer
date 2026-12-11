@@ -48,6 +48,30 @@ pub enum Radiance {
     /// sun's disc when a [`crate::DirectionalLight`] already stands for the sun: it would be
     /// counted twice.
     Cube(Texture),
+    /// The view's atmosphere, integrated by the sky feature each frame into this environment's
+    /// band-2 SH. There is no probe. The sun disc is not included: a directional light already
+    /// stands for the sun, and putting it in the SH would light every surface twice. Specular
+    /// reflections see the SH. Lighting does not upload coefficients for this variant; the sky
+    /// feature writes them, so register `Sky` and `Lighting` with lighting first.
+    Atmosphere,
+}
+
+/// Atmosphere environments whose SH the sky feature refreshes this frame. One entry per slot,
+/// the first view that uses it. On the blackboard from the `Upload` phase.
+#[derive(Clone, Copy, Debug)]
+pub struct AtmosphereAmbient {
+    /// `(environment slot, view index)`.
+    pub entries: [(u32, u32); MAX_ENVIRONMENTS],
+    /// How many `entries` are live.
+    pub count: u32,
+    /// Bindless sampler for the sky-view table (linear, clamp).
+    pub sampler: u32,
+}
+
+impl Default for AtmosphereAmbient {
+    fn default() -> Self {
+        AtmosphereAmbient { entries: [(0, 0); MAX_ENVIRONMENTS], count: 0, sampler: 0 }
+    }
 }
 
 /// An environment's description.

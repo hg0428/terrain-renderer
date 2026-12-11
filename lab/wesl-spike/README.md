@@ -233,7 +233,7 @@ already pulls in, and that count includes wesl's own 5: `wesl`, `wesl-core`, `we
 
 ## Layering
 
-`tools/check-layers` counts `naga` as part of wgpu (decision 0002). Only `gpu` and two listed spikes may reach it
+`tools/check-layers` counts `naga` as part of wgpu (see [crates/gpu README](../../crates/gpu/README.md)). Only `gpu` and two listed spikes may reach it
 (`WGPU_EXCEPTIONS`). `LEVEL0_GPU_ALLOWED = ["shaders"]` lifts only the separate "level 0 must not depend on the
 GPU" rule; it is not in `WGPU_EXCEPTIONS`, and rule 1 still stops a level-0 crate depending on `gpu` (level 1).
 So today `shaders` could link with wesl but could not validate with naga, nor with `gpu`, without a new exception

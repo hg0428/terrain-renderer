@@ -1,16 +1,19 @@
+mod alloc;
 mod camera;
+mod capture;
 mod planet;
 mod preview;
 mod scene;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use capture::{CaptureContext, CaptureMode, capture_frame, terrain_capture};
 use glam::Vec3;
-use gpu::{Device, DeviceDesc, MemoryPool, Surface, SurfaceOptions, TextureDesc, TextureUsage};
+use gpu::{Device, DeviceDesc, Surface, SurfaceOptions};
 use planet::{PlanetScene, TerrainView};
 use preview::{CAPTURE_FORMAT, Frame, PreviewRenderer};
 use render_core::{Target, determinism::SimTime};
@@ -22,6 +25,10 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+/// Counts allocations so captures can report what a quiet frame costs (see `alloc`).
+#[global_allocator]
+static ALLOCATOR: alloc::Counting = alloc::Counting;
+
 const CONTROLS: &str = concat!(
     "W/A/S/D move, Space/Ctrl fly vertically, Shift moves faster.\n",
     "Hold right mouse to look. R resets camera, light angle, and exposure.\n",
@@ -32,9 +39,11 @@ const CONTROLS: &str = concat!(
 const USAGE: &str = concat!(
     "explorer [--scene FILE] [--width PIXELS] [--height PIXELS] [--empty] [--no-shadows]\n",
     "Use --shot FILE for a fixed camera or --frames N for a window smoke test.\n",
+    "Every saved PNG also writes FILE with its image extension replaced by .capture.json.\n",
     "Terrain: --terrain DIR [--terrain-view FILE] [--lod-colors].\n",
     "Or use --latitude DEG --longitude DEG --altitude-m METRES --pitch DEG for a quick view.\n",
-    "Use --terrain-flight N for a headless orbit-to-region replay; add --shot FILE to save its last frame.",
+    "Use --terrain-flight N for a headless orbit-to-region replay; add --shot FILE to save its last frame.\n",
+    "Use --max-drawn-error-pixels PIXELS to fail a terrain capture above a screen-error budget.",
 );
 
 struct Options {
@@ -42,31 +51,44 @@ struct Options {
     terrain: Option<PathBuf>,
     terrain_flight: Option<u32>,
     terrain_view: TerrainView,
+    terrain_view_path: Option<PathBuf>,
     lod_colors: bool,
     shot: Option<PathBuf>,
     frames: Option<u32>,
     size: (u32, u32),
     empty: bool,
     shadows: bool,
+    max_drawn_error_pixels: Option<f64>,
+    pass_times: bool,
+    arguments: Vec<String>,
 }
 
 impl Options {
     fn parse() -> Result<Option<Self>, String> {
+        let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+        Self::parse_args(&arguments)
+    }
+
+    fn parse_args(arguments: &[String]) -> Result<Option<Self>, String> {
         let mut options = Self {
             scene: None,
             terrain: None,
             terrain_flight: None,
             terrain_view: TerrainView::default(),
+            terrain_view_path: None,
             lod_colors: false,
             shot: None,
             frames: None,
             size: (1280, 720),
             empty: false,
             shadows: true,
+            max_drawn_error_pixels: None,
+            pass_times: false,
+            arguments: arguments.to_vec(),
         };
         let mut terrain_view_path = None::<PathBuf>;
         let mut has_pose_flags = false;
-        let mut args = std::env::args().skip(1);
+        let mut args = arguments.iter();
         while let Some(arg) = args.next() {
             let value = || format!("{arg} needs a value");
             match arg.as_str() {
@@ -78,6 +100,7 @@ impl Options {
                 "--terrain" => options.terrain = Some(args.next().ok_or_else(value)?.into()),
                 "--terrain-view" => terrain_view_path = Some(args.next().ok_or_else(value)?.into()),
                 "--lod-colors" => options.lod_colors = true,
+                "--pass-times" => options.pass_times = true,
                 "--latitude" | "--longitude" | "--altitude-m" | "--pitch" => {
                     has_pose_flags = true;
                     let number = args
@@ -102,6 +125,17 @@ impl Options {
                     }
                 }
                 "--shot" => options.shot = Some(args.next().ok_or_else(value)?.into()),
+                "--max-drawn-error-pixels" => {
+                    let number = args
+                        .next()
+                        .ok_or_else(value)?
+                        .parse::<f64>()
+                        .map_err(|_| format!("{arg} needs a finite number"))?;
+                    if !number.is_finite() || number < 0.0 {
+                        return Err(format!("{arg} needs a nonnegative finite number"));
+                    }
+                    options.max_drawn_error_pixels = Some(number);
+                }
                 "--frames" | "--terrain-flight" | "--width" | "--height" => {
                     let number = args
                         .next()
@@ -134,9 +168,13 @@ impl Options {
             && (options.terrain_flight.is_some()
                 || options.lod_colors
                 || terrain_view_path.is_some()
-                || has_pose_flags)
+                || has_pose_flags
+                || options.max_drawn_error_pixels.is_some()
+                || options.pass_times)
         {
-            return Err("Terrain view, flight and LOD options require --terrain DIR.".into());
+            return Err(
+                "Terrain view, flight, LOD and drawn-error options require --terrain DIR.".into(),
+            );
         }
         if options.terrain_flight.is_some() && options.frames.is_some() {
             return Err(
@@ -144,16 +182,17 @@ impl Options {
                     .into(),
             );
         }
-        if let Some(path) = terrain_view_path {
+        if let Some(path) = &terrain_view_path {
             if has_pose_flags {
                 return Err("Choose --terrain-view or individual terrain position flags.".into());
             }
-            options.terrain_view = TerrainView::load(&path)?;
+            options.terrain_view = TerrainView::load(path)?;
             options
                 .terrain_view
                 .validate()
                 .map_err(|err| format!("{}: {err}", path.display()))?;
         }
+        options.terrain_view_path = terrain_view_path;
         Ok(Some(options))
     }
 }
@@ -262,6 +301,7 @@ struct Explorer {
     last_redraw: Instant,
     frames: u32,
     capture_pending: bool,
+    terrain_failure_events: usize,
     error: Option<String>,
 }
 
@@ -324,6 +364,10 @@ impl Explorer {
         live.renderer
             .render(Target::Surface(&surface_frame), time, self.frame)
             .map_err(|err| err.to_string())?;
+        if let Some(report) = live.renderer.terrain_report() {
+            self.terrain_failure_events =
+                self.terrain_failure_events.saturating_add(report.failures);
+        }
         self.device.present(surface_frame);
         self.frames += 1;
         if std::mem::take(&mut self.capture_pending) {
@@ -332,7 +376,15 @@ impl Explorer {
                 .map_err(|err| err.to_string())?
                 .as_millis();
             let path = PathBuf::from(format!("target/explorer-captures/explorer-{millis}.png"));
-            if let Err(err) = capture(
+            let context = CaptureContext {
+                device: &self.device,
+                world: &self.world,
+                options: &self.options,
+                mode: CaptureMode::Interactive,
+                interactive_terrain_failure_events: Some(&mut self.terrain_failure_events),
+            };
+            if let Err(err) = capture_frame(
+                context,
                 &mut live.renderer,
                 &path,
                 (size.width, size.height),
@@ -384,10 +436,16 @@ impl Explorer {
                         live.renderer.reset_history();
                     }
                 }
-                KeyCode::Tab if !repeat => self.frame.empty = !self.frame.empty,
+                KeyCode::Tab if !repeat && matches!(&self.world, World::Fixtures(_)) => {
+                    self.frame.empty = !self.frame.empty
+                }
                 KeyCode::F2 if !repeat => {
                     if let Some(live) = &mut self.live {
                         live.renderer.toggle_terrain_diagnostic();
+                    }
+                    // Keep the copy recorded in capture metadata in sync with the feature.
+                    if let World::Planet(planet) = &mut self.world {
+                        planet.diagnostic_levels = !planet.diagnostic_levels;
                     }
                 }
                 KeyCode::KeyL if !repeat => self.frame.shadows = !self.frame.shadows,
@@ -521,127 +579,6 @@ impl ApplicationHandler for Explorer {
     }
 }
 
-fn capture(
-    renderer: &mut PreviewRenderer,
-    path: &Path,
-    size: (u32, u32),
-    time: SimTime,
-    frame: Frame,
-) -> Result<(), String> {
-    let pixels = renderer
-        .capture(size, time, frame)
-        .map_err(|err| err.to_string())?;
-    save_capture(path, size, &pixels)
-}
-
-fn save_capture(path: &Path, size: (u32, u32), pixels: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("Create {}: {err}", parent.display()))?;
-    }
-    image::save_buffer_with_format(
-        path,
-        pixels,
-        size.0,
-        size.1,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    )
-    .map_err(|err| format!("Write {}: {err}", path.display()))?;
-    println!("Saved {} ({} × {})", path.display(), size.0, size.1);
-    Ok(())
-}
-
-fn terrain_capture(device: &Device, planet: &PlanetScene, options: &Options) -> Result<(), String> {
-    let mut renderer =
-        PreviewRenderer::for_planet(device, planet, &[CAPTURE_FORMAT], options.shadows)
-            .map_err(|err| err.to_string())?;
-    let (width, height) = options.size;
-    let target = device
-        .create_texture(&TextureDesc::d2(
-            "Explorer terrain replay",
-            width,
-            height,
-            CAPTURE_FORMAT,
-            TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
-            MemoryPool::TARGETS,
-        ))
-        .map_err(|err| err.to_string())?;
-    let mut frame = planet.frame(options.shadows);
-    let frames = options.terrain_flight.unwrap_or(180);
-    let mut cpu = Vec::with_capacity(frames as usize);
-    let mut gpu = Vec::with_capacity(frames as usize);
-    let mut last_timing = None;
-    let mut peak_stitches = 0;
-    let mut failures = 0;
-    for i in 0..frames {
-        if options.terrain_flight.is_some() {
-            let t = (f64::from(i) / (f64::from(frames.max(2) - 1) * 0.8)).min(1.0);
-            let altitude = 12_000_000.0 * (planet.view.altitude_m / 12_000_000.0).powf(t);
-            let pitch = -90.0 + (planet.view.pitch_degrees + 90.0) * t as f32;
-            frame.camera = planet.camera(altitude, pitch);
-        }
-        let report = renderer
-            .render(
-                Target::Texture(&target),
-                SimTime(f64::from(i) / 60.0),
-                frame,
-            )
-            .map_err(|err| err.to_string())?;
-        cpu.push(report.cpu.total);
-        if let Some((source_frame, elapsed)) = report.gpu
-            && last_timing != Some(source_frame)
-        {
-            last_timing = Some(source_frame);
-            gpu.push(elapsed);
-        }
-        let terrain = renderer
-            .terrain_report()
-            .ok_or("terrain observations missing")?;
-        peak_stitches = peak_stitches.max(terrain.stitched);
-        failures += terrain.failures;
-        if options.terrain_flight.is_none() && !terrain.refining {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    let report = renderer
-        .terrain_report()
-        .ok_or("terrain observations missing")?;
-    let percentile = |values: &mut [f64], pct: usize| {
-        values.sort_unstable_by(f64::total_cmp);
-        values[(values.len() * pct).div_ceil(100) - 1]
-    };
-    println!(
-        "{} rendered frames at {width}×{height}; {} patches up to level {} (selected up to {}; peak {peak_stitches} stitched), {failures} page failures",
-        cpu.len(),
-        report.drawn,
-        report.deepest,
-        report.selected_deepest,
-    );
-    println!("CPU p99 {:.2} ms", percentile(&mut cpu, 99));
-    if !gpu.is_empty() {
-        println!(
-            "GPU p99 {:.2} ms over {} completed frames",
-            percentile(&mut gpu, 99),
-            gpu.len()
-        );
-    }
-    if let Some(path) = &options.shot {
-        let pixels = device
-            .read_texture_rgba8(&target)
-            .map_err(|err| err.to_string())?;
-        save_capture(path, options.size, &pixels)?;
-    }
-    if failures > 0 {
-        return Err("terrain replay encountered page read or validation failures".into());
-    }
-    Ok(())
-}
-
 fn run() -> Result<(), String> {
     let Some(options) = Options::parse()? else {
         return Ok(());
@@ -669,11 +606,25 @@ fn run() -> Result<(), String> {
     if let World::Planet(planet) = &world
         && (options.terrain_flight.is_some() || options.shot.is_some())
     {
-        return terrain_capture(&device, planet, &options);
+        return terrain_capture(&device, &world, planet, &options);
     }
     if let Some(path) = &options.shot {
         let mut renderer = world.renderer(&device, &[CAPTURE_FORMAT], options.shadows)?;
-        return capture(&mut renderer, path, options.size, SimTime(0.0), frame);
+        let context = CaptureContext {
+            device: &device,
+            world: &world,
+            options: &options,
+            mode: CaptureMode::Fixed,
+            interactive_terrain_failure_events: None,
+        };
+        return capture_frame(
+            context,
+            &mut renderer,
+            path,
+            options.size,
+            SimTime(0.0),
+            frame,
+        );
     }
     let event_loop = EventLoop::new().map_err(|err| err.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -689,6 +640,7 @@ fn run() -> Result<(), String> {
         last_redraw: Instant::now(),
         frames: 0,
         capture_pending: false,
+        terrain_failure_events: 0,
         error: None,
     };
     event_loop

@@ -1,135 +1,104 @@
-# Renderer — Development philosophy
+# Renderer — Philosophy
 
-Status: **draft 2.** Nothing is built. This document says how we work and what we hold ourselves to. The architecture plan is drafted separately.
+Status: **reset, 2026-12-11.** This replaces draft 2. Where another document in this repository disagrees with this one, this one wins, and the other document gets fixed or deleted.
 
-The renderer will be used to ship real games by people other than us. One of its first users plans a No Man's Sky–like game in Rust, and will port it to consoles himself. Once it is public, people will use it for things we haven't thought of, so it is built as a general foundation, not around one game.
+## 1. The goal
 
-It will also run headless inside RL and robotics training loops, and as the inspection tool for the simulator. A bug here becomes a crash on a player's machine or a silent error in someone's training data. That is the bar.
+Real-time images of planet-scale worlds that are hard to tell from photographs, at a playable frame rate, in a library other people can ship games on.
 
-It stays unpublished until we decide it is ready. Until then nobody depends on it, so we can change or break anything.
+Everything below serves that goal. Anything that doesn't is cut.
 
-We also want to move fast and find better techniques than the ones everyone already uses. Those two goals don't conflict if we keep them in separate places, and that is most of what this document is about.
+## 2. The image is the evidence
 
-## 1. What "production quality" means here
+- Progress is what `apps/explorer` shows: in motion, at a measured frame time, next to a reference.
+- There are two references, and they do different jobs:
+  - **The photographs in `reference-images/`** show what real looks like. We don't reproduce them. Each slice builds a scene of the same kind, and the test is whether someone who has seen neither can tell our image from photographs. The photograph is where we look to name what ours is missing.
+  - **A path tracer that runs the same shader code** as the real-time path shows what our own scene should look like with no shortcuts. That comparison is like for like: same view, pixel against pixel.
+- The loop is: put our image beside the photograph, name what gives ours away, fix the largest thing, look again.
+- A feature is done when it is in a reference scene, inside its frame budget, and no longer one of the things that gives the image away. What still does is written down.
+- Work that changes neither the image, the frame time, nor how fast we can change the engine needs a specific reason to exist.
 
-These are concrete, testable properties, not a mood.
+## 3. Foundations come from needs and are proven by use
 
-1. **Frame time holds.** Every pass has a time budget per hardware tier. We judge the 99th-percentile frame and the worst hitch, not the average.
-2. **No compile stutter.** Every shader and pipeline that a scene can need is known ahead of time and compiled or cached before it's used. Compiling a pipeline on demand during gameplay counts as a bug.
-3. **Streaming never blocks a frame.** Missing data is drawn at a coarser level of detail until the finer one arrives. The frame doesn't wait for I/O or for the simulator.
-4. **Fixed memory.** CPU and GPU memory run inside budgets the host sets. Under pressure the renderer drops detail; it does not run out of memory or crash. Many target machines have fixed memory and no swap.
-5. **No panics in shipping paths.** Errors are values. GPU device loss, a failed allocation or bad input data are handled and reported.
-6. **Host lifecycle events are handled.** Suspend and resume, display mode changes, HDR on/off, resolution and refresh-rate changes. The renderer responds promptly whenever the host asks.
-7. **Reproducible output.** The same inputs on the same backend give the same image. Regression tests and RL datasets both depend on this.
-8. **Usable by strangers.** Documented public API, examples, clear errors, and a semantic-versioning policy from 1.0 onward.
+- The foundations are how the scene, world data, frame, lighting, shaders and streaming are structured. They are too costly to stumble into, so they are designed deliberately, in one place: [foundations.md](foundations.md).
+- Every part of that design names the reference scenes that need it and the measurement that decides it. A part no scene needs is cut. A part whose measurement fails is redesigned, not defended.
+- A design is not a contract. An interface becomes fixed by carrying real consumers through a slice. Until then it is a draft and we change it freely. Nothing is "frozen", and no plan promises "zero retrofits".
+- Each part is built with its first user, in the explorer, in the same change. Nothing is built ahead and left unused.
+- We build one vertical slice at a time. The current one is the snow panorama ([plans/snow-panorama.md](plans/snow-panorama.md)). Every step of a slice moves the picture or a measured number. A step that moves neither is not a step.
 
-## 2. Two speeds: the lab and the core
+## 4. Design for the best path, then fall back
 
-**`lab/`** is for experiments. There is no quality bar: any hack, any dependency, any shortcut. Each experiment starts with a question ("Can we stream planet terrain from orbit to 1 m without visible pops at 60 fps on our low-tier machine?") and ends with a short written result, even a negative one. Experiments are time-boxed and may be deleted. Their results are kept.
+- Core contracts are designed for the techniques that define top-tier graphics now: ray tracing, temporal accumulation and upscaling, GPU-driven geometry, world data in GPU textures.
+- Lower hardware tiers get fallbacks that fit those contracts. A low tier we haven't chosen, a platform we don't test, or WebGPU's minimum limits never shape a core contract.
+- **The real-time game is the design driver.** Batched sensor rendering and bit-reproducible output are modes on the same core. They are worth having, and they don't get to limit how the main path reaches its quality.
+- wgpu stays the GPU layer ([0001](decisions/0001-wgpu-only.md)). The `gpu` seam grows whenever a technique needs it, and a narrow native escape path is acceptable when wgpu lacks something we need.
 
-**The core crates** are production code. Code moves from the lab into the core only when **all** of these hold:
+## 5. What stays non-negotiable
 
-- it has unit tests, plus image regression tests where it draws anything;
-- its cost has been measured against the budget on the reference scenes, on every public backend;
-- its quality has been measured against the reference renderer (§3);
-- it makes no per-frame heap allocations in steady state, and it respects the memory budget;
-- it uses only host-provided services (§4) and passes the dependency policy (§8);
-- it has API docs and at least one example;
-- a decision record (§9) explains why this approach and not the alternatives.
+These are properties of a shipped product. Each is checked in the running app once the system it concerns exists, not promised in a document beforehand.
 
-"Move fast" applies to finding out what to build. It never lowers the bar for what goes into the core.
+- Frame time holds: we judge the 99th-percentile frame and the worst hitch.
+- No shader or pipeline compiles during play.
+- Streaming never blocks a frame. Missing data shows coarser, not later.
+- Memory stays inside budgets the host sets.
+- No panics in shipping paths. Errors are values.
+- Physical units and linear colour everywhere.
+- Exact positions at planet scale.
+- The host owns the window, loop, threads, memory and I/O. The renderer is a library with no global state.
 
-## 3. Quality is measured, not eyeballed
+## 6. Tests earn their place
 
-- **A reference renderer is the ground truth.** This mirrors the simulator's rule that every module has a CPU reference path. The reference is slow, simple and physically correct: a path tracer, and spectral where that matters (atmospheres, remote sensing). Every fast technique (atmosphere lookup tables, terrain shading, level-of-detail transitions, clouds, water) is compared against it on the same scene with a perceptual image metric. "Looks good" isn't evidence; "within X of the reference at Y ms" is.
-- **Golden images per backend.** Reference scenes are rendered in CI and compared with a tolerance. A change that alters output on purpose updates the goldens in the same commit, with a reason.
-- **Performance is tracked like correctness.** GPU timers per pass, CPU time per system, memory per pool, recorded on the reference scenes. A regression past budget blocks promotion.
-- **Streaming has its own metrics:** time to full detail after a camera jump, how visible LOD pops are, I/O bandwidth, and the worst-case frame during heavy streaming.
-- **How new ideas earn their place:** hypothesis → prototype in the lab → measure against the reference and the budget → decide → record. A new technique replaces an old one when it wins on those measurements.
+A test stays if it does one of these:
 
-## 4. The host owns the platform
+1. It catches a bug we would otherwise ship without noticing: cracks from lost precision, culling that drops something visible, a BSDF that creates energy, a data format read wrongly.
+2. It is the measurement behind a decision: a cost, or an error against a reference.
+3. It guards a reference image against regression.
 
-The renderer is a library, not a framework. The game or application that embeds it (the "host") owns:
+These are not reasons to write or keep a test:
 
-- the window, surface and presentation;
-- the main loop and frame pacing;
-- threads and the job system: the renderer submits work through a host-provided interface instead of spawning its own threads;
-- memory allocation, CPU and, where the platform allows, GPU heaps;
-- file and asset I/O, which some platforms do through their own APIs;
-- time, logging and crash reporting;
-- input, audio and everything else that isn't drawing.
+- symmetry ("every crate has tests, a benchmark and an example");
+- proving that two hand-written copies of the same maths agree;
+- mutation checks as a completion gate;
+- bit-exactness where nothing depends on it.
 
-Desktop conveniences (a default window, a thread pool, file loading) live in separate optional crates so the core never assumes them. This is what lets a host on any platform handle its own platform APIs and still use the renderer.
+Shader maths is written once. A Rust twin exists only where CPU code really needs the function (terrain queries, asset cooking). The other twins are removed as the path tracer replaces what they were for.
 
-## 5. Backends: public and private
+A test that costs more to maintain than the bug it would catch is deleted.
 
-- The renderer talks to the GPU through **wgpu**, and we maintain no GPU backends of our own ([decision 0001](decisions/0001-wgpu-only.md)).
-- **Public backends** are wgpu's: Metal, Vulkan, D3D12, OpenGL, WebGPU. Everything must work on Metal from the start, because development happens on a Mac.
-- **Consoles are not our work at all.** We don't design for, test on or spend time on consoles. The renderer accepts host-supplied wgpu handles (needed anyway for Bevy and other embedders). Whoever ports it to a console does that work, and if the engine needs changes for it, those come back as ordinary pull requests.
-- **Capability tiers.** Features query what the hardware supports (ray tracing, mesh shaders, bindless resources, async compute) and provide fallbacks. Tiers are defined by hardware we can actually test: a **low** tier (a modest integrated GPU, machine to be chosen), **mid** (the M3 Max we develop on) and **high** (RTX 4090/5090). Scalability is a design goal in its own right, because users will run this on everything.
+## 7. Documents earn their place
 
-## 6. Versatile by layers
+- The code and the running app are the truth. Documents describe what is built, briefly.
+- There is one status page. A document that says "nothing is built" about something that is built is wrong, and is fixed or deleted the day it's noticed.
+- A decision record is written only for a choice that is costly to reverse, and only once a measurement or a slice supports it. One page at most.
+- A design for something unbuilt is a sketch: one page, labelled as a sketch. We write no contracts for systems that don't exist.
+- Research notes are kept apart from plans and are never cited as commitments.
 
-Each layer is usable without the ones above it, so users can enter at whatever level they need and replace what they don't like. The levels, from standalone libraries up to ready apps, and the CI rule that keeps them honest, are in [architecture.md §4](architecture.md#4-levels-of-modularity).
+## 8. Rules that carry over
 
-What each use case (from [../../docs/approach.md](../../docs/approach.md) §1.1) needs from the renderer:
+- **The lab.** `lab/` is for experiments with no quality bar. Each starts with a question and ends with a short written result.
+- **No simulator dependency.** Data enters through renderer-defined interfaces. A separate adapter crate maps `planet-core` onto them.
+- **Dependencies** are permissively licensed (MIT, Apache-2.0, BSD, zlib or similar; no GPL or LGPL) and justify themselves.
+- **Consoles are not our work.** The renderer accepts host-supplied wgpu handles. Whoever ports it does that work.
+- **Unpublished until ready,** so breaking changes cost nothing for now.
 
-| Use case | Renderer needs |
-|---|---|
-| No Man's Sky–like game | Seamless orbit-to-surface streaming, planet-scale precision (f64 world positions, camera-relative on the GPU), atmospheres, oceans, many planets. |
-| Minecraft-like voxel game | Fast voxel meshing and re-meshing after edits, chunk streaming in any order. |
-| Civilization game with mining | Large terrain with very many instances, strategic map views, cutaway or subsurface views. |
-| RL and robot training | Headless and offscreen; many environments and cameras batched per GPU; RGB, depth, normals, segmentation and material IDs; deterministic; high throughput; Python access. |
-| Remote sensing, exoplanet observation | Multispectral and non-visible bands, physically based radiometry, disk-averaged views. The spectral reference path serves directly here. |
-| Education and simulator inspection | Any simulator field on a globe or map, cross-sections, time-lapse. |
-| Worldbuilding tools | Live updates as constraints change, editor-friendly picking and overlays. |
-| Strategy / 4X | Tile overlays on the geodesic grid. |
+## 9. Honest status
 
-Two use cases put the most pressure on the design, in opposite directions: the shipped game (latency, memory, hitch-free frames) and batched headless sensor rendering (throughput, many views, exact repeatability). The architecture has to serve both from the same core.
+We say plainly what is on screen, what is broken and what hasn't been started. Passing tests and written decisions are not status. The picture and the frame time are.
 
-## 7. Coupling to the simulator
+## 10. The patterns we fell into, and what stops each one
 
-- The renderer core does **not** depend on `planet-core`. Data enters through renderer-defined provider interfaces: height, material, field and chunk providers that answer asynchronous, prioritized, cancellable requests.
-- A separate **adapter crate** maps `planet-core` (today's `World`, later its `WorldQuery` API) onto those interfaces. The simulator's API is still changing, so this boundary also protects the renderer from churn.
-- The same interfaces must work with other data sources (plain heightmaps, other generators). That keeps the renderer useful beyond this simulator and keeps the interfaces honest.
-- The renderer follows the simulator's conventions: SI units, the planet-centred frame, f64 positions. It converts to camera-relative f32 only on the way to the GPU.
-- Streaming flows one way: the renderer asks for what the camera needs, and the provider (possibly the simulator generating on demand) delivers it when it can.
+Before the reset this project had twelve decision records, about 15,000 lines of tests and four plan drafts. Its reference view was a green and tan ramp seen from the wrong place. These are the habits that produced that, each with the mechanism that now stops it. A rule with no mechanism is a wish.
 
-## 8. Engineering rules
-
-- **Explicit, data-oriented, no hidden global state.** Several renderer instances can live in one process (RL needs this).
-- **No per-frame heap allocation in steady state.** Measured, not assumed.
-- **Errors are values.** No panics in core paths; device-lost recovery is designed in.
-- **Shaders:** one source language compiled to every backend (which one is open, §11). Compilation happens offline or at load time with persistent pipeline caches, and the full set of pipelines can be enumerated ahead of time.
-- **`unsafe`** is expected at the GPU boundary. Every use is documented and covered by tests; elsewhere it needs a reason.
-- **Dependency policy.** Every dependency must:
-  - be under a permissive license that allows shipping in closed-source games on any platform (MIT, Apache-2.0, BSD, zlib or similar; no GPL or LGPL);
-  - build without assuming OS services the host may not provide, or keep those uses behind host-service interfaces;
-  - justify itself. Fewer, well-understood dependencies beat convenience.
-- **Experimental features are flagged** and kept out of the stable API until promoted.
-
-## 9. Decisions are written down
-
-Every significant choice gets a short record in `docs/decisions/NNNN-title.md`: the context, the options, the measurements, the decision and its status. Lab experiments link to the records they inform. When a decision is revisited, a new record supersedes the old one instead of rewriting history.
-
-## 10. Honest status
-
-Every module carries a label: **experimental**, **beta** or **production**, with what has been verified on which backends and hardware tiers. The README always says what works, what doesn't, and what is untested.
-
-## 11. Decisions
-
-**Settled:**
-
-- **Rust-first API.** The first game user works in Rust. A C ABI can be added later for other users, layered over the Rust API.
-- **Hardware span:** low tier (a modest integrated GPU we can test on) up to an RTX 5090.
-- **Development platform:** an Apple M3 Max (Metal 4, hardware ray tracing, mesh shaders). Windows and Linux machines are tested later.
-- **No console work.** The game developer ports to consoles himself; engine changes he needs come back as pull requests.
-- **Unpublished until ready**, so breaking changes cost nothing for now.
-
-**Open** (the architecture plan carries the research and recommendations):
-
-1. **GPU layer and shaders:** settled: wgpu with WGSL/WESL ([decision 0001](decisions/0001-wgpu-only.md)), with our own `gpu` types as a seam ([0002](decisions/0002-gpu-seam.md)).
-2. *(merged into 1)*
-3. **License.** Must be permissive so closed-source games on any platform can use it. MIT/Apache-2.0 dual licensing is the Rust norm. It should match the simulator's license, which is also still open.
-4. **Where sensor simulation lives.** The simulator excludes instrument models; the renderer is the natural home for multispectral output and simulated sensors, possibly as its own crate.
-5. **Repository.** The renderer stays in this repository for now. Whether it moves to its own repository before publishing is open.
+| Pattern | What it looked like here | What stops it |
+|---|---|---|
+| Proof in place of pictures | 320 passing tests and "built and tested" in every status line, while nobody compared the frame with the photograph | Status is claimed only with a row in the slice's capture log. `./check.sh` renders the reference views every time it runs |
+| Building ahead of use | A lit-mesh path the planet view never used; an occlusion culler written, untested and called by nothing | Code lands with its first user in the explorer, in the same change. Otherwise it goes in `lab/` or it is deleted |
+| Contracts before consumers | Nine decision records fixing interfaces that nothing had yet used | One design document, labelled a design. Decision records only after a measurement or a finished slice |
+| Relative measures that hide absolutes | "No more allocations than raw wgpu" hid 385 allocations a frame. "Matches its Rust twin" hid that there was no ground truth | Absolute numbers, measured in the running app, against a budget |
+| Reviewing documents instead of the frame | Two gap audits of the plan. Nobody had profiled the frame: streaming frames cost up to 64 ms against 2.5 ms settled, and two fifths of the calling thread went on hashing tile keys | Each step starts from the capture and the per-pass times, not from a document |
+| Documents multiplying | Plans, gap audits of plans, proposals answering the audits | The document set is fixed ([CLAUDE.md](../CLAUDE.md)). A new document needs the owner's approval |
+| Sessions under different rules | Several sessions editing one checkout, each prompted separately | [CLAUDE.md](../CLAUDE.md) is loaded by every session and subagent |
+| Treating a reference as a target to copy | A slice plan that said "match the photograph: same viewpoint, field of view and exposure", and a question to the owner about where the photograph was taken | The photograph is a checklist of what real looks like. The test is whether a stranger can tell our image from photographs (§2) |
+| Stale and unchecked claims | A review that criticised code another session had already replaced. A 9 ms "recording cost" quoted in a plan, taken from frames that were still streaming | Check the source before stating a fact. Say what a number was measured on, and date it |
+| Lowest-common-denominator limits | WebGPU's limits, an unchosen low tier and bit-exact output shaping the core | §4. A limit needs a user |
+| Planning as progress | This reset has so far produced documents and deletions, and no better picture | After [foundations.md](foundations.md) there are no more planning documents. The next deliverables are captures |

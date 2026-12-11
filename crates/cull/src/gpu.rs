@@ -26,10 +26,15 @@ pub struct CullItem {
     pub payload: u32,
     /// [`ITEM_CASTS_SHADOWS`].
     pub flags: u32,
-    /// Its index within its batch, unique and below the batch's capacity: deterministic mode
-    /// keeps lists in this order.
+    /// Its index within its batch. A batch's items have slots exactly `0..capacity` (each
+    /// once): deterministic mode writes every slot and keeps lists in this order.
     pub slot: u32,
 }
+
+/// `FrameEntry::flags`: `previous` is bit-identical to `current` (either because nothing that
+/// forms the frame view changed, or because there is no history and it is the fallback copy).
+/// Motion-vector consumers use this to preserve exact zero motion; culling does not.
+pub const FRAME_PREVIOUS_EQUALS_CURRENT: u32 = 1;
 
 /// One (cull view, frame) entry: this frame's and last frame's `FrameView` (176 bytes).
 #[repr(C)]
@@ -41,33 +46,52 @@ pub struct FrameEntry {
     pub previous: FrameView,
     /// 0 when the frame is not in the view's world: its items are culled.
     pub valid: u32,
+    /// [`FRAME_PREVIOUS_EQUALS_CURRENT`].
+    pub flags: u32,
     /// Padding.
-    pub pad: [u32; 3],
+    pub pad: [u32; 2],
+}
+
+/// Strict bitwise equality of the fields motion shaders read. Padding is irrelevant; the sign
+/// of zero in the axes is not (`-0.0` and `+0.0` are different input bits here).
+fn frame_view_bits_eq(a: &FrameView, b: &FrameView) -> bool {
+    a.origin_hi == b.origin_hi
+        && a.origin_lo == b.origin_lo
+        && a.axes.iter().zip(&b.axes).all(|(ac, bc)| ac.iter().zip(bc).all(|(x, y)| x.to_bits() == y.to_bits()))
 }
 
 impl FrameEntry {
     /// An entry from the renderer's frame views (`None`: the frame isn't in the view's world).
     pub fn new(current: Option<FrameView>, previous: Option<FrameView>) -> Self {
         match current {
-            Some(c) => FrameEntry { current: c, previous: previous.unwrap_or(c), valid: 1, pad: [0; 3] },
+            Some(c) => {
+                let previous = previous.unwrap_or(c);
+                let flags = if frame_view_bits_eq(&c, &previous) { FRAME_PREVIOUS_EQUALS_CURRENT } else { 0 };
+                FrameEntry { current: c, previous, valid: 1, flags, pad: [0; 2] }
+            }
             None => FrameEntry::default(),
         }
     }
 }
 
-/// A view to cull against (176 bytes): a camera view or one shadow cascade.
+/// A view to cull against (240 bytes): a camera view or one shadow cascade.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CullView {
     /// Render space → clip space (reversed-Z).
     pub clip_from_render: [[f32; 4]; 4],
+    /// Last frame's render space → last frame's clip space, for positions converted through
+    /// `FrameEntry::previous`. Equal to `clip_from_render` without history or when unused.
+    pub previous_clip_from_render: [[f32; 4]; 4],
     /// From [`frustum_planes`].
     pub planes: [[f32; 4]; 6],
     /// The camera view whose render space this is: the frame table's row.
     pub view: u32,
     /// [`VIEW_SHADOW`].
     pub flags: u32,
-    /// Depth pyramid layer for occlusion, or −1 (reserved: decision 0012 §5).
+    /// Occlusion participant index: an index into `CullOcclusion::pyramids`, or −1. Shadow
+    /// views always use −1 and never occlude. When occlusion is supplied every camera view of
+    /// the frame participates, so the indices are dense and double as the visibility-bit rows.
     pub hiz: i32,
     /// Padding.
     pub pad: u32,
@@ -76,7 +100,25 @@ pub struct CullView {
 impl CullView {
     /// A camera view: culls with `clip_from_render`, converts with view `view`'s frames.
     pub fn camera(view: u32, clip_from_render: Mat4) -> Self {
-        CullView { clip_from_render: clip_from_render.to_cols_array_2d(), planes: frustum_planes(clip_from_render), view, flags: 0, hiz: -1, pad: 0 }
+        CullView {
+            clip_from_render: clip_from_render.to_cols_array_2d(),
+            previous_clip_from_render: clip_from_render.to_cols_array_2d(),
+            planes: frustum_planes(clip_from_render),
+            view,
+            flags: 0,
+            hiz: -1,
+            pad: 0,
+        }
+    }
+
+    /// Marks this camera view as occlusion participant `hiz` and supplies last frame's raw
+    /// render → clip matrix. `previous_clip_from_render` must be the matrix used when last
+    /// frame's pyramid was rendered; positions are brought into last frame's render space by
+    /// `FrameEntry::previous`, so camera and reference-frame motion reproject exactly.
+    pub fn with_occlusion(mut self, hiz: u32, previous_clip_from_render: Mat4) -> Self {
+        self.hiz = hiz as i32;
+        self.previous_clip_from_render = previous_clip_from_render.to_cols_array_2d();
+        self
     }
 
     /// A shadow view (a cascade) of camera view `view`: only shadow casters survive.
@@ -105,7 +147,7 @@ pub struct Batch {
 
 const _: () = assert!(std::mem::size_of::<CullItem>() == 48);
 const _: () = assert!(std::mem::size_of::<FrameEntry>() == 176);
-const _: () = assert!(std::mem::size_of::<CullView>() == 176);
+const _: () = assert!(std::mem::size_of::<CullView>() == 240);
 const _: () = assert!(std::mem::size_of::<Batch>() == 32);
 
 /// The inside half-spaces of a reversed-Z clip matrix, `dot(n, p) + w ≥ 0` with unit `n`,
@@ -127,11 +169,16 @@ pub fn frustum_planes(clip_from_render: Mat4) -> [[f32; 4]; 6] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Vec3;
+    use glam::{Vec3, Vec4};
+
+    /// Reversed-Z orthographic box: x, y in ±half, z from 0 (clip 1) to −depth (clip 0).
+    pub(crate) fn ortho(half_x: f32, half_y: f32, depth: f32) -> Mat4 {
+        Mat4::from_cols(Vec4::new(1.0 / half_x, 0.0, 0.0, 0.0), Vec4::new(0.0, 1.0 / half_y, 0.0, 0.0), Vec4::new(0.0, 0.0, 1.0 / depth, 0.0), Vec4::new(0.0, 0.0, 1.0, 1.0))
+    }
 
     #[test]
     fn planes_of_an_infinite_reversed_z_perspective() {
-        let proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.5, 0.1);
+        let proj = render_core::reversed_infinite_perspective(1.0, 1.5, 0.1);
         let p = frustum_planes(proj);
         assert_eq!(p[5], [0.0; 4], "the far plane of an infinite projection is skipped");
         // The near plane: z = −0.1 in view space, inside toward −z.
@@ -146,12 +193,13 @@ mod tests {
 
     #[test]
     fn planes_of_an_orthographic_cascade() {
-        let proj = Mat4::orthographic_rh(-10.0, 10.0, -5.0, 5.0, 100.0, 1.0); // reversed: near 1 → z 1
+        let proj = ortho(10.0, 5.0, 100.0);
         let p = frustum_planes(proj);
         assert!(p.iter().all(|pl| pl != &[0.0; 4]), "an orthographic box has six planes");
         let inside = |q: Vec3| p.iter().all(|pl| Vec3::from_slice(&pl[..3]).dot(q) + pl[3] >= -1e-5);
         assert!(inside(Vec3::new(9.9, 4.9, -50.0)));
         assert!(!inside(Vec3::new(0.0, 0.0, -101.0)));
-        assert!(!inside(Vec3::new(0.0, 0.0, -0.5)));
+        assert!(!inside(Vec3::new(0.0, 0.0, 0.5)));
+        assert!(!inside(Vec3::new(10.5, 0.0, -50.0)));
     }
 }

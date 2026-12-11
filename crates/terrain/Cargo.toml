@@ -17,6 +17,7 @@ host.workspace = true
 image = { workspace = true, optional = true }
 lod.workspace = true
 lighting.workspace = true
+cull.workspace = true
 render-core.workspace = true
 log.workspace = true
 serde.workspace = true

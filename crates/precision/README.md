@@ -1,4 +1,4 @@
-# precision (level 0, foundation F2)
+# precision (level 0)
 
 Exact positions for the GPU, per [decision 0004](../../docs/decisions/0004-precision.md).
 
@@ -42,32 +42,19 @@ For terrain and other large meshes, store vertices as `vec3<i32>` offsets from a
 origin (`Sint32x3`), and use `frame_to_render(f, fixed3_add_local(chunk, local, shift))`. Shared
 edges then meet bit for bit.
 
-## Status: built, not promoted
+## Status
 
-| Promotion checklist (philosophy §2) | State |
-|---|---|
-| Unit and image tests | 17 CPU unit tests and 1 doctest. 7 GPU tests in `tools/conformance` (layouts, mirror, shift invariance, frames, seams, invariance, shader line numbers). No image tests: nothing here draws on its own; first-light's goldens and `first-light cracks` cover it in use |
-| Cost on every public backend | Metal only (M3 Max). See 0004 "Verified" |
-| Quality against the reference | n/a (no images); accuracy against f64 truth instead |
-| No per-frame allocations; budget | No allocations in any function. Memory is the caller's |
-| Host services and dependency policy | glam and bytemuck only; no GPU dependency |
-| API docs and an example | All public items documented; `cargo run -p precision --example solar` |
-| Decision record | [0004](../../docs/decisions/0004-precision.md) |
-| Used by `apps/explorer` | Not yet. Used by `lab/first-light` |
+Built and used by every drawing crate. Tested on Metal on an M3 Max only.
 
-Run:
-
-```sh
-cargo test -p precision
-cargo test -p conformance          # GPU tests
-cargo bench -p precision           # CPU costs
-cargo bench -p conformance --bench precision
-cargo run -p precision --example solar
-```
+- CPU unit tests: `cargo test -p precision`.
+- GPU tests (shared edges meet bit for bit, results don't change with the chunk shift, layouts match): `cargo test -p conformance --test precision`.
+- GPU cost of the per-vertex conversion: `cargo bench -p conformance --bench precision`. [Foundations §3](../../docs/foundations.md#3-the-scene-on-the-gpu) moves that conversion from per vertex to per instance.
+- Example: `cargo run -p precision --example solar`.
+- The choice and its measurements: [decision 0004](../../docs/decisions/0004-precision.md).
 
 ## Known limits
 
 - **f64 world positions** are coarser than `GpuPos` beyond about 0.06 AU from the origin (30 µm at 1 AU, 1 mm at 30 AU). Cameras and objects far out keep µm precision only if given relative to a frame (`FrameView::from_origin`, `GpuPos::offset`). The renderer's camera API must offer that (0004, Consequences).
 - **Range** is ±58.8 AU per world origin. Beyond that, the host rebases.
 - **Bit-identical with the CPU on Metal only.** Other backends promise the error bound. The f32 rotation in `frame_to_render` may differ from the mirror in the last bit on any backend.
-- **Not decided here:** the chunk shift policy and stitching across LOD levels (F7), and the renderer's camera and instance API (core-model §5).
+- **Not decided here:** the chunk shift policy and stitching across LOD levels ([foundations §4](../../docs/foundations.md#4-world-data-and-streaming)), and the renderer's camera and instance API.

@@ -23,10 +23,10 @@
 //   BakeParams (var<immediate>), four u32:
 //     atmosphere  index into `atmospheres`, and the layer of the transmittance LUT array to read
 //     sampler     bindless sampler id (multiscattering_lut only): linear filtering, clamp to edge
-//     steps       transmittance_lut: integration samples per texel (512); multiscattering_lut:
-//                 samples along each view ray (20)
-//     dirs        multiscattering_lut: view directions per texel (64, Bevy's count); unused by
-//                 transmittance_lut
+//     steps       transmittance_lut: integration samples per texel (use 2048: 512 measured 1e-3
+//                 relative on the horizon ray); multiscattering_lut: samples along each view ray (32)
+//     dirs        multiscattering_lut: view directions per texel (256: Bevy's 64 dirs × 20 steps
+//                 measured up to 13 % off at altitude); unused by transmittance_lut
 //   Rust mirror: `#[repr(C)] struct { atmosphere: u32, sampler: u32, steps: u32, dirs: u32 }`.
 //
 // f16 rounding: Rgba16Float storage writes were measured to round toward zero on Metal (Apple M3 Max:

@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hysteresis: 0.15,
     };
     let mut selector = Selector::default();
-    let mut balancer = BalancedCut::default();
+    let mut balancer = BalancedCut::for_layout(stream.asset().layout());
     let mut times = Vec::with_capacity(300);
     let mut balance_times = Vec::with_capacity(300);
     let mut earliest_detail = None;

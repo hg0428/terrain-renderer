@@ -192,6 +192,16 @@ pub mod env {
 }
 
 /// `EnvLayer`: weather or growth on top of a surface.
+///
+/// `env0` is the lower environment layer (nearer the base material) and `env1` the upper one.
+/// `coverage` is the horizontal fraction of the shaded footprint covered by the layer; it is not
+/// an opacity multiplier. When both layers cover fractions of one footprint they are treated as
+/// statistically independent; the compact contract carries no spatial correlation. For snow,
+/// `thickness` is the physical snow depth in the covered part, `color` the hemispherical albedo
+/// of the equivalent optically deep scattering medium, `roughness` the roughness of its air/ice
+/// interface, and `ior` that interface's index of refraction. Thickness sets optical depth in
+/// the BSDF; it does not displace the surface geometry. A snow layer with positive coverage must
+/// have positive thickness.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[allow(missing_docs)]
 pub struct EnvLayer {
@@ -201,6 +211,178 @@ pub struct EnvLayer {
     pub roughness: f32,
     pub ior: f32,
     pub thickness: f32,
+}
+
+impl EnvLayer {
+    /// A snow layer at the reference ice IOR (OpenPBR's snow example uses 1.31).
+    pub fn snow(coverage: f32, color: Vec3, roughness: f32, thickness: f32) -> Self {
+        EnvLayer {
+            kind: env::SNOW,
+            coverage,
+            color,
+            roughness,
+            ior: 1.31,
+            thickness,
+        }
+    }
+}
+
+/// Why an active environment layer is outside the shading contract.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnvironmentLayerError {
+    /// The kind has no implemented physical evaluation. Inactive unsupported layers are ignored.
+    UnsupportedKind {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The layer's `kind` value.
+        kind: u32,
+    },
+    /// Coverage is NaN, infinite, negative, or greater than one.
+    InvalidCoverage {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The offending value.
+        value: f32,
+    },
+    /// A snow albedo channel is NaN, infinite, negative, or greater than one.
+    InvalidColor {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// RGB channel index.
+        channel: usize,
+        /// The offending value.
+        value: f32,
+    },
+    /// Snow interface roughness is NaN, infinite, negative, or greater than one.
+    InvalidRoughness {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The offending value.
+        value: f32,
+    },
+    /// Snow interface IOR is NaN, infinite, or outside the supported dielectric range [1, 2].
+    InvalidIor {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The offending value.
+        value: f32,
+    },
+    /// Snow thickness is NaN, infinite, negative, or zero while coverage is positive.
+    InvalidThickness {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The offending value.
+        value: f32,
+    },
+}
+
+impl std::fmt::Display for EnvironmentLayerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            EnvironmentLayerError::UnsupportedKind { layer, kind } => {
+                write!(
+                    f,
+                    "env{layer} kind {kind} has positive coverage but no physical evaluation"
+                )
+            }
+            EnvironmentLayerError::InvalidCoverage { layer, value } => write!(
+                f,
+                "env{layer} coverage {value} is outside [0, 1] or not finite"
+            ),
+            EnvironmentLayerError::InvalidColor {
+                layer,
+                channel,
+                value,
+            } => {
+                write!(
+                    f,
+                    "env{layer} snow albedo channel {channel} is {value}, outside [0, 1] or not finite"
+                )
+            }
+            EnvironmentLayerError::InvalidRoughness { layer, value } => write!(
+                f,
+                "env{layer} snow roughness {value} is outside [0, 1] or not finite"
+            ),
+            EnvironmentLayerError::InvalidIor { layer, value } => write!(
+                f,
+                "env{layer} snow IOR {value} is outside [1, 2] or not finite"
+            ),
+            EnvironmentLayerError::InvalidThickness { layer, value } => {
+                write!(
+                    f,
+                    "env{layer} snow thickness {value} m is negative, not finite, or zero with positive coverage"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for EnvironmentLayerError {}
+
+/// Validates one layer as the layered shader interprets it. `ENV_NONE` and zero-coverage layers
+/// are inactive and their unused payload fields are ignored; active snow is checked strictly.
+pub fn validate_environment_layer(
+    layer: usize,
+    env: &EnvLayer,
+) -> Result<(), EnvironmentLayerError> {
+    if env.kind == env::NONE {
+        return Ok(());
+    }
+    if !env.coverage.is_finite() || !(0.0..=1.0).contains(&env.coverage) {
+        return Err(EnvironmentLayerError::InvalidCoverage {
+            layer,
+            value: env.coverage,
+        });
+    }
+    if env.coverage == 0.0 {
+        return Ok(());
+    }
+    if env.kind != env::SNOW {
+        return Err(EnvironmentLayerError::UnsupportedKind {
+            layer,
+            kind: env.kind,
+        });
+    }
+    for (channel, value) in env.color.to_array().into_iter().enumerate() {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(EnvironmentLayerError::InvalidColor {
+                layer,
+                channel,
+                value,
+            });
+        }
+    }
+    if !env.roughness.is_finite() || !(0.0..=1.0).contains(&env.roughness) {
+        return Err(EnvironmentLayerError::InvalidRoughness {
+            layer,
+            value: env.roughness,
+        });
+    }
+    if !env.ior.is_finite() || !(1.0..=2.0).contains(&env.ior) {
+        return Err(EnvironmentLayerError::InvalidIor {
+            layer,
+            value: env.ior,
+        });
+    }
+    if !env.thickness.is_finite() || env.thickness <= 0.0 {
+        return Err(EnvironmentLayerError::InvalidThickness {
+            layer,
+            value: env.thickness,
+        });
+    }
+    Ok(())
+}
+
+/// Validates both environment layers when `PROFILE_ENV` asks the shader to evaluate them. When
+/// the bit is clear the payload fields are ignored by every implementation, so they are valid by
+/// definition here.
+pub fn validate_environment_layers(s: &SurfaceSample) -> Result<(), EnvironmentLayerError> {
+    if s.profile & profile::ENV == 0 {
+        return Ok(());
+    }
+    validate_environment_layer(0, &s.env0)?;
+    validate_environment_layer(1, &s.env1)?;
+    Ok(())
 }
 
 /// `Fuzz`.
@@ -241,7 +423,9 @@ pub struct SurfaceSample {
     pub base: BaseSlab,
     pub thin_film: ThinFilm,
     pub coat: Coat,
+    /// Lower environment layer (nearer the base material).
     pub env0: EnvLayer,
+    /// Upper environment layer.
     pub env1: EnvLayer,
     pub fuzz: Fuzz,
     pub emission: Vec3,

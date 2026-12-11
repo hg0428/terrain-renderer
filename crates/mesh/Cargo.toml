@@ -10,6 +10,7 @@ description = "Level 4: static triangle meshes placed in spaces, forward-lit wit
 render-core.workspace = true
 material.workspace = true
 lighting.workspace = true
+cull.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 log.workspace = true

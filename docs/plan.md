@@ -1,276 +1,365 @@
-# Renderer — Plan
+# Renderer — Plan and status
 
-Status: **draft 4, 2026-12-11.** Foundations F1–F5 are built but not promoted (§4). Later tracks are in progress.
-- Draft 3 (approved) made **wgpu our only GPU layer, with no backends to maintain** ([decision 0001](decisions/0001-wgpu-only.md)).
-- Draft 4 replaces fixed phases with **open-ended tracks**: foundations first, then features by priority, then optional work beyond rendering (§4). The first external milestone is the game prototype (§4.4).
+Status: **reset, 2026-12-11.** This follows [philosophy.md](philosophy.md). It is the plan and the only status register. The design of the core is in [foundations.md](foundations.md); "F§3" below means section 3 of that file.
 
-The strategy has three parts:
-- start from a strong base rather than from scratch;
-- render something in week one;
-- port proven shading from Bevy instead of inventing it.
+Nothing in this plan is built unless §1 says so. Technical choices marked **(lab)** are directions to verify by experiment, not facts.
 
-Related documents:
-- How it works: [architecture.md](architecture.md).
-- Why not adopt a framework: [build-vs-framework.md](build-vs-framework.md).
-- Our rules: [philosophy.md](philosophy.md).
+## 1. Where we are
 
-## 1. Strategy
+**On screen today (`apps/explorer`, Metal on an M3 Max, the only machine tested):**
+- A planet from orbit to about 10 m ground spacing: 17×17-vertex patches, flat-shaded, coloured by a height-and-slope ramp. No textures, no normal detail, level changes pop.
+- One sun with cascaded shadows out to 1 km. Nothing beyond that is shadowed. Terrain outside the camera's view casts no shadow.
+- A sky with a sun disc and aerial perspective. The current composite samples a sky table and an aerial volume. An atmosphere environment's diffuse and specular ambient both read that sky's SH each frame (no sun disc, and no prefiltered reflection).
+- Tonemapping. No anti-aliasing, no ambient occlusion, no bloom, no auto-exposure.
+- Terrain patches are frustum-culled on the GPU and drawn with one multi-draw per view. Occlusion culling is written but nothing uses it.
+- A separate lit-mesh path (OpenPBR materials, motion vectors) that the planet view does not use.
 
-| Part | What it means |
-|---|---|
-| **Lean on wgpu for the GPU** | wgpu's team maintains Metal, Vulkan, D3D12, OpenGL and WebGPU. We write no backends. We spend no time on consoles ([0001](decisions/0001-wgpu-only.md)). |
-| **Lean on Bevy for shading** | Port Bevy's MIT/Apache WESL shaders and techniques (PBR, shadows, atmosphere, TAA, post-processing) with credit, and compare our renders against Bevy's. That turns research into porting. |
-| **Lean on crates for everything else** | winit, glam, egui, meshopt, zarrs, pyo3 and others ([architecture.md §7](architecture.md#7-libraries)). |
-| **Own only what makes this project different** | Planet LOD and streaming, precision, batched views and typed outputs, the provider interfaces, host-embedding. No framework does these the way we need, so we would build them in every option. |
-| **Get something on screen first, then harden** | Week one is a real render. Every later phase adds one capability and one measurement. |
+**Measured 2026-12-11** at the snow slice's current view, 1920×1080 ([log](plans/snow-panorama.md#capture-log)):
+- The picture is a faceted tan and green ramp. From a summit (the view the check now captures) it shows three ridge lines, then the data ends 20 km out. Nobody would take it for a photograph.
+- **Summit, settled:** 2.40 ms GPU and 2.49 ms CPU medians. A separate profiling run measured opaque terrain at 1.41 ms. On a 180° turn and return the mountains can disappear for several frames even at the default budgets (R1). The earlier 2.8 ms GPU baseline and the CPU profile below used the valley view.
+- **While streaming:** CPU 20 ms at the 99th percentile and 64 ms worst; GPU 82 ms worst. Streaming hitches are the real frame-time problem today, not the settled frame.
+- **CPU:** 70% of the calling thread is terrain preparation, and about 39% of all its samples are hashing tile keys. About 385 heap allocations per settled frame; the sources are not yet found.
 
-## 2. Constraints
+**Worth keeping:** the `gpu` wrapper, the precision maths, the render graph's resource and load/store handling, the feature and frame loop, the OpenPBR layer maths, the explicit-derivative material inputs, physical units and pre-exposure, cascade snapping, the atmosphere and sky tables, the capture tooling.
 
-| Constraint | Consequence |
-|---|---|
-| Real games, including the friend's NMS-like game (he handles consoles himself) | Production rules (philosophy §1), reached progressively, not on day one. |
-| No backend maintenance | wgpu only. Gaps are handled by the escalation order in 0001. |
-| Hardware span: a low-tier integrated GPU to RTX 5090 | Quality tiers with fallbacks. Mesh shaders and ray tracing are optional extras. |
-| Development on the M3 Max | wgpu on Metal from day one. |
-| All the use cases | Batched views, typed outputs and an explicit time input are in the API from the first render, even while only one view is used. |
-| Unpublished until ready | We can break anything. |
+**Being replaced:** forward opaque shading, the terrain data path, per-feature instance tables, bind groups split by owning crate, phase-only pass ordering, the single uber-shader, the hand-written Rust twins of shaders.
 
-## 3. Week one: first light
+**Not started:** everything else in §7.
 
-**Goal:** a window on the Mac showing a planet from the simulator, rendered by our own code on wgpu.
+## 2. How this plan works
 
-**Scope:**
-1. `renderer/` becomes its own Cargo workspace. All code lives in `lab/first-light/`, which has no quality bar.
-2. **Data:** the simulator's elevation as a 16-bit equirectangular heightmap, using the CLI's existing `export --gray16` with its JSON range sidecar. That means no dependency on `planet-core`, whose code is being changed by the other session. Exports go to a gitignored folder under `renderer/lab/`.
-3. **Geometry:** a cube-sphere mesh. Each vertex takes its height from the heightmap, sampled by direction (no 2D seams).
-4. **Rendering:**
-   - wgpu on Metal, in a winit window;
-   - reversed-Z depth with an infinite far plane;
-   - f64 camera and planet positions, made camera-relative before reaching the GPU;
-   - simple sun lighting and an elevation colour ramp.
-5. **Camera:** orbit, zoom and fly toward the surface. At this stage detail stops at the heightmap's resolution.
-6. **API shape from day one:** `render(views, time)` takes a list of views and an explicit time, even with one view.
-7. **Measurement from day one:**
-   - an offscreen render of a fixed view, checked against a golden image;
-   - GPU frame time shown on screen.
+1. **Foundations are designed once, from what the scenes need** ([foundations.md](foundations.md)). §4 lists the parts and when each is built.
+2. **Slices.** Each slice ends with a scene of the same kind as its reference photographs that is hard to tell from them, in the explorer at 1920×1080 and at least 40 fps (25 ms) on the M3 Max, stable in motion (§6). The photographs are not copied; they are what we compare against to see what is missing.
+3. **Each part is built in the slice that first needs it,** with that slice's scene as its first user. Slice 1 carries most of them on purpose, so later slices build on the right structure.
+4. **Every step moves the picture or a measured number.**
+5. **Budgets.** Every pass has a time line in the 25 ms frame (§8). A technique that can't fit its line loses to its fallback.
+6. **Technique detail** for systems not yet built is in the sketches under `docs/design/`: [lighting and media](design/lighting-and-media.md), [water](design/water.md), [lens and post](design/post.md), [terrain and content](design/terrain-and-content.md), [level of detail](design/lod-and-detail.md), [materials](design/materials.md).
 
-**What it will show:** whatever the simulator currently produces. As of 2026-12-10 that is its in-progress milestone-2 terrain (plates, mountain belts, ridges, hotspot chains) at ~28 km cell spacing.
+## 3. Stage 0: clear the ground
 
-**Status (2026-12-10): working, with one gap.** Details, commands and findings: `lab/first-light/README.md`.
-- Done: workspace and lab crate; heightmap loader; cube-sphere chunk mesh with camera-relative f64 offsets; reversed-Z infinite projection; explicit-time sun; placeholder ramp; globe camera; window app; `render(views, time)`; offscreen shots; golden-image test (three views of a synthetic planet, shown to fail on a deliberate change); chunk skirts against precision cracks; 13 tests in all.
-- Window verified by capturing its last presented frame; resize and interactive controls not yet exercised by a person.
-- Gap closed (2026-12-10): **GPU frame time on Metal.** wgpu's pass timestamps are wrong on the M3 (render passes end before they begin; passes in one encoder overlap). `gpu` now times each submission with Metal command-buffer markers, verified against wall time (`lab/timing-spike`). Per-pass times on Metal come from F4's profiling mode (one submission per pass), built 2026-12-11.
-- Ported onto `render-core` (2026-12-11): the planet is a `RenderFeature`. Goldens unchanged (same 1 and 3 pixels off by 1/255 as before), resize test passes, frame cost in the pre-port range.
-- Findings for the foundations: the M3 has 64-bit texture atomics and `SHADER_INT64_ATOMIC_MIN_MAX` (F9's software raster can exist there) but **not** `MULTI_DRAW_INDIRECT_COUNT` (F6 must not depend on it).
+The delete lists were approved on 2026-12-11.
 
-**Not in week one:** level of detail, streaming, atmosphere, materials, multiple views. Those come next, as the foundations track (§4.1).
-
-## 4. Tracks
-
-The plan is **open-ended**: three tracks instead of a fixed sequence of phases.
-- **Foundations** go first, in dependency order, and get the time to be done properly as individual components.
-- **Features** are pulled in by priority.
-- **Beyond rendering** is optional work for later.
-
-### 4.1 Foundations (first, in order)
-
-**What counts as a foundation:** anything whose interface or data format other parts get built on, so that changing it later would force rewrites elsewhere. Getting these right early is the cheapest moment to get them right.
-
-| # | Foundation | Level ([architecture §4](architecture.md#4-levels-of-modularity)) | Why it's foundational |
-|---|---|---|---|
-| F1 | **GPU seam and binding model:** our `gpu` types, bindless tables, staging, timers | 1 | Every GPU line we write goes through it |
-| F2 | **Precision and render space:** `GpuPos`, f64 frames, camera-relative conversion on the GPU | 0 | Every position in every shader |
-| F3 | **Core API skeleton:** `Renderer`, update queue, views and batches, frames, feature registry, observe channel, frame report, host services | 0, 3 | The modular API everything plugs into; what the game developer codes against |
-| F4 | **Render graph** | 2 | Every pass |
-| F5 | **Time, seeds and determinism plumbing** | 0, 3 | Retrofitting determinism touches every effect |
-| F6 | **One GPU-driven culling path** for terrain patches, instances and clusters, across a batch of views | 2 | Every drawable goes through it |
-| F7 | **LOD selection:** one error metric, one budget, the residency manager | 0, 3 | Terrain, layers and clusters all depend on it |
-| F8 | **Providers and refinement** (CPU and GPU), stacking, and the **content-layer aggregate contract** | 0, 4 | Every procedural and streamed thing; aggregate-first LOD |
-| F9 | **Virtual geometry:** cluster page format, DAG bake (`cluster-bake`), streaming, hardware raster (software raster where 64-bit texture atomics exist) | 0, 2 | The mesh format every asset is cooked to |
-| F10 | **Opaque path decision** (visibility buffer + material resolve favoured) | 2 | Must be decided before F9's raster and resolve freeze; materials, SSS and transparency all depend on it |
-| F11 | **Material contract:** the `SurfaceSample` layer stack, profiles, far-field contract | 3 | Every material and every shading path |
-| F12 | **Cooked asset format and pipeline manifest** | 0, 2 | Every asset and every shader |
-| F13 | **Game-query interface:** height, normal, material, raycasts that match the finest terrain level | 0 | Physics, gameplay and RL build on it |
-
-**What "done" means for a foundation:**
-- It passes the promotion checklist in [philosophy §2](philosophy.md#2-two-speeds-the-lab-and-the-core).
-- It has its own tests, benchmarks and a standalone example.
-- It is used by `apps/explorer` from the start. Components built in isolation get APIs designed in a vacuum; one real consumer keeps them honest.
-
-**F1 status (2026-12-10): built and tested on one machine; not done by the definition above.** Details: [`crates/gpu/README.md`](../crates/gpu/README.md).
-- **Built:**
-  - the `gpu` crate: device and capabilities, resources, bindless texture and sampler tables with deferred slot reuse and bounds-safe ids, typed pools, pass sets, shaders with a prelude, derived pipeline layouts, encoders with staging uploads, memory budgets, surfaces, blocking readback, and the interop door;
-  - decision [0003](decisions/0003-binding-model.md);
-  - `tools/check-layers`;
-  - a window example and benchmarks.
-- **Tests:**
-  - 21 `gpu` tests pass on the M3 Max (Metal), including cross-thread creation errors and a wrapped host device;
-  - first-light runs on `gpu` with no wgpu dependency.
-- **Port result:** two of three golden views match the pre-port renderer exactly. The third has one pixel off by 1/255, traced to Metal compiling the dynamically indexed view array differently. Frame cost is unchanged.
-- **Gaps closed (2026-12-10):**
-  - GPU timing: per-submission times on Metal from command-buffer markers, verified against wall time (`lab/timing-spike`);
-  - errors as values: no panics on poisoned locks, misuse is recorded and returned by `take_errors`, and a lost device fails creation, waits, uploads and readback with `DeviceLost` (tested by destroying the device);
-  - staging memory: `gpu`'s own belt replaces wgpu's (which panics on a lost device); it is counted in `MemoryPool::STAGING`, bounded by budgets and trimmable;
-  - per-frame allocations: measured against the same frame in raw wgpu, `gpu`'s code makes none; using it adds 2 per submission inside wgpu (the boxed completion callback, and recording the group-0 bind);
-  - the resize path is exercised (`first-light --exit-after N --resize-test`);
-  - API docs: every public item documented (`missing_docs` on, 0 warnings), every public type `Debug`;
-  - misuse wgpu would panic on is refused and reported (buffer offsets past the end, mips past the levels, ranges freed into the wrong pool);
-  - the no-bindless fallback seam is checked against the built API ([0003 §4](decisions/0003-binding-model.md#4-hardware-without-bindless-seam-now-implementation-later)).
-- **Open against "done":**
-  - tested only on Metal;
-  - ~~per-pass GPU times on Metal~~: closed by F4's profiling mode (2026-12-11);
-  - no CI (it lives at the repository root, outside `renderer/`);
-  - ~~device loss is reported, not recovered from~~: `render-core`'s `recover` re-registers features on a new device (tested, 2026-12-11);
-  - no no-bindless fallback, so browsers, GL and older mobile can't run it;
-  - `apps/explorer` exists and uses `gpu`, but another agent builds it; this track hasn't checked it as a user.
-- **Measured finding that changes guidance:** table rebuilds cost 2.4 ms at 16k distinct textures and 20 ms at 65k, so table changes must be batched.
-
-**F2 status (2026-12-10): built and tested on one machine; not promoted.** Decision [0004](decisions/0004-precision.md); details in [`crates/precision/README.md`](../crates/precision/README.md).
-- **Built:**
-  - `lab/precision-spike`: f32, hi/lo and sector-plus-float variants measured against fixed point on the GPU; the sector proposal lost (bound broken in 13–20 of 1,120 cases, CPU mismatch in ~170);
-  - the `precision` crate (level 0): `GpuPos` (64-bit fixed point, 1.9 µm steps, ±59 AU), `Pose` and `FrameView`, exact i32 local offsets, stable cell and periodic coordinates for procedural noise, and the WGSL library;
-  - `tools/conformance`, where level-0 crates get their GPU tests, with 7 precision tests;
-  - first-light ported: chunk origins uploaded once, one `FrameView` per view, i32 vertex offsets, `@invariant`.
-- **Measured:**
-  - GPU matches its CPU mirror bit for bit on Metal (25,600 cases); shifting scene and camera together changes no bits (4,096 pairs);
-  - crack pixels at chunk seams, 64 grazing views without skirts: 2,663 with f32 offsets (a mode that emulates pre-F2), 0 with exact positions;
-  - CPU `render` with 16 views: a third to a half less than the pre-F2 build (load not controlled), from removing 6,144 subtractions and a 98 KB upload per view; with 1 view, within noise;
-  - GPU cost, once Metal timing worked: exact positions add 6–9% to first-light's GPU frame time (16 views: 10.9 → 11.8 ms), a frame that is almost all vertex work.
-- **Open against "done":**
-  - tested only on Metal; on other backends only the error bound is promised, not bit equality;
-  - the vertex cost could be cut by sending only chunk-edge vertices through the exact path (an F6/F7 option);
-  - ~~the frame-relative camera API~~: settled as the spaces tree (decision 0005 §3) and built in `render-core`; a camera 2 m from a rock 30 AU out is exact to under 1 µm through a parent ship (tested). Instances in spaces wait for F6's GPU scene;
-  - F7's shift policy for LOD chunks of different sizes is open;
-  - golden images of a shifted scene wait for F3's scene;
-  - no CI.
-
-**F3, F4, F5 status (2026-12-11): built and tested on one machine; not promoted.** Decisions [0005](decisions/0005-core-api.md), [0006](decisions/0006-render-graph.md), [0007](decisions/0007-time-and-seeds.md).
-- **Built:**
-  - `host` (level 0): job, IO and budget traits a host lends the renderer, with inline defaults and a rayon pool for hosts without a job system (a panicking task is logged, not fatal);
-  - `determinism` (level 0): `SimTime` (f64; shaders get phases, offsets and a 4096 s local time, never absolute time), `Seed` with a frozen, versioned pcg4d derivation, and a WGSL twin;
-  - `graph` (level 2): passes as data, transient/imported/persistent/history resources, culling, pooled and aliased transients, derived load/store actions, a cached compiled form, a typed blackboard, and a profiling mode with per-pass GPU times on Metal;
-  - `render-core` (level 3): handles reservable from any thread, an ordered update queue, the spaces tree, views with history, features, the frame loop with frames in flight, the frame report, and device-loss recovery;
-  - First Light and Explorer both use the shared frame API. Explorer writes to the standard HDR and depth targets and uses the shared SDR output feature for both the window and captures;
-  - the graph resolves pass bindings against declared resources and caches the binding sets by their physical resources and layout. The steady-frame allocation check exercises this path.
-- **Measured:**
-  - determinism: 65,536 hash inputs bit-identical CPU vs GPU on Metal;
-  - graph: a steady frame allocates exactly what recording the same passes directly does (the graph's own overhead is zero);
-  - first-light through `render-core`: goldens unchanged, CPU 0.06 ms per frame with 1 view and 0.32 ms with 16 (pre-port range), GPU unchanged.
-- **Open against "done":**
-  - tested only on Metal; no CI;
-  - observations (core-model §8a), sensor outputs beyond colour, quality presets and prewarm manifests (F12) have slots in the design, not code;
-  - recording runs on one thread; per-group encoders for parallel recording (0006 §1) are not built;
-  - spaces can't be re-parented yet (a ship entering a planet's sphere of influence); it is additive (a `SetParent` update with a cycle check).
-
-**F11 and the lit path (2026-12-11): built and tested on one machine; not promoted.** Decisions [0008](decisions/0008-opaque-path-and-material-contract.md), [0009](decisions/0009-lit-path-contracts.md).
-- **Built:**
-  - `shaders` (level 0) now composes WESL (`shaders::compose`: imports, feature flags, constants, canonical output, cache keys, error attribution) and holds the shading contract (`shaders::surface`), MaterialX's BSDF lobes (`pbr::microfacet`) and the OpenPBR stack (`pbr::layered`), each with a Rust mirror and GPU conformance; `bsdf`, planned as its own level-0 crate, is this module;
-  - `render-core` gained the shader library (`ShaderLibrary`: compile once per link key, `shader_checked` rejects implicit derivatives, quad and subgroup operations reachable from material code) and `GpuTable` (dirty-run uploads);
-  - `material` (level 3): OpenPBR materials with handles and textures, `openpbr_evaluate`;
-  - `lighting` (level 3): directional lights in lux or candela placed in spaces, cascades anchored to a space at rest, one shadow atlas, gather-PCF, `light_surface`;
-  - `post` (level 4): tonemapping of every view into its target (six operators); `mesh` (level 4): static meshes forward-lit with shadows, the reference the lit path is tested with.
-- **Measured:** layered BSDF energy (white dielectric within 0.016 of 1, every layer combination ≤ 1.016); GPU vs mirror for 4096 random layer stacks (worst 34 % of a 1e-3 bound, with thin film); a sunlit sphere on a plane matching the mirrors per pixel (plane 3.2e-4, sphere 4.9e-3) with a black shadow.
-- **Open:** sky and ambient light (shadows are black), subsurface and transmission passes, environment layers (wet, snow), the visibility-buffer resolve (F10), point/spot/area lights, culling of shadow casters, custom shading models, the far-field contract; Metal only.
-
-**Rule before F10 freezes:** every later feature that interacts with the opaque path gets a one-page interface sketch first: particles and VFX, transparency and order-independent transparency, decals, water, UI composition, hair. They stay low priority to build, but their constraints are known before the foundation is fixed. Retrofits are what this plan exists to avoid.
-
-**First light (§3) is the harness:** the foundations are built, measured and compared inside it. Its first check answered whether wgpu exposes 64-bit texture atomics on the M3: it does (2026-12-10, wgpu 31), so F9's software rasterizer can exist there. It also showed `MULTI_DRAW_INDIRECT_COUNT` is missing on the M3.
-
-**F7 CPU reference (2026-12-11).** [`lod`](../crates/lod/README.md) owns cube-sphere addresses and screen-space selection across visible views. It keeps the parent selected until its replacement group is resident, applies shared draw and request budgets, and tests delayed loads, eviction, hysteresis, and shared edges. First Light consumes the cube projection. Terrain renders the CPU-selected cut through the shared GPU frame pipeline. GPU-driven selection remains open.
-
-**F8 elevation data path (2026-12-11).** [`terrain`](../crates/terrain/README.md) cooks simulator elevation into budgeted, asynchronously loaded height pages. The terrain feature uploads into a bounded GPU arena and publishes residency after submission. Explorer exercises regular rendering with shared lighting, 2:1 stitching, and an orbit-to-region capture path. High-resolution regional elevation, atmosphere, and other content providers remain open.
-
-### 4.2 Features (pulled in by priority)
-
-Priorities set the initial order, not a fence. Anything can move up when a user needs it.
-
-| Priority | Features |
-|---|---|
-| **1** | The look: Bevy ports for lighting, shadows, atmosphere from orbit and ground, exposure, tonemapping, TAA, FSR. Terrain materials. glTF import into OpenPBR. Skinned characters with poses from any animation system. The first vegetation layer (instances, forest aggregate, wind). `apps/explorer`. |
-| **2** | Subsurface scattering. Water and ocean. Clouds. Batched views, typed outputs and Python. The reference renderer. The simulator viewer. Indirect light (GI) and distant shadows. |
-| **3** | Voxels and caves. Particles and VFX. Decals. Transparency/OIT. Hair and fur. Fabrics beyond fuzz (fibres). Virtual texturing. HDR display output. The Bevy bridge. Windows/Linux/NVIDIA breadth, low-tier tuning, mesh-shader and ray-tracing extras. |
-
-### 4.3 Beyond rendering (optional, when time allows)
-
-Our focus is rendering. If time allows, connecting the other pieces a game or simulation needs would help every user:
-- **Physics** through the game-query interface (F13). It also matters for RL later.
-- **Input** and **audio**.
-- **UI** and **networking**.
-
-These are separate optional crates beside the levels. They consume level-0 interfaces, so they never require the renderer. Not designed yet.
-
-### 4.4 The game prototype (first external milestone)
-
-**Context (2026-12-10):** the game developer scrapped his own engine. He's doing design and asset work for the next few months, then wants a prototype of ours to build his game on. He'll use our engine for as much as he can, build what he needs on top, and adapt some engine-independent game-logic functions he already wrote.
-
-**The prototype is a slice through the tracks:**
-- all foundations F1–F13;
-- priority-1 features.
-
-| Area | Scope |
-|---|---|
-| Embedding | The Rust API from [system.md §2.1](design/system.md#21-a-game-embeds-it). No ECS imposed, so his logic ports as-is. |
-| Planet | Orbit-to-ground flight and walking; LOD, streaming, precision; the coarse set always resident. |
-| Look | Priority-1 features above. |
-| His assets | glTF into OpenPBR, KTX2, cooked to virtual geometry. |
-| Characters | Skinned meshes driven by his MotionBricks poses; the observe channel. |
-| Vegetation | Instances and the forest aggregate, with wind. |
-| Game queries | F13. |
-| Example app | `apps/explorer`: fly from orbit, land, walk. |
-
-**Lower initial priority for the prototype** (not excluded; they come in if time allows or if he needs them): subsurface scattering, water beyond a placeholder, clouds, voxels and caves, batched views and Python, the reference renderer, GI, particles.
-
-**What it promises him:** the API will still change; changes come with migration notes. Each module is labelled experimental, beta or production (philosophy §10).
-
-**Honest risk:** this is a lot for a few months, and we're going fast. Foundations come first even under time pressure, because rushing them costs more later. If something has to give, it's priority-1 polish, not foundations.
-
-### Reference scene stretch challenges
-
-As we develop the engine, recreate the scenes in [reference-images](../reference-images/) in real time at **1920 × 1080 output and at least 40 fps** (25 ms per frame). The visual goal is to make it as hard as possible to tell which image is the photograph. Match the viewpoint, field of view, crop, and display scale closely enough to make differences easy to locate.
-
-Use each comparison to identify a specific visual mismatch, test what causes it, and try a targeted fix. Capture the same view again to check whether the fix moved the render closer to the photograph and what it cost. Keep the before and after images and the diagnosis so the next iteration can build on the result. See the [reference comparison workflow](../research/validation.md#reference-comparison-workflow).
-
-Measure performance along a repeatable camera path and record the hardware, quality preset, internal render resolution, 99th-percentile frame time, and worst hitch. Use the moving view to check for LOD changes, shimmer, and other artifacts that a matched still can hide.
-
-## 5. Technical decisions (proposed)
-
-| ID | Decision | Detail |
+| # | Task | Status |
 |---|---|---|
-| D1 | GPU layer | wgpu only: [0001](decisions/0001-wgpu-only.md). |
-| D2 | Shaders | WGSL composed with WESL (`wesl` 0.6, MIT/Apache). naga translates them for every backend. Slang dropped for now. |
-| D3 | Planet terrain | Cube-sphere quadtree. Neighbours differ by at most one level; vertices morph smoothly with distance; shared edges come from one f64 position function. GPU culling and indirect drawing. Voxel volume chunks only where caves or overhangs exist. |
-| D4 | Precision | **Decided in [0004](decisions/0004-precision.md):** f64 positions on the CPU, plus frame-relative placement for cameras and instances far from the world origin; 64-bit fixed-point `GpuPos` on the GPU, converted to render space per view on the GPU; mesh data as exact i32 offsets from chunk origins; `@invariant` clip positions; reversed-Z with an infinite far plane; origin rebasing between star systems. |
-| D5 | Streaming | Providers are asynchronous, prioritized and cancellable, and stack (a coarse source plus detail providers). Per-frame budgets. Parents always resident. Deterministic providers allow regenerating instead of storing; only edits persist. Software virtual texturing later. |
-| D6 | Views and outputs | Batches of (world, camera) views with typed outputs into buffers the host owns. A deterministic mode. Camera as a ray-generation model. |
-| D7 | Temporal and upscaling | Our TAA (ported) plus an FSR 3.1 port. DLSS and MetalFX through narrow `as_hal` paths. |
-| D8 | Atmosphere, clouds, ocean | Bevy's Hillaire-based atmosphere (it supports orbit views), ported. Nubis-style clouds. FFT ocean that blends to a distant BRDF. |
-| D9 | Reference renderer | A CPU path tracer (feature priority 2). |
+| 0.1 | Checkpoint | **Owner's call.** Nothing is committed. A snapshot of the whole working tree from before the cuts is at the git ref `refs/backup/pre-reset-2026-12-11` (on no branch; `git show` or `git checkout <ref> -- <path>` restores anything). |
+| 0.2 | One set of rules | **Active.** `CLAUDE.md` (and `AGENTS.md`, which points to it) now gives every session and subagent the same rules. Sessions already running were started under the old ones and were still editing `crates/sky`, `cull`, `mesh` and the explorer on 2026-12-11; telling them to re-read the rules is the owner's call. |
+| 0.3 | Cut documents | **Done.** Deleted `plan-gaps/`, `docs/plans/opaque-frame-core.md`, `docs/design/system.md`, `core-model.md`, `opaque-adjacent-interfaces.md`. Decisions 0002, 0003, 0005, 0006 and 0008 to 0012 were retired, with what was still true moved into the READMEs of `gpu`, `graph`, `render-core`, `shaders`, `material`, `lighting` and `cull`. `design/lod-and-detail.md` and `design/materials.md` are one-page sketches. `architecture.md` and `README.md` are rewritten. Kept: decisions 0001, 0004, 0007. Left: about 170 code comments still cite retired decision numbers. |
+| 0.4 | Cut tests | **Done for now.** Deleted the three allocation-equality tests (`gpu`, `graph`, `render-core`); the explorer's capture report now gives heap allocations per quiet frame. Deleted the `precision` CPU benchmark. Kept two benchmarks because open questions read them: `gpu` (table rebuild cost, 4.8) and `conformance` (per-vertex position cost, 4.1). No mutation-check gate existed as a file, so there was nothing to delete; it is a rule in the philosophy. **Still to delete when the path tracer lands (4.6):** the GPU-against-Rust-twin tests in `tools/conformance` and `crates/shaders/tests`, with the twins. |
+| 0.5 | Slice plan | **Done.** [plans/snow-panorama.md](plans/snow-panorama.md) is rewritten against §4 and §5. |
+| 0.6 | A check that runs | **Done.** On 2026-12-11 the second review's final `./check.sh` run passed layering and both captures, with 342 tests passed and 20 ignored. The gate checks only GPU median time at the summit. It passed with a 75.82 ms worst GPU frame and a terrain quality warning. See R1–R2. No CI service runs it. |
 
-## 6. Lab questions still open
+## 4. Core parts
 
-These are re-scoped from draft 2's experiments E1–E4.
+The design, with its reasons, is in [foundations.md](foundations.md). This table says what each part fixes and when it is built. Ids in "Fixes" are from §7.
 
-| Question | Status |
+| # | Part | Design | Fixes | First built in | Done when |
+|---|---|---|---|---|---|
+| 4.1 | One GPU scene: geometry kinds, vertex storage, instances, culling | F§3 | A1, C1, P1, E3, X11, X12, D22 | Slice 1 step 4 | Terrain and meshes both draw through it; no feature has its own instance buffer |
+| 4.2 | Terrain in GPU pages; one streaming policy | F§4 | T1–T4, D11, X13, G11 (format) | Slice 1 step 4 | Smooth shaded terrain with no pops or seams on the camera path; streaming frames stay inside the frame budget |
+| 4.3 | Visibility buffer, resolve, surface buffer | F§2 | A7, E1, D2, D3 (room), X20 | Slice 1 step 5 | Terrain and the fixture meshes shade through the resolve, at or below the forward path's measured cost |
+| 4.4 | Temporal core and upscaling | F§7 | A6, X17 | Slice 1 step 6 | No shimmer on ridgelines on the camera path; frame time below the pre-step figure |
+| 4.5 | One tracing interface | F§5 | S5, G2, G6, L2 | Slice 1 step 7 (heightfield); ray query when its lab result allows | Ridge shadows and valley sky occlusion at any distance |
+| 4.6 | Path tracer on the shared code | F§5, F§11 | S2, S3, S4, X14 | Slice 1 step 8 | Its image of the same view sits beside the real-time one in the capture report, with their difference; twin tests deleted |
+| 4.7 | Light and air as frame inputs | F§6 | S6, A2, L1–L4, G1–G4, X9, X16 | Each row in the slice that first needs it (§5) | Each is in its slice, inside its budget |
+| 4.8 | Shading models, material storage, response entry points | F§8 | E1, M1–M4, X10, X15 | Slice 1 step 9 | Snow and rock are terrain-model materials; a plain material costs measurably less than a coated one |
+| 4.9 | Registries, bind groups by lifetime, passes ordered by data, pipelines ahead of time | F§9, F§16 | A2–A4, E4, E5, O6, X1, X5–X7, X18 | Slice 1 steps 4, 5 and 12 | Sky, transparent and overlay passes merge; zero pipelines created after warm-up |
+| 4.10 | Evidence tooling | F§11 | D10, D12, D13, D19, X2, X8, O2, O8 | Slice 1 steps 1 and 12 | Per-pass times and streaming measures are in every capture report; each capture is scored against the slice's list of what makes its photograph read as real |
+| 4.11 | Assets and formats | F§3, F§4 | E3, M2, X19, D20, G13 | Slice 2 | A cooked glTF scene draws through clusters |
+| 4.12 | What a game touches | F§12, F§16 | D1, D4–D9, D14, D18, X3 | Game prototype | The game developer's first scene runs |
+
+## 5. Slices
+
+Order is a recommendation. Every photograph in `reference-images/` belongs to a slice. A slice builds a scene of that kind; the place, viewpoint and composition are ours to choose.
+
+| # | Slice (photographs) | Core parts first needed (§4) | New features |
+|---|---|---|---|
+| 1 | **Snow panorama** (`snow-covered-alpine-ridge-panorama`) | 4.1 to 4.6, 4.8 to 4.10; from 4.7: sun, sky, far shadows, ambient occlusion | Wide-area elevation and snow data; auto-exposure, bloom, display transform |
+| 2 | **Forest ridges** (`autumn-forest-ridges-at-sunset`, `misty-autumn-ridges-under-orange-sky`) | 4.11 assets and clusters; from 4.7: volumetrics, cached shadows; the indirect-light bake-off | Forest aggregate, impostors, trees with wind; cached foliage shadows; height fog; first cloud layer |
+| 3 | **Valley light** (`sunbeams-over-green-mountain-valley`, `gravel-trail-through-ridgeline-meadow`) | From 4.7: clouds, shafts | Cloud shell and cloud shadows; light shafts; road mask; grass; aperture spikes in bloom |
+| 4 | **Meadow and cliffs** (`alpine-wildflower-meadow-and-snowy-peak`, `sunlit-alpine-cliffs-and-wildflowers`) | 4.2 cliff tiles | GPU-generated ground cover and flowers; cliff skin tiles; depth of field |
+| 5 | **Water** (`clear-mountain-lake-with-rocky-shallows`, `reflective-alpine-pool-beneath-cloudy-peaks`, `alpine-waterfall-and-wildflower-stream`, `forested-coastal-cliffs-and-village`, `dynamic-fog-rising-over-rocky-water`) | 4.5 reflections; transparent pass (4.3); from 4.7: volumetrics | Lakes, streams and ocean as one water system; caustics; waterfall; marched mist; transparency; village content |
+| 6 | **Forest interior** (`forest-sunbeams-and-fern-understory`, `forest-floor-mushrooms-and-moss`) | 4.5 ray query; from 4.7: indirect light in full | Coloured bounce light; subsurface scattering; leaf translucency; ferns; macro detail with virtual geometry |
+| 7 | **Night street** (`wet-stone-alley-at-night`) | From 4.7: local lights | Clustered and stochastic local lights; wet film and puddles; emissives; traced reflections |
+
+**The game prototype** runs alongside. It needs slices 1 and 2, the embedding API, skinned characters driven by outside poses, and terrain queries for gameplay. Its date is set by when the game developer is ready, and its needs jump the queue when that date is known.
+
+## 6. What "done" means for a slice
+
+- **The blind test.** The capture is shown among real photographs of similar scenes to someone who has seen none of them. The slice is done when they can't reliably pick ours. Picks and explanations are recorded apart: a pick that repeats is a tell that stays open, even when nobody can say what it is (R12). The owner is the final judge.
+- The test covers a second view and sun angle that were never tuned, and clips of a slow pan and a turn at playback speed, not only the still.
+- Between owner reviews, a fresh reviewer with no knowledge of the project does the same test and must give reasons. This is a stand-in, not the test. Each reason it gives goes on the slice's list.
+- The slice file lists what makes its photograph read as real, element by element. Every capture is scored against that list, and the log names the largest thing that still gives ours away.
+- The scene is not a copy: the place, viewpoint and light are ours. A pixel difference against the photograph means nothing. Where an element can be measured in both images (how contrast falls with distance, shadowed snow against sunlit snow, how much detail there is at each scale), it is measured.
+- The same view is compared against the path tracer (4.6), pixel against pixel, with a perceptual difference measure.
+- 1920×1080 output at 40 fps or better on the M3 Max, with p50, p99 and worst frame recorded along a camera path.
+- The camera path shows no popping, shimmer or missing data.
+- No pipeline is created after warm-up. Memory stays inside its budgets. Streaming frames stay inside the frame budget.
+- The capture records the quality settings and the internal render size.
+- The status in §7 is updated the same day.
+
+## 7. Register: every known problem and where it is handled
+
+Status: **open** (not started), **active**, **done**, **deferred** (with the reason). "Handled by" names a core part in §4, a slice in §5, or a step of [slice 1](plans/snow-panorama.md). Four audits on 2026-12-11 compared the deleted plans, design documents, retired decisions, research notes and the original review against this register; everything they found missing is now a row below or a line in a sketch.
+
+### From the 2026-12-11 review
+
+| Id | Problem | Handled by | Status |
+|---|---|---|---|
+| S1 | "Freeze" and "zero retrofits" language; contracts fixed before use | Philosophy §3, §10; `CLAUDE.md` | done |
+| S2 | No real ground truth; tests compare a shader with its own twin | 4.6 | open |
+| S3 | About 3,500 lines of hand-kept Rust twins | 4.6 | open |
+| S4 | Bevy used as the quality yardstick | 4.6 | open |
+| S5 | Ray tracing treated as an extra; absent from the GPU wrapper | 4.5, 4.9 | active: measured working on the M3 in `lab/rayquery-spike` (F§13); not yet in the `gpu` wrapper |
+| S6 | Lighting architecture undecided | 4.7; [sketch](design/lighting-and-media.md) | open |
+| A1 | No global GPU scene | 4.1 | open |
+| A2 | Bind groups split by owning crate; lighting's group becoming a catch-all | 4.9 | open |
+| A3 | GPU-written textures barred from the bindless table; any texture change rebuilds the whole table | 4.2 keeps streamed and generated data in page pools. The rebuild cost for asset textures is a lab question (§9) | open |
+| A4 | Graph runs in declaration order inside closed phases | 4.9 | open |
+| A5 | Many views multiply every pass and every full-size target; view set-up scans are quadratic in views | With the first many-view user | deferred: the game is the driver. Targets declared per pass (F§2) keep room |
+| A6 | "Stable without history" rule blocks modern techniques | 4.4; philosophy §4 | open |
+| A7 | No surface buffer for screen-space passes | 4.3 | open |
+| T1 | Terrain is CPU-built 40-byte vertices, one draw per patch, outside culling | 4.1, 4.2 | active: culling and multi-draw are done; vertices are still built on the CPU |
+| T2 | Terrain normals from screen derivatives (faceted) | 4.2 | open |
+| T3 | No morphing, horizon culling or terrain material. Shadows replay the camera's cut. | 4.2, 4.3, 4.8 | active. Terrain writes camera and body motion. Changes to the surface itself need R3. |
+| T4 | Terrain path cannot host GPU refinement | 4.2 | open |
+| E1 | One uber-shader; view-only terms recomputed per light; no depth-first pass | 4.3, 4.8 | open |
+| E2 | Cost of sky and aerial perspective | 4.7 | active. The composite reads tables. The full-screen copy remains. |
+| E3 | Fat vertex, instance, material and light records | 4.1, 4.11 | open |
+| E4 | GPU wrapper lacks compressed formats, stencil, depth bias | 4.9, by first use | open |
+| E5 | No pipeline prewarm; creation is synchronous | 4.9 | open |
+| P1 | 64-bit position maths per vertex in every pass | 4.1 | open |
+| C1 | Culling tests every item against every view, loose spheres, no mesh level of detail | 4.1 | active. Hi-Z and the two-phase culler have GPU tests. Explorer does not use occlusion. See R8. |
+| L1 | Directional lights only; no spot or area lights | 4.7; slice 7 | open |
+| L2 | Shadows end at 1 km | 4.5 | open |
+| L3 | No ambient occlusion | 4.7; slice 1 step 6 | open |
+| L4 | Ambient light not connected to the sky | 4.7; slice 1 step 11 | active: an atmosphere environment's diffuse and specular both read the per-frame sky SH. There is no prefiltered sky probe, and the SH has no sun disc |
+| M1 | Subsurface, transmission and environment layers unreachable from material parameters | 4.8 | open |
+| M2 | Four texture slots, one UV set, no occlusion or height input, arbitrary tangent frame | 4.8, 4.11 | open |
+| M3 | No alpha test | 4.3, 4.11; slice 2 | open |
+| M4 | Custom shading models and registration not built | 4.8 | open |
+| O1 | Metal on one machine only; Windows and other GPUs untested | When a second machine runs `./check.sh` | open |
+| O2 | No CI | 4.10 | active: `./check.sh` exists; no service runs it |
+| O3 | No fallback for hardware without bindless | | deferred: no user needs it |
+| O4 | Recording is single-threaded | F§10 | deferred: recording is 0.4 to 0.5 ms settled (measured 2026-12-11) |
+| O5 | Several sessions editing under different rules; uncommitted work | 0.1, 0.2; `CLAUDE.md` | active: shared rules exist; the checkpoint commit is the owner's |
+| O6 | Texture streaming would rebuild the table every frame | 4.9; lab in §9 | open |
+| O7 | Stale and contradictory documents and comments | 0.3 | active: documents cut and rewritten; about 170 code comments still cite retired decision numbers, and `mesh/lib.rs` and `lighting/lib.rs` headers are stale |
+| O8 | About 385 heap allocations per settled frame (measured twice, 2026-12-11); sources unknown | 4.10; slice 1 step 3 | open |
+| O9 | Streaming frames cost many times a settled frame: 64 ms worst CPU, 82 ms worst GPU (measured 2026-12-11) | 4.2; slice 1 steps 3 and 4 | open |
+| O10 | About 39% of calling-thread samples are hashing tile keys; terrain preparation is 70% of the thread (measured 2026-12-11) | Slice 1 step 3 | open |
+
+### Found by the 2026-12-11 audits: frame and product surface
+
+| Id | Item | Handled by | Status |
+|---|---|---|---|
+| D1 | The game's interface needs a place to draw: after the display transform, inside the view's viewport | 4.12; F§2 overlay pass | open |
+| D2 | Debug views and toggles (level of detail, residency, overdraw, light count, forced level, material override, single feature off) | 4.3; slice 1 step 5 | open |
+| D3 | Decals as material changes before lighting, on terrain and meshes, with per-tile lists | F§2; slice 5, sooner if the game needs them | open |
+| D4 | Transparency: sorted per instance, a bounded order-independent upgrade, no depth or motion writes, a copy of opaque colour for refraction | F§2; slice 5; [sketch](design/water.md) | open |
+| D5 | Picking and identity values for tools | 4.12 | open |
+| D6 | Host lifecycle: resize, suspend and resume, display and HDR change | 4.12 | open |
+| D7 | Quality settings changed at run time without a hitch; a cap and a start-up report on shader variants | F§8, F§9; with the first second preset (slice 2) | open |
+| D8 | Only a perspective projection exists | 4.12; with the first view that needs another | open |
+| D9 | Device loss is reported, and recovery drops all GPU state; never tested mid-flight | 4.12 | open |
+| D10 | Failure checks: budgets cut to half and a quarter, delayed and failed page requests in a cold flight, forced device loss, a run with panics set to abort, two renderers in one process, no threads started | 4.10; first two in slice 1 step 12, the rest with the game prototype | open |
+| D11 | One streaming policy and its measures: priority, hysteresis, prediction, request-to-resident time, time to full detail after a jump, eviction churn, triangles at the coarsest level | 4.2; F§4 | open |
+| D12 | Hitch measures: cold and warm 99th percentile, time to first usable image; input-to-present latency and frame pacing | 4.10; latency with the game prototype (needs a windowed path) | open |
+| D13 | The frame report doesn't say what was degraded or why | 4.10; slice 1 step 12 | open |
+| D14 | Animation beyond skinning: morph targets, attachments, far crowds, a host-writable pose buffer, tick rate by on-screen size | 4.12 | open |
+| D15 | Provider rules: regenerate instead of store, only edits persist, placeholder detail is labelled | [sketch](design/terrain-and-content.md); slice 2 | open |
+| D16 | Iteration time as a budget: shader reload without restart, provider reload, cook time; a hook for an outside profiler | Shader reload in slice 1 step 5; cook time measured in step 10; profiler hook with the game prototype | open |
+| D17 | Third-party notices must ship with games; each port adds its notice. The erosion filter in the research notes is MPL-2.0: reimplement it, don't port it | `THIRD_PARTY.md`, in the same change as the port | active |
+| D18 | Documented public interface, examples, clear errors; stability labels and versioning | 4.12 for the first three; versioning at first publication | deferred: unpublished |
+| D19 | Perceptual difference measure (FLIP) for comparing a capture with the path tracer's image of the same view, where a pixel comparison is fair. Against a photograph the comparison is by element and by blind test (§6). Adapter and driver recorded with each capture | 4.10; slice 1 steps 1 and 8 | open |
+| D20 | Import fixtures (glTF sample assets and validator) and reference data sets | 4.11 | open |
+| D21 | Terrain-to-object blending; persistent tracks in snow, sand and mud; a wind interaction field | Slice 4 for blending and wind; tracks with the game prototype | open |
+| D22 | Shader record layouts are hand-kept copies checked by total size only | 4.1; F§3 | open |
+| D23 | Move capture bookkeeping and terrain validation out of Explorer's `main.rs` | 4.10, slice 1 step 1 | done in `apps/explorer/src/capture.rs`. Timing issues tracked in R2. |
+| D24 | Cooking is single-threaded and split across Python and Rust with outside tools; the cook report should show which regions must load together | Slice 1 step 10 | open |
+| D25 | At most four atmospheres and one per view; sky is three-colour, not spectral | | deferred: no photograph has two atmospheres or needs spectral output |
+| D26 | wgpu upgrades go through `gpu` first, pinned version | Rule in [architecture.md](architecture.md) | done |
+| D27 | GPU generation must be time-sliced inside the frame: there is one queue and no async compute | F§2 generate pass; slice 1 step 4 | open |
+| D28 | Cube-to-sphere mapping not chosen | Lab (§9) | open |
+| D29 | OpenPBR example materials, and the lookup tables the shaders use, as a regression set against the path tracer | 4.6, 4.8; slice 2 | open |
+| D30 | Draw the old representation until a replacement's pipeline is ready; record pipeline misses and skipped refinements apart | 4.9, 4.10 | open |
+| D31 | Game queries must match the finest terrain level whatever is drawn; water height needs the inverse of wave displacement; wind and wave noise need a CPU copy for gameplay (a twin with a real user) | 4.12; [sketch](design/water.md) | open |
+| D32 | "Cost follows change and visibility, not scene size" has never been measured: a million idle instances in a settled frame | 4.1; measured when the scene lands (slice 1 step 4) | open |
+| D33 | The working colour space is assumed, not defined in one place; the default display transform is a neutral product-colour curve, not a camera response; nothing checks that a colour map is in an sRGB format | F§15; F§8; slice 1 step 11 | open |
+| D34 | The explorer's fixtures bypass `mesh` and `material`, so those crates have only tests as users; there is no texture or mesh import | 4.1, 4.11; slice 1 step 5 for fixtures, slice 2 for import | open |
+
+### Found by the 2026-12-11 audits: GPU layer and efficiency
+
+| Id | Item | Handled by | Status |
+|---|---|---|---|
+| X1 | Every buffer and texture creation blocks twice on an error check; shader creation blocks on compile messages | 4.9; slice 1 step 4 | open |
+| X2 | Per-pass GPU times need one submission per pass on Metal; wgpu's pass timestamps there are untrustworthy | 4.10; lab (§9) | active: `--pass-times` in the explorer uses the one-submission mode |
+| X3 | Readback is blocking only | 4.12 (queries) | open |
+| X4 | Four fixed blend modes; no dual-source blending, no separate alpha factors, colour write mask always on | 4.9; slice 5 | open |
+| X5 | Not in the wrapper: occlusion queries, variable-rate shading, sparse textures, dynamic offsets, more present modes; `set_pipeline` rebinds group 0 every call | Rebinding in slice 1 step 4; the rest by first use | deferred: no user yet |
+| X6 | When a pool grows, every binding set that names it must be rebuilt by its owner | 4.9 | open |
+| X7 | Graph: reuse only on an exact descriptor match, textures created with every declared usage, no per-mip lifetimes, the whole frame structure hashed each frame, linear scans | 4.9; slice 1 step 5 | open |
+| X8 | Some allocations are missing from the memory report | 4.10; slice 1 step 12 | open |
+| X9 | Shadows: every cascade redrawn every frame, a 64 MiB atlas, no contact shadows, no soft-shadow widening, back-face casters | 4.7; cached and virtual shadow maps in slice 2, contact shadows in slice 4 | open |
+| X10 | Shader waste: the same fit evaluated twice, the whole surface struct copied per light, two `asin` per pixel for sun transmittance, repeated normalisation | 4.8; slice 1 step 9, judged by per-pass time | open |
+| X11 | Culling internals: no small-instance test, 176-byte records loaded per item and view, empty batches take a draw, draw order varies by frame | 4.1 | open |
+| X12 | The mesh vertex arena is first-fit and never merges free blocks | 4.1 (one vertex pool) | open |
+| X13 | Terrain CPU: hash sets and heaps in selection, a linear eviction scan, a report that walks every page, stitching as a fixed-point loop over hash sets | Slice 1 step 3, then 4.2 | open |
+| X14 | Known errors in the layer maths: about 26% energy lost at zero specular weight, anisotropic compensation off by up to 5% over and a third under, thin film treats RGB as XYZ, transmission reflects nothing, one function duplicated between two shader files | 4.6 shows them, 4.8 fixes them; transmission in slice 5 | open |
+| X15 | Snow: indirect light ignores the snow layer's surface reflection; no grain size, forward scattering or surface normals of its own | Slice 1 step 9 | open |
+| X16 | Sky capture and cube bakes are not spread over frames; no specular sky probe | 4.7; slice 1 step 11 | open |
+| X17 | Histories must be rescaled when exposure changes; culling planes must widen under jitter | 4.4; F§7, F§3 | open |
+| X18 | Shader composition costs 10 to 40 ms on the calling thread and is cached only in memory | 4.9; slice 1 step 12 | open |
+| X19 | Fifteen vertex formats; quantised vertices need more | 4.9, 4.11 | open |
+| X20 | The explorer's fixture scene uses its own feature and shader, apart from the mesh path | 4.3; slice 1 step 5 | open |
+| X21 | The frame waits on the GPU by blocking; locks on hot paths in handle checks and memory accounting | Slice 1 step 3, if the profile shows them | open |
+| X22 | Multisample anti-aliasing | F§2 | done: rejected; edges rely on temporal resolve |
+| X23 | A second GPU queue and async compute | | deferred: wgpu has one queue; generation is time-sliced (D27) |
+| X24 | No colour grading or sharpening | Slice 1 step 11 | open |
+| X25 | Parallax-offset surfaces need a forward-only raster class | | deferred: no slice needs it |
+| X26 | The M3 has no draw-count indirect call (confirmed 2026-12-11) | F§3 draw lists | open |
+| X28 | Ray query through wgpu 31: an intermittent image where every ray misses with no error; no in-place update of a bottom-level structure; float positions only | F§5: detect and fall back; deforming geometry stays out of the traced set; report upstream | open |
+| X29 | Only 29 buffers per shader stage on the M3, acceleration structures included | F§9: scene tables share a few large buffers | open |
+| X27 | The deterministic culling mode (serial compaction, terrain refuses it) | 4.1 | open: removed with the culling rewrite; reproducible captures (F§7) replace it |
+
+### Second review, 2026-12-11
+
+These are open findings and proposed acceptance checks. The [summit log](plans/snow-panorama.md#capture-log) records the runs. R1–R3 have reproductions. The rest are design or source findings.
+
+**Recommended order within slice 1**
+
+1. Put the return turn and frame-indexed timings into Explorer first (R1–R3). Measure the page design against that replay at the three mesh budgets before tuning steady-state selection.
+2. Bring a small patch of step 9 forward to the first terrain pages. Use a wind-loaded lip above exposed rock. Have the same snow depth affect the silhouette, normals, coverage and cast shadow. At 1080p and 50° vertical field of view, a 2 m span parallel to the image plane at 100 m covers about 23 pixels. Source elevation alone cannot supply the foreground. Review it in grazing light through a level change.
+3. Use that patch and a coated mesh together to choose the opaque path. Benchmark the whole lit frame with motion, shadows, indirect inputs and history enabled as they land. Keep the common surface evaluation usable from either forward or visibility shading. Require a win in the 25 ms frame at comparable quality before retiring a working path.
+4. Check an untuned second view, sun angle and playback sequence before expanding the data footprint or moving on to forest. Keep separate scores for transport error against the reference integrator and missing physical detail against photographs.
+
+| Id | Risk | What would close it |
+|---|---|---|
+| R1 | The selector needs all four siblings to descend. The mesh cache can evict a sibling outside the view and break the path to visible descendants. Even a stationary camera can keep uploading indefinitely under pressure. | Steps 1, 3 and 4. Reserve the complete replacement and its fallback before changing the cut. Decline unaffordable splits. Replay the return turn at 24, 12 and 6 MiB. Check every frame for lost ridge coverage, record worst recovery time and require uploads to stop at rest at a reported quality level. |
+| R2 | Profiling labels the last submission as the whole frame. Grouping by name counts four shadow cascades once in the sum. Normal capture keeps only the newest completed sample and can miss frames. | Step 1. Drain timings by frame and pass instance. Report sample coverage, separate diagnostic submissions from normal frames and reject incomplete budget runs. Keep the worst frame and its neighbours. |
+| R3 | Graph history can report valid after a pass disappears for a frame. A stationary camera also produces zero terrain motion when a page replaces its parent. | Steps 4–6. Track the last successful writer and view. Test enabled → absent → enabled. Reject history locally on changed coverage, disocclusion or invalid projection. Use a static-camera page swap and slow pan. Give moving water its own temporal signal in slice 5. |
+| R4 | Cooked geometric error ends at zero on leaf tiles, regardless of source spacing. It excludes stitch changes and future displacement. One pixel score cannot tell which material, caster or geometry page improves the picture most. | Steps 2–4. Measure silhouette error, normal and coverage changes against a denser cut at fixed output size. Track source limits separately. Compare marginal image improvement per byte and ms across competing requests. Include off-camera casters. |
+| R5 | The elevation catalog loads all metadata before the roots. Rosengarten already has 138,802 entries in 24,750,360 bytes of JSON and 34,699 separate detail pages. A payload budget misses this cost. | Before the wide cook, measure first usable frame including open, peak host bytes and reads on a representative region. Compare indexed packs with a resident coarse directory and paged subtree metadata. |
+| R6 | The proposed resolve keeps the full material only for direct light. Later indirect and reflection passes have no coat normal, anisotropy frame or snow interface in the surface buffer. Mesh shading also passes the interpolated normal as the geometric normal. | Steps 2, 5 and 9. Test mapped rock, snow and a coated mesh under a moving bright sky. Preserve the face normal separately. Compare fused lighting, compact per-lobe data and selective material re-evaluation. Include all downstream traffic and compare equal images with forward. |
+| R7 | A shared evaluator can reproduce the same wrong BRDF in both images. A triangle ID cannot convey partial canopy transmission, a screen trace leaving the view, or the texture footprint at a secondary hit. | Steps 5, 7 and 8. Separate closest hit, visibility and transmittance. Carry footprint and confidence. Share surface inputs, give the reference integrator independent light sampling and transport, and keep independent energy, analytic and convergence checks before deleting equivalent tests. |
+| R8 | The Hi-Z sphere bound uses the centre gradient as an exact perspective extremum. At unit focal length a centred sphere of radius 3 at depth 5 gives 0.6 instead of 0.75. The test repeats the formula. No dropped pixel demonstrated. | Before enabling occlusion, use conservative tangent bounds or decline the test. Compare rendered IDs with culling disabled across grazing occluders, odd sizes, jitter and rapid turns. |
+| R9 | A global frame-input group can recreate today's coupling. Sky bakes declare all lighting reads, including the environment they help produce. Atmospheric SH uses the first view sharing a slot. | Steps 4–5. Derive each pass's bindings and graph reads from the same typed subset. Distinguish shared atmosphere parameters from view-dependent lighting. Reverse the order of two cameras at different heights and require unchanged lighting for each. |
+| R10 | The horizon sketch samples 16 directions, 22.5° apart. A narrow peak can fall between directions or a broad maximum can close a pass. A single sun angle hides this. | Step 7. Move the sun across a narrow saddle and across the last cascade. Compare the shadow edge against direct heightfield traces. Use the cache for broad sky visibility and refine ambiguous sun rays. |
+| R11 | The water sketch refracts colour that already includes air to the bed. That segment should pass through water. A camera ray's bed point also need not be the refracted ray's hit. | Before fixing the media outputs, distinguish surface radiance from path transmittance and in-scattering. In slice 5 compare shallow pebbles at grazing angles in clear air and fog against the reference. Check air is applied once to the water surface. |
+| R12 | A panorama can pass the still test while the first turn fails. Picking the render consistently without being able to explain why currently counts as a pass. | Step 1 onward. Keep a second, untuned view and light, a slow pan and a turn. Review clips at playback speed and stills at output size. Record blinded picks separately from explanations. A repeatable tell stays open. |
+
+**Where the foundation design takes these up:** R1, R4, R5 in F§4. R2, R12 in F§9 and F§11. R3 in F§7. R6 in F§2 and F§8. R7 in F§5. R8 in F§3. R9 in F§6 and F§9. R10 in F§5. R11 in F§2 and F§6. The recommended order is taken into the [slice plan](plans/snow-panorama.md#steps).
+
+### From the earlier gap audits (G1–G16)
+
+The techniques, sizes, rejected alternatives and gates for these are in the sketches.
+
+| Id | Gap | Handled by | Status |
+|---|---|---|---|
+| G1 | Global illumination; coloured bounce under a canopy | 4.7; [sketch](design/lighting-and-media.md); method chosen at the end of slice 2, needed in full by slice 6 | open |
+| G2 | Distant terrain shadows and sky visibility | 4.5; slice 1 step 7; [sketch](design/lighting-and-media.md) | open |
+| G3 | Volumetrics: moving, self-shadowed fog; shafts shaped by the canopy | 4.7; slices 2, 3, 5; [sketch](design/lighting-and-media.md) | open |
+| G4 | Clouds, cloud shadows, light under cloud | Slices 2, 3; [sketch](design/lighting-and-media.md) | open |
+| G5 | Lakes, rivers, shallows, coast, waterfall | Slice 5; [sketch](design/water.md) | open |
+| G6 | Reflections of scenery outside the view | 4.5; slice 5; [sketch](design/water.md) | open |
+| G7 | Caustics on the lake bed | Slice 5; [sketch](design/water.md) | open |
+| G8 | Depth of field | Slice 4, admitted only after its cost is measured; [sketch](design/post.md) | open |
+| G9 | Sun stars and lamp spikes | Slice 3; [sketch](design/post.md) | open |
+| G10 | Long-exposure water | Slice 5; [sketch](design/water.md). General motion blur is deferred: no photograph needs it | open |
+| G11 | Cliffs and overhangs beyond a heightfield | 4.2 tile record; slice 4; [sketch](design/terrain-and-content.md). Voxels and caves deferred: no photograph needs them | open |
+| G12 | Vegetation beyond trees | Slices 3, 4, 6; [sketch](design/lod-and-detail.md) | open |
+| G13 | Who makes the content; the asset list per photograph | 4.11; a content track beside the renderer from slice 2; [sketch](design/terrain-and-content.md) | open |
+| G14 | "In the plan" was not "in the first milestone" | §5: a feature is in exactly one slice | done |
+| G15 | Ozone and twilight; wet ground and environment layers; roads | Ozone is in the medium: done, with a twilight regression image still to add in slice 1 step 11. Roads and wet ground: [sketch](design/terrain-and-content.md), slices 3 and 7 | open |
+| G16 | No single status register | This section | done |
+
+### Carried over from the old plan
+
+| Item | Handled by | Status |
+|---|---|---|
+| Virtual geometry (cluster hierarchy, streaming, software raster) | Clusters start in slice 2 through the visibility buffer; slice 6 needs them dense | open |
+| Provider interface with stacking and GPU refiners | 4.2 builds it for terrain; generalised when a second layer uses it (slice 2) | open |
+| Content-layer aggregates ("what do I look like from far away"), with self-shadowing | Slice 2 (forest), then each layer in its slice; [sketch](design/lod-and-detail.md) | open |
+| Game queries: height, normal, material, ray casts | 4.12 | open |
+| Skinned characters from outside poses | 4.12 | open |
+| Spaces cannot be re-parented; frame set-up costs views × spaces | 4.12 | open |
+| Dynamic resolution | 4.4 | open |
+| Particles and hair | Particles in slice 5 (splash; mist belongs to volumetrics); hair with characters | open |
+| Local reflection probes | Fallback under traced reflections (4.5) | open |
+| wgpu `finish()` cost | Measured 2026-12-11: about 20% of a 2.5 ms settled calling-thread frame | done (measured); revisit after the draw count drops |
+| License, repository location | Owner's decision | open |
+
+### Deferred or dropped on purpose
+
+| Item | Why |
 |---|---|
-| E1: wgpu's CPU cost vs raw Metal | Run only if foundation measurements show CPU-bound frames. |
-| E2: shader path | **Settled** by 0001 (WGSL). |
-| E3: batched headless throughput, and zero-copy to PyTorch / MLX on the Mac | With batched views (priority 2); the batch structure itself is in F3/F6. |
-| E4: orbit-to-ground on a sphere | First light is the first half; F7–F8 finish it. |
-| New: does wgpu issue #11158 (`finish()` cost while streaming) affect us? | During F8 (streaming). |
+| Bit-exact output as a rule for every mode | Replaced by reproducible captures (F§7). Nothing in the game depends on bit-exactness |
+| WebGPU limits as the baseline; a path for hardware without bindless | No user. A limit needs a user (philosophy §4) |
+| Per-tier budgets and gates for a low-end machine | No low tier is chosen. The sketches keep the lower numbers as fallbacks |
+| Console backends | The porter's work |
+| Sensor outputs, typed identity outputs, fisheye and rolling-shutter cameras, Python, batched views, zero-copy to ML frameworks, same-frame observations | After the game prototype. The game is the design driver |
+| Spectral and non-visible bands, remote sensing, disk-averaged planet views | Same |
+| Simulator field viewer, strategy-map overlays, cutaway views, worldbuilding editor | Same. Say so if one of these should come sooner |
+| Bevy bridge and a C interface | Until a user needs one |
+| Physics, audio, input and networking crates | Not the renderer's work |
+| DLSS | Needs a Windows machine with an NVIDIA GPU to test |
+| General motion blur; HDR display output; voxels and caves; underwater camera | No photograph needs them |
+| Gaussian splats and the research watch-list | Research notes only |
 
-## 7. Risks
+## 8. Starting frame budget
 
-| Risk | Mitigation |
+1920×1080 output on the M3 Max, 25 ms on the GPU. Lines not marked "measured" are research estimates carried from the earlier proposals; each is replaced by a measurement in the slice that builds it.
+
+| Pass | Budget ms | Today, measured 2026-12-11 |
+|---|---|---|
+| Scene update, generation, culling | 1.0 | Under 0.05 |
+| Visibility pass and resolve | 6.0 | 1.8 (forward terrain, 768 draws, ramp shading) |
+| Shadows, near | 2.0 | About 0.25 (four cascades, terrain only) |
+| Far shadows and sky visibility taps | 0.3 | Not built |
+| Ambient occlusion | 1.0 | Not built |
+| Indirect light | 3.0 | Not built |
+| Sky and aerial perspective | 0.5 | 0.6 |
+| Volumetrics | 3.5 | Not built |
+| Clouds | 2.5 | Not built |
+| Water, its reflections and caustics | 3.5 | Not built |
+| Temporal resolve and upscale | 1.2 | Not built |
+| Depth of field | 1.2 | Not built |
+| Bloom with spikes, exposure, display transform | 0.8 | Tonemap under 0.01 |
+
+- The lines sum to more than 25 ms. No photograph uses every line at once; each slice's scene must fit in 25 ms with the lines it uses.
+- A scene over budget degrades its costliest line first, and the frame report says so.
+- **CPU:** under 3 ms on the calling thread and no heap allocation in a settled frame. Today: 2.1 to 2.9 ms and about 385 allocations settled; 20 ms at the 99th percentile while streaming.
+- **Streaming:** a frame that streams must fit the same 25 ms. Today the worst is 64 ms CPU and 82 ms GPU.
+
+## 9. Lab questions
+
+| Question | Needed by |
 |---|---|
-| wgpu breaks its API each quarter | Pinned version; raw wgpu use confined to `gpu`; we upgrade on our schedule. |
-| No persistent pipeline cache or async compute on Metal | Prewarming; upstream contributions; narrow `as_hal` paths (0001). |
-| Bevy shader ports are close, not drop-in | Imports and bindings need rework; budget for it in the priority-1 look work. |
-| No low-tier machine chosen yet | Low-tier budgets are estimates until we pick and test one. |
-| Below-simulator detail is placeholder until the simulator's regional generation exists | Same cross-scale risk as the simulator's own design; providers are labelled. |
-| Scope | Foundations first; features by priority; each step leaves something usable. |
+| Ray query on the M3: **answered 2026-12-11** (F§13). Still open: incoherent rays, the cause of the intermittent all-miss image | 4.5, 4.6, 4.7 |
+| Whole lit frame through a visibility buffer against forward shading, on the first snow-and-rock patch and a coated mesh, with motion, shadows, sky light and history on. Forward stays until it loses (F§2) | 4.3; before slice 1 step 5 |
+| What passes after the resolve need: light applied only in the resolve, a two-interface surface buffer, or re-evaluation (F§2, R6) | 4.3; with the row above |
+| Packed vertices read by index: cost, and whether the packed shading frame shows (F§3) | 4.1; before slice 1 step 4 |
+| Page size; pack files with paged metadata against today's layout: first usable frame, peak memory, reads (F§4, R5) | 4.2; before wide-area data is cooked |
+| Return turn at 24, 12 and 6 MiB with the transactional cut (F§4, R1) | 4.2; slice 1 steps 1 and 4 |
+| A generated `switch` over registered shading models against a hard-wired call (F§9) | 4.8; slice 1 step 5 |
+| Block compression of refiner output on the GPU (F§4) | 4.2; slice 1 step 9 |
+| Working colour space: sunset sky and green bounce in Rec.709 and ACEScg (F§15) | Slice 1 step 11 |
+| Seam cracks with patch-local vertices against the exact per-vertex path; integer heights on a grid shared by a level | 4.2; before slice 1 step 4 |
+| Cube-to-sphere mapping: the cooker's current warp (corner cells stretched about 1.4×) against the relaxed mapping | 4.2; before wide-area data is cooked |
+| Per-pass GPU times in a normal frame through a native counter path | 4.10 |
+| FSR port against MetalFX through a native path | 4.4 |
+| Probe volume against per-pixel gather against radiance cascades, on cost and on the forest scene | 4.7; end of slice 2 |
+| Ray-queried sun shadows against virtual shadow maps | 4.7; slice 2 |
+| Texture detail streaming without table rebuilds | 4.9; slice 2 |
+| 64-bit atomics for software rasterisation of very small triangles | Slice 6 |
+| What Metal's own shader cache covers across launches | 4.9 |
+| Slang to WGSL, only if WESL blocks shader classes | 4.8 |
 
-## 8. Not decided here
+## 10. Decisions that are the owner's
 
-- License.
-- Repository location.
-- Where sensor models live, beyond D6.
+1. Commit the checkpoint (0.1) and say what the other sessions should do (0.2). `CLAUDE.md` now gives every session the same rules.
+2. Go-ahead for the snow slice's download, about 8 to 10 GB. The location is chosen (the Säntis). The owner said on 2026-12-11 to settle the foundation design first, so this waits.
+3. A veto, if wanted, on moving the working colour space to ACEScg (F§15). It is the one foundation choice resting on outside evidence.
+4. Whether the best lighting may **require** hardware ray tracing on capable machines. The measurement says it works on the M3 but fails silently now and then, so the recommendation is: use it first in the path tracer, allow it in real-time effects only with a fallback, and don't require it yet.
+5. Confirm the "deferred or dropped" table at the end of §7, in particular sensors and the non-game uses.
+6. Slice order in §5.
+7. License and repository location.

@@ -624,6 +624,7 @@ dependencies = [
  "render-core",
  "serde",
  "serde_json",
+ "sky",
  "terrain",
  "winit",
 ]
@@ -1304,6 +1305,7 @@ name = "mesh"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "cull",
  "glam",
  "half",
  "image",
@@ -2036,6 +2038,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rayquery-spike"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "objc2-metal 0.3.2",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2292,6 +2304,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "sky"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "half",
+ "lighting",
+ "post",
+ "render-core",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2404,6 +2428,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "crc32fast",
+ "cull",
  "glam",
  "host",
  "image",

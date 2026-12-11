@@ -1,6 +1,6 @@
 # Realism and engine-lessons catalog
 
-Started 2026-12-10. This catalog adds new material to the existing research. It does not repeat it. Before you add an entry, check these docs first: [system.md §5](../../design/system.md#5-mistakes-other-engines-made-and-what-stops-us-repeating-them) (mistakes we avoid), [2026-12-survey.md](../2026-12-survey.md), [2026-12-frameworks.md](../2026-12-frameworks.md), and the root [`research/`](../../../research/README.md) library, where the integration tracker lives. Each entry here either brings a new source or adds a new angle to a topic those docs already cover.
+Started 2026-12-10. This catalog adds new material to the existing research. It does not repeat it. Before you add an entry, check these docs first: system.md §5 (retired) (mistakes we avoid), [2026-12-survey.md](../2026-12-survey.md), [2026-12-frameworks.md](../2026-12-frameworks.md), and the root [`research/`](../../../research/README.md) library, where the integration tracker lives. Each entry here either brings a new source or adds a new angle to a topic those docs already cover.
 
 **Primary lens:** posts on X that people called stunningly realistic or technically impressive. For each one we traced how it was done: the author's own thread, a paper, a blog, or code. We kept only approaches that apply to a wgpu-only planetary renderer.
 

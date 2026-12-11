@@ -152,13 +152,17 @@ pub struct ViewInfo {
     pub projection: Mat4,
     /// `projection · view`.
     pub view_projection: Mat4,
-    /// Maps a point in **this** frame's render space to last frame's clip space, for points at
-    /// rest in the world's root: motion vectors and reprojection of static geometry. It
-    /// includes the camera's movement (render space moves with the camera) and the root's own
-    /// rotation. Points moving with another space use that space's previous frame view
-    /// (`PrepareContext::previous_frame_view`). `None` without history (first frame, cut,
-    /// skipped frame, deterministic mode).
+    /// Last frame's raw render space → clip matrix (last frame's `view_projection`). Vertex
+    /// shaders use it with positions converted through last frame's frame views
+    /// (`PrepareContext::previous_frame_view`), which are in last frame's render space, to
+    /// produce motion vectors. `None` without history (first frame, cut, skipped frame,
+    /// deterministic mode).
     pub previous_clip_from_render: Option<Mat4>,
+    /// Maps a point in **this** frame's render space to last frame's clip space, for points at
+    /// rest in the world's root: reprojection of static geometry by screen-space passes. It
+    /// includes the camera's movement (render space moves with the camera) and the root's own
+    /// rotation. `None` under the same conditions as `previous_clip_from_render`.
+    pub reproject_clip_from_render: Option<Mat4>,
     /// The camera's position in the root space (f64; for CPU work such as cascade snapping).
     pub camera_in_root: DVec3,
     /// The view's output size in pixels: its viewport's. The projection's aspect comes from it.

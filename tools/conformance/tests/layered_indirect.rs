@@ -11,7 +11,7 @@ use conformance::*;
 use glam::Vec3;
 use shaders::compose::{Library, Link, link};
 use shaders::pbr::layered::{IndirectLobe, IndirectQuery, layered_indirect};
-use shaders::surface::{SurfaceSample, profile};
+use shaders::surface::{EnvLayer, SurfaceSample, env, profile};
 
 const CASES: usize = 4096;
 /// Relative and absolute parts of the bound: `|gpu - cpu| <= rel * |cpu| + ABS`, with `rel` the
@@ -34,6 +34,68 @@ fn unit_vec(r: &mut Rng) -> Vec3 {
             return (v / len).as_vec3();
         }
     }
+}
+
+/// Deterministic edge cases at the start of the random sweep: exact coverage endpoints and
+/// interpolation positions, then very grazing views over thin and deep snow.
+fn targeted_case(coverage: f32, n_dot_v: f32, thickness: f32) -> Case {
+    let n = Vec3::Z;
+    let t = Vec3::X;
+    let v = Vec3::new((1.0 - n_dot_v * n_dot_v).sqrt(), 0.0, n_dot_v);
+    let mut s = SurfaceSample::openpbr_default(Vec3::ZERO, n, t);
+    s.base.color = Vec3::new(0.32, 0.24, 0.16);
+    s.base.specular_roughness = 0.45;
+    s.coat.weight = 0.5;
+    s.coat.roughness = 0.3;
+    s.env0 = EnvLayer::snow(coverage, Vec3::new(0.86, 0.88, 0.9), 0.45, thickness);
+    s.env1.kind = env::NONE;
+    s.profile = profile::COAT | profile::ENV;
+    Case { s, v }
+}
+
+fn install_targeted_cases(cases: &mut [Case]) {
+    let mut k = 0;
+    for coverage in [0.0, 0.2, 0.5, 0.8, 1.0] {
+        cases[k] = targeted_case(coverage, 0.35, 0.025);
+        k += 1;
+    }
+    for (n_dot_v, thickness, coverage) in [
+        (0.03, 0.001, 0.5),
+        (0.03, 0.25, 1.0),
+        (0.08, 0.005, 0.37),
+        (0.08, 0.08, 0.83),
+        (0.2, 0.002, 1.0),
+        (0.2, 0.4, 0.5),
+        (0.9, 0.001, 1.0),
+        (0.9, 0.3, 0.5),
+    ] {
+        cases[k] = targeted_case(coverage, n_dot_v, thickness);
+        k += 1;
+    }
+
+    // Contract violations are poisoned identically on both implementations, not silently ignored.
+    for (kind, thickness) in [
+        (env::WET, 0.1f32),
+        (env::FROST, 0.1f32),
+        (env::SNOW, 0.0f32),
+    ] {
+        let mut c = targeted_case(1.0, 0.55, thickness.max(0.01));
+        c.s.env0.kind = kind;
+        c.s.env0.thickness = thickness;
+        cases[k] = c;
+        k += 1;
+    }
+    let mut invalid = targeted_case(1.0, 0.55, 0.02);
+    invalid.s.env0.coverage = 1.2;
+    cases[k] = invalid;
+    k += 1;
+    let mut infinite_depth = targeted_case(1.0, 0.55, 0.02);
+    infinite_depth.s.env0.thickness = f32::INFINITY;
+    cases[k] = infinite_depth;
+    k += 1;
+    let mut nan_roughness = targeted_case(1.0, 0.55, 0.02);
+    nan_roughness.s.env0.roughness = f32::NAN;
+    cases[k] = nan_roughness;
 }
 
 fn cases() -> Vec<Case> {
@@ -91,14 +153,29 @@ fn cases() -> Vec<Case> {
         s.thin_film.weight = w(&mut r);
         s.thin_film.thickness = u(0.1, 1.0, &mut r);
         s.thin_film.ior = u(1.1, 3.0, &mut r);
+        // Snow in thin, medium and optically deep regimes, with exact 0/1 and fractional
+        // coverage. None is common enough to keep the absence regression covered. Unsupported
+        // kinds are validation failures and deliberately never generated as conforming input.
+        for env_layer in [&mut s.env0, &mut s.env1] {
+            if r.below(4) != 0 {
+                let coverage = w(&mut r);
+                let thickness = 0.0005 * (1000f32.powf(r.unit() as f32));
+                *env_layer = EnvLayer::snow(coverage, col(&mut r), u(0.05, 1.0, &mut r), thickness);
+                env_layer.ior = u(1.1, 1.8, &mut r);
+            } else {
+                env_layer.kind = env::NONE;
+                env_layer.coverage = w(&mut r);
+            }
+        }
         s.emission = if r.below(2) == 0 { Vec3::ZERO } else { col(&mut r) * u(0.0, 50.0, &mut r) };
-        for (bit, _) in [(profile::COAT, ()), (profile::FUZZ, ()), (profile::THIN_FILM, ())] {
+        for (bit, _) in [(profile::COAT, ()), (profile::FUZZ, ()), (profile::THIN_FILM, ()), (profile::ENV, ())] {
             if r.below(2) == 0 {
                 s.profile |= bit;
             }
         }
         out.push(Case { s, v });
     }
+    install_targeted_cases(&mut out);
     out
 }
 
@@ -139,6 +216,18 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.thin_film.weight", 'f', f(s.thin_film.weight)),
         ("s.thin_film.thickness", 'f', f(s.thin_film.thickness)),
         ("s.thin_film.ior", 'f', f(s.thin_film.ior)),
+        ("s.env0.kind", 'u', f(s.env0.kind as f32)),
+        ("s.env0.coverage", 'f', f(s.env0.coverage)),
+        ("s.env0.color", 'f', v3(s.env0.color)),
+        ("s.env0.roughness", 'f', f(s.env0.roughness)),
+        ("s.env0.ior", 'f', f(s.env0.ior)),
+        ("s.env0.thickness", 'f', f(s.env0.thickness)),
+        ("s.env1.kind", 'u', f(s.env1.kind as f32)),
+        ("s.env1.coverage", 'f', f(s.env1.coverage)),
+        ("s.env1.color", 'f', v3(s.env1.color)),
+        ("s.env1.roughness", 'f', f(s.env1.roughness)),
+        ("s.env1.ior", 'f', f(s.env1.ior)),
+        ("s.env1.thickness", 'f', f(s.env1.thickness)),
         ("s.profile", 'u', f(s.profile as f32)),
     ]
 }
@@ -150,8 +239,8 @@ fn pack(c: &Case) -> Vec<f32> {
 /// Floats per output lobe: weight (3), roughness (1), dir (3).
 const LOBE: usize = 7;
 /// Lobes, in the order of `IndirectQuery`.
-const LOBES: [&str; 4] = ["diffuse", "fuzz", "specular", "coat"];
-const OUT: usize = LOBE * 4;
+const LOBES: [&str; 6] = ["diffuse", "fuzz", "specular", "coat", "env0", "env1"];
+const OUT: usize = LOBE * 6;
 
 /// The root module: unpacks a case, calls `layered_indirect`, writes `OUT` floats.
 fn root(stride: usize, layout: &[(&'static str, char, Vec<f32>)]) -> String {
@@ -214,7 +303,7 @@ fn lobe_floats(l: &IndirectLobe) -> [f32; LOBE] {
 }
 
 fn query_floats(q: &IndirectQuery) -> Vec<f32> {
-    [q.diffuse, q.fuzz, q.specular, q.coat].iter().flat_map(lobe_floats).collect()
+    [q.diffuse, q.fuzz, q.specular, q.coat, q.env0, q.env1].iter().flat_map(lobe_floats).collect()
 }
 
 #[test]
@@ -235,6 +324,33 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
     assert!(device.take_errors().is_empty());
     let gpu: &[f32] = bytemuck::cast_slice(&words);
 
+    // The first five cases differ only in coverage. Verify horizontal interpolation directly on
+    // the GPU lobes as well as through the mirror comparison below. Directions and roughness are
+    // constant across these five cases, so every output word is linear in coverage here.
+    let mut worst_coverage_ratio = 0.0f64;
+    for i in 1..4 {
+        let coverage = cases[i].s.env0.coverage;
+        for word in 0..OUT {
+            let end0 = gpu[word];
+            let end1 = gpu[4 * OUT + word];
+            let got = gpu[i * OUT + word];
+            let want = end0 * (1.0 - coverage) + end1 * coverage;
+            let scale = end0.abs().max(end1.abs()).max(1.0) as f64;
+            let err = (got - want).abs() as f64;
+            worst_coverage_ratio = worst_coverage_ratio.max(err / (2e-5 * scale + 2e-6));
+            assert!(err <= 2e-5 * scale + 2e-6, "GPU coverage interpolation case {i} word {word}: {got}, endpoints interpolate to {want}");
+        }
+    }
+
+    // Cases 13–18 are deliberate contract violations: active wet and frost, active snow of zero
+    // depth, and out-of-range coverage, infinite depth or NaN roughness. Every lobe weight must be
+    // exactly zero on GPU as on CPU.
+    for i in 13..19 {
+        for lobe in 0..6 {
+            assert!(gpu[i * OUT + lobe * LOBE..i * OUT + lobe * LOBE + 3].iter().all(|&x| x == 0.0), "contract-violation case {i} lobe {lobe} was not poisoned: {:?}", &gpu[i * OUT + lobe * LOBE..i * OUT + lobe * LOBE + 3]);
+        }
+    }
+
     // Per lobe and per kind of value (weight, roughness, dir).
     let kinds = ["weight", "roughness", "dir"];
     let kind_of = |j: usize| match j {
@@ -242,11 +358,11 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
         3 => 1,
         _ => 2,
     };
-    let mut worst_ratio = [[0.0f64; 3]; 4];
-    let mut worst_abs = [[0.0f64; 3]; 4];
-    let mut worst_at = [[0usize; 3]; 4];
+    let mut worst_ratio = [[0.0f64; 3]; 6];
+    let mut worst_abs = [[0.0f64; 3]; 6];
+    let mut worst_at = [[0usize; 3]; 6];
     let (mut film_ratio, mut plain_ratio) = (0.0f64, 0.0f64);
-    let mut nonzero = [0usize; 4];
+    let mut nonzero = [0usize; 6];
     let (mut nonfinite, mut behind, mut film_cases) = (0usize, 0usize, 0usize);
     let mut failures = Vec::new();
     for (i, c) in cases.iter().enumerate() {
@@ -286,9 +402,10 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
         }
     }
     println!("layered_indirect: backend {:?} ({}), {n} cases, {behind} viewed from behind the normal, {film_cases} with a thin film active", device.caps().adapter.backend, device.caps().adapter.name);
+    println!("GPU coverage interpolation: worst {worst_coverage_ratio:.3}x bound");
     println!("bound: |gpu - cpu| <= rel * |cpu| + {ABS:e}, rel {REL:e} (thin film active: {REL_FILM:e})");
     println!("{:<10} {:<10} {:>11} {:>11}", "lobe", "value", "max abs", "max/bound");
-    for lobe in 0..4 {
+    for lobe in 0..6 {
         for kd in 0..3 {
             println!("{:<10} {:<10} {:>11.3e} {:>11.3}", LOBES[lobe], kinds[kd], worst_abs[lobe][kd], worst_ratio[lobe][kd]);
             if worst_ratio[lobe][kd] > 1.0 {
@@ -306,7 +423,7 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
             }
         }
     }
-    println!("worst/bound: thin film active {film_ratio:.3}, otherwise {plain_ratio:.3}; cases with a non-zero weight: diffuse {}, fuzz {}, specular {}, coat {}", nonzero[0], nonzero[1], nonzero[2], nonzero[3]);
-    assert_eq!(nonfinite, 0);
+    println!("worst/bound: thin film active {film_ratio:.3}, otherwise {plain_ratio:.3}; cases with a non-zero weight: diffuse {}, fuzz {}, specular {}, coat {}, env0 {}, env1 {}", nonzero[0], nonzero[1], nonzero[2], nonzero[3], nonzero[4], nonzero[5]);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(nonfinite, 0);
 }

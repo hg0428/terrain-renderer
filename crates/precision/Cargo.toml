@@ -9,7 +9,3 @@ description = "Level 0: exact positions for the GPU (decision 0004): fixed-point
 [dependencies]
 glam.workspace = true
 bytemuck.workspace = true
-
-[[bench]]
-name = "costs"
-harness = false

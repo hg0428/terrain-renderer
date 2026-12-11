@@ -1,7 +1,7 @@
 # 0007 — Time and seeds: f64 time that never reaches a shader, two kinds of seed, one frozen hash
 
-- **Status:** accepted (2026-12-10). Foundation F5 ([plan §4.1](../plan.md#41-foundations-first-in-order)).
-- **Implements:** core-model rule 7 ("explicit time and seeds") and [core-model §10](../design/core-model.md#10-determinism).
+- **Status:** accepted (2026-12-10). Built in `crates/determinism`. One part changed with the 2026-12-11 reset: reproducible output no longer bans temporal history ([foundations §7](../foundations.md#7-temporal-core)).
+- **Implements:** the rule that time and seeds are explicit inputs to every frame.
 - **Code:** `crates/determinism` (level 0); GPU checks in `tools/conformance`.
 
 ## Context
@@ -12,7 +12,7 @@ Two things are cheap to decide now and expensive to retrofit:
    once a game has run for a while. The f32 spacing is 1 ms at 2.3 hours, 7.8 ms at 18 hours and
    0.06 s at 11.6 days. Waves, wind and flicker then step instead of moving. This is the same
    problem as positions (0004), only along the time axis.
-2. **Seeds.** Procedural detail is regenerated rather than stored (core-model §8). A tile evicted
+2. **Seeds.** Procedural detail is regenerated rather than stored . A tile evicted
    today and regenerated next week, or after a save and reload, or on another GPU, must come back
    bit for bit. So the hash that turns (world, tile, level) into a seed is a stored format, and
    changing it changes every saved world. Per-frame randomness (TAA jitter, stochastic effects)
@@ -49,7 +49,7 @@ Two things are cheap to decide now and expensive to retrofit:
 - **Temporal sequences** (TAA jitter, temporal sample patterns) need consecutive indices, not
   hashes. They use the view's **temporal index**. The renderer counts it per `ViewId`, starting
   at 0 when the view is created and again after a history reset. The same sequence of `render`
-  calls gives the same indices. Deterministic mode turns jitter off (core-model §10).
+  calls gives the same indices. Deterministic mode turns jitter off today; the plan replaces that with fixed seeds and accumulated frames.
 - **Domains are tagged.** Each use derives with its own 32-bit tag, a hash of a fixed name such
   as `"terrain.height"`, so two uses never share a stream by accident.
 

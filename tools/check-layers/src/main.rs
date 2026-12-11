@@ -1,10 +1,10 @@
 //! Fails (exit 1) when the workspace breaks the layering rules:
 //!
-//! 1. A crate depends only on crates at its own level or below (architecture §4, rule 1).
+//! 1. A crate depends only on crates at its own level or below (architecture §2).
 //!    Crates beside the levels (lab, tools, integrations) may depend on any level; nothing in the
 //!    levels may depend on them.
-//! 2. Level 0 crates have no GPU dependency, except `shaders` (architecture §4, rule 2).
-//! 3. Only `gpu` reaches wgpu (decision 0002), directly or through any third-party crate. A
+//! 2. Level 0 crates have no GPU dependency, except `shaders` (architecture §2).
+//! 3. Only `gpu` reaches wgpu (crates/gpu/README.md), directly or through any third-party crate. A
 //!    dependency on `gpu` is the sanctioned path and is not followed further. This covers the lab
 //!    too, with the exceptions listed in `WGPU_EXCEPTIONS`.
 //! 4. Only host integrations (`integrations/`) and the `WGPU_EXCEPTIONS` may enable `gpu`'s
@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode};
 
 use serde_json::Value;
 
-/// Levels of the crates under `crates/` (architecture §4). Planned crates are listed so the
+/// Levels of the crates under `crates/` (architecture §2). Planned crates are listed so the
 /// table only needs to change when the architecture does.
 const LEVELS: &[(&str, u32)] = &[
     ("host", 0),
@@ -41,7 +41,7 @@ const LEVELS: &[(&str, u32)] = &[
     ("mesh", 4),
     ("terrain", 4),
     ("layers", 4),
-    ("atmosphere", 4),
+    ("sky", 4),
     ("clouds", 4),
     ("ocean", 4),
     ("voxel", 4),
@@ -64,6 +64,7 @@ const WGPU_EXCEPTIONS: &[(&str, &str)] = &[
     ("gpu", "the seam itself"),
     ("bindless-spike", "a spike that measures wgpu binding arrays directly (lab/bindless-spike)"),
     ("timing-spike", "a spike that tests wgpu timestamp queries against calibrated Metal clocks (lab/timing-spike)"),
+    ("rayquery-spike", "a spike that measures wgpu ray queries and adapter limits directly (lab/rayquery-spike)"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,17 +144,17 @@ fn check(g: &Graph) -> Vec<String> {
         let wgpu: Vec<&str> = reached.iter().map(|r| g.names[r].as_str()).filter(|n| WGPU_FAMILY.contains(n)).collect();
         let allowed = WGPU_EXCEPTIONS.iter().any(|(n, _)| n == name);
         if !wgpu.is_empty() && !allowed {
-            out.insert(format!("{name} reaches {} without going through gpu (decision 0002)", wgpu.join(", ")));
+            out.insert(format!("{name} reaches {} without going through gpu (see crates/gpu/README.md)", wgpu.join(", ")));
         }
         // Rule 4.
         let integration = g.members[name].starts_with("integrations/");
         if g.interop.contains(name) && !integration && !allowed {
-            out.insert(format!("{name} enables gpu's interop feature, which exposes wgpu; only integrations/ crates may (decision 0002)"));
+            out.insert(format!("{name} enables gpu's interop feature, which exposes wgpu; only integrations/ crates may (see crates/gpu/README.md)"));
         }
         if here == Place::Level(0) && !LEVEL0_GPU_ALLOWED.contains(&name.as_str()) {
             let gpu_dep = reached.iter().any(|r| member_by_id.get(r.as_str()) == Some(&"gpu"));
             if gpu_dep || !wgpu.is_empty() {
-                out.insert(format!("{name} is level 0 and depends on the GPU (architecture §4, rule 2)"));
+                out.insert(format!("{name} is level 0 and depends on the GPU (architecture §2)"));
             }
         }
     }
@@ -299,7 +300,7 @@ mod tests {
     #[test]
     fn wgpu_through_a_third_party_crate_is_caught() {
         let g = graph(&[("gpu", "crates/gpu"), ("post", "crates/post")], &[("post", "egui-wgpu", false), ("egui-wgpu", "wgpu", false)]);
-        assert_eq!(check(&g), vec!["post reaches wgpu without going through gpu (decision 0002)".to_string()]);
+        assert_eq!(check(&g), vec!["post reaches wgpu without going through gpu (see crates/gpu/README.md)".to_string()]);
     }
 
     #[test]
@@ -308,7 +309,7 @@ mod tests {
             &[("gpu", "crates/gpu"), ("first-light", "lab/first-light")],
             &[("first-light", "wgpu", true), ("first-light", "helper", false), ("helper", "wgpu", true)],
         );
-        assert_eq!(check(&g), vec!["first-light reaches wgpu without going through gpu (decision 0002)".to_string()]);
+        assert_eq!(check(&g), vec!["first-light reaches wgpu without going through gpu (see crates/gpu/README.md)".to_string()]);
         let g = graph(&[("gpu", "crates/gpu"), ("first-light", "lab/first-light")], &[("first-light", "helper", false), ("helper", "wgpu", true)]);
         assert!(check(&g).is_empty());
     }
@@ -320,7 +321,7 @@ mod tests {
             &[("lod", "gpu", false), ("shaders", "gpu", false)],
         );
         let v = check(&g);
-        assert!(v.contains(&"lod is level 0 and depends on the GPU (architecture §4, rule 2)".to_string()), "{v:?}");
+        assert!(v.contains(&"lod is level 0 and depends on the GPU (architecture §2)".to_string()), "{v:?}");
         assert!(!v.iter().any(|m| m.starts_with("shaders is level 0")), "{v:?}");
     }
 
@@ -339,8 +340,8 @@ mod tests {
         assert_eq!(
             check(&g),
             vec![
-                "first-light enables gpu's interop feature, which exposes wgpu; only integrations/ crates may (decision 0002)".to_string(),
-                "terrain enables gpu's interop feature, which exposes wgpu; only integrations/ crates may (decision 0002)".to_string(),
+                "first-light enables gpu's interop feature, which exposes wgpu; only integrations/ crates may (see crates/gpu/README.md)".to_string(),
+                "terrain enables gpu's interop feature, which exposes wgpu; only integrations/ crates may (see crates/gpu/README.md)".to_string(),
             ]
         );
     }

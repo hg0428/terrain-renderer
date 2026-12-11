@@ -6,6 +6,7 @@ import render_core::view::views;
 import shaders::surface::{SurfaceSample, LitSample};
 import shaders::atmosphere::Atmosphere;
 import shaders::pbr::layered::{layered_reflection, layered_emission, layered_indirect, IndirectQuery};
+import lighting::atmosphere::atmosphere_transmittance;
 
 const MAX_CASCADES: u32 = 4u;
 
@@ -241,6 +242,42 @@ fn shadow_cascade_visibility(c: ShadowCascade, toward: vec3f, position: vec3f, n
     return sum / 9.0;
 }
 
+// Transmittance of the view's atmosphere toward the sun at the shaded point `p` (render space),
+// for a light whose illuminance is given above the atmosphere (LIGHT_TRANSMITTED). One LUT tap,
+// softened over the light's angular radius where the planet's limb cuts the sun disc (the
+// terminator): at the geometric horizon half the disc is visible, an angular radius below it
+// none. 1 without an atmosphere, 0 (exactly) past the softening band.
+fn sun_transmittance(view: u32, p: vec3f, toward: vec3f, angular_radius: f32) -> vec3f {
+    if view >= light_ranges.header.view_count { return vec3f(1.0); }
+    let av = atmospheres.views[view];
+    if av.atmosphere == NO_ATMOSPHERE || av.atmosphere >= 4u { return vec3f(1.0); }
+    let atm = atmospheres.params[av.atmosphere];
+    // The point's altitude without cancellation (decision 0011 §3): the camera's place in the
+    // atmosphere is exact in f64 on the CPU, and the correction here is small.
+    let from_center = av.up * av.r + p;
+    let r_p = length(from_center);
+    let dr = (2.0 * av.r * dot(av.up, p) + dot(p, p)) / max(r_p + av.r, 1e-6);
+    let h_p = max(av.h + dr, 0.0);
+    let r_eval = atm.bottom_radius + h_p;
+    let up_p = from_center / max(r_p, 1e-6);
+    let mu = dot(toward, up_p);
+    if angular_radius > 0.0 {
+        // The horizon's cosine at r_eval (the limb's dip below the horizontal plane). The disc
+        // sets smoothly across +/- angular_radius of it.
+        let ratio = min(atm.bottom_radius / max(r_eval, atm.bottom_radius), 1.0);
+        let mu_h = -sqrt(max(1.0 - ratio * ratio, 0.0));
+        let theta = asin(clamp(mu, -1.0, 1.0));
+        let theta_h = asin(clamp(mu_h, -1.0, 1.0));
+        let limb = smoothstep(-angular_radius, angular_radius, theta - theta_h);
+        if limb <= 0.0 { return vec3f(0.0); }
+        // Inside the softening band read the transmittance of the disc's top edge, never below
+        // the horizon (where the LUT has no rays).
+        let mu_eval = max(mu, mu_h + 1e-5);
+        return atmosphere_transmittance(transmittance_luts, light_ranges.header.filter_sampler, av.atmosphere, atm, r_eval, mu_eval) * limb;
+    }
+    return atmosphere_transmittance(transmittance_luts, light_ranges.header.filter_sampler, av.atmosphere, atm, r_eval, mu);
+}
+
 // Outgoing radiance toward the viewer from the view's environment and every light of `view`
 // (nits, before pre-exposure),
 // diffuse and specular apart (decision 0008). `v` is the unit direction from the point toward
@@ -266,12 +303,18 @@ fn light_surface(s: SurfaceSample, view: u32, v: vec3f) -> LitSample {
         if dot(s.geom.geometric_normal, l) <= 0.0 { continue; }
         let visibility = shadow_visibility(record, s.geom.position, s.geom.geometric_normal, view_distance);
         if visibility <= 0.0 { continue; }
+        var e = record.illuminance * visibility;
+        if (record.flags & LIGHT_TRANSMITTED) != 0u {
+            // The illuminance is the body's own, above the atmosphere: what reaches this point
+            // is attenuated (and reddened) by the air along the direction to the light.
+            e = e * sun_transmittance(view, s.geom.position, l, record.angular_radius);
+            if all(e <= vec3f(0.0)) { continue; }
+        }
         var sl = s;
         let floor_roughness = sqrt(record.angular_radius);
         sl.base.specular_roughness = max(sl.base.specular_roughness, floor_roughness);
         sl.coat.roughness = max(sl.coat.roughness, floor_roughness);
         let r = layered_reflection(sl, l, v);
-        let e = record.illuminance * visibility;
         lit.diffuse += r.diffuse * e;
         lit.specular += r.specular * e;
     }

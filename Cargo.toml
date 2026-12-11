@@ -1,7 +1,7 @@
 # The renderer is its own Cargo workspace, separate from the simulator's.
 [workspace]
 resolver = "3"
-members = ["crates/gpu", "crates/precision", "crates/lod", "crates/shaders", "crates/determinism", "crates/host", "crates/graph", "crates/render-core", "crates/lighting", "crates/cull", "crates/material", "crates/mesh", "crates/post", "crates/terrain", "apps/explorer", "lab/first-light", "lab/bindless-spike", "lab/precision-spike",
+members = ["crates/gpu", "crates/precision", "crates/lod", "crates/shaders", "crates/determinism", "crates/host", "crates/graph", "crates/render-core", "crates/lighting", "crates/cull", "crates/material", "crates/mesh", "crates/post", "crates/sky", "crates/terrain", "apps/explorer", "lab/first-light", "lab/bindless-spike", "lab/rayquery-spike", "lab/precision-spike",
     "lab/timing-spike", "lab/wesl-spike", "tools/check-layers", "tools/conformance"]
 
 [workspace.package]
@@ -33,6 +33,7 @@ cull = { path = "crates/cull" }
 material = { path = "crates/material" }
 mesh = { path = "crates/mesh" }
 post = { path = "crates/post" }
+sky = { path = "crates/sky" }
 terrain = { path = "crates/terrain" }
 precision = { path = "crates/precision" }
 lod = { path = "crates/lod" }

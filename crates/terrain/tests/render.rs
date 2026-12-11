@@ -172,18 +172,24 @@ fn staged_uploads_are_committed_only_after_submit_and_moving_stitched_views_have
 
     core.feature_mut(abort).unwrap().0 = false;
     let mut peak_stitches = 0;
+    let mut peak_stitch_difference = 0;
     for i in 2..=64 {
         let offset = f64::from(i) * 0.0015 - 0.045;
         let rendered = draw(&mut core, i, offset).unwrap();
         assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
         let report = core.feature(terrain).unwrap().report();
         assert_eq!(report.failures, 0);
+        assert_eq!(report.drawn, report.selected);
+        assert_eq!(report.deepest, report.selected_deepest);
+        assert_eq!(report.balance_coarsened, 0);
+        assert_eq!(report.drawn_error_pixels, report.selected_error_pixels);
         assert!(report.upload_bytes <= settings.upload_bytes);
         if i == 2 {
             assert_eq!(report.deepest, 0, "one child cannot replace a parent");
             assert_eq!(report.resident, 7);
         }
         peak_stitches = peak_stitches.max(report.stitched);
+        peak_stitch_difference = peak_stitch_difference.max(report.max_stitch_difference);
         if report.stitched != 0 {
             let pixels = device.read_texture_rgba8(&target).unwrap();
             let holes = pixels
@@ -199,7 +205,20 @@ fn staged_uploads_are_committed_only_after_submit_and_moving_stitched_views_have
         peak_stitches > 0,
         "the frame path must exercise a mixed-resolution seam"
     );
-    assert!(core.feature(terrain).unwrap().report().deepest >= 2);
+    assert!(
+        peak_stitch_difference > 1,
+        "the frame path must exercise an exact multi-level seam"
+    );
+    let report = core.feature(terrain).unwrap().report();
+    assert!(report.deepest >= 2);
+    assert!(report.resident_deepest >= report.deepest);
+    assert!(report.drawn_error_pixels >= report.selected_error_pixels);
+    // The remaining requests are mesh-upload work, not missing elevation pages: the inline
+    // host completes every read before the next prepare, and the test uploads one patch per frame.
+    if report.requests != 0 {
+        assert_eq!(report.pending_pages, 0);
+        assert!(report.upload_bytes > 0);
+    }
 
     core.feature_mut(terrain).unwrap().diagnostic_levels = false;
     let lit = draw(&mut core, 65, 0.0).unwrap();

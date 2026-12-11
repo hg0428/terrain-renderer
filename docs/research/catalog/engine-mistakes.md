@@ -1,6 +1,6 @@
 # Engine histories, mistakes and current limitations
 
-This file extends [system.md §5](../../design/system.md#5-mistakes-other-engines-made-and-what-stops-us-repeating-them) and the survey's [engine lessons](../2026-12-survey.md#4-engine-lessons-and-recent-rendering-work). It skips rows those already cover with sources: PSO stutter, Unity variants, LWC retrofit, World Partition, MultiMesh bounds, Lumen and Surface Cache lag, Bevy's per-camera schedule. Where we upgrade a row that system.md marks "believed", we say so.
+This file extends system.md §5 (retired) and the survey's [engine lessons](../2026-12-survey.md#4-engine-lessons-and-recent-rendering-work). It skips rows those already cover with sources: PSO stutter, Unity variants, LWC retrofit, World Partition, MultiMesh bounds, Lumen and Surface Cache lag, Bevy's per-camera schedule. Where we upgrade a row that system.md marks "believed", we say so.
 
 | # | Mistake or limitation | Where | Evidence | What it means for us |
 |---|---|---|---|---|

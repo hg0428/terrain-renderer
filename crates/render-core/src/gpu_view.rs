@@ -28,9 +28,12 @@ pub struct GpuView {
     pub view_from_render: [[f32; 4]; 4],
     /// View space → clip space.
     pub clip_from_view: [[f32; 4]; 4],
-    /// This frame's render space → last frame's clip space, for points at rest in the root
-    /// (`ViewInfo::previous_clip_from_render`); `clip_from_render` without history.
+    /// Last frame's render space → last frame's clip space (`ViewInfo::previous_clip_from_render`),
+    /// for positions converted through last frame's frame views; `clip_from_render` without history.
     pub previous_clip_from_render: [[f32; 4]; 4],
+    /// This frame's render space → last frame's clip space, for points at rest in the root
+    /// (`ViewInfo::reproject_clip_from_render`); `clip_from_render` without history.
+    pub reproject_clip_from_render: [[f32; 4]; 4],
     /// Viewport in the host target: x, y, width, height (pixels).
     pub viewport: [f32; 4],
     /// Render size: width, height, 1 / width, 1 / height.
@@ -39,7 +42,7 @@ pub struct GpuView {
     pub exposure: [f32; 4],
     /// Sub-pixel jitter this frame (xy) and last frame (zw), in pixels. Zero until TAA.
     pub jitter: [f32; 4],
-    /// Temporal index, 1 if history is valid, layer mask, the view's slot.
+    /// Temporal index, view history flags (`VIEW_*` in [`WGSL`]), layer mask, the view's slot.
     pub ids: [u32; 4],
     /// The view's seed for this frame (decision 0007 §2): derived from the frame seed and the
     /// view's slot, so a view's noise doesn't depend on which other views share the batch.
@@ -56,14 +59,32 @@ pub struct GpuFrame {
     pub time: [f32; 4],
 }
 
+const _: () = assert!(std::mem::size_of::<GpuView>() == 480);
+const _: () = assert!(std::mem::size_of::<GpuView>().is_multiple_of(16));
+const _: () = assert!(std::mem::size_of::<GpuFrame>() == 32);
+
+// View history flags in `GpuView::ids[1]`, mirrored by the WGSL constants below.
+const VIEW_HISTORY_VALID: u32 = 1;
+const VIEW_PREVIOUS_EQUALS_CURRENT: u32 = 2;
+
+/// Bit-for-bit matrix equality. `-0.0` and `+0.0` are deliberately different here: motion's
+/// exact-zero path is a bitwise input-equality guarantee, not a numerical comparison.
+fn mat4_bits_eq(a: glam::Mat4, b: glam::Mat4) -> bool {
+    a.to_cols_array().map(f32::to_bits) == b.to_cols_array().map(f32::to_bits)
+}
+
 /// WGSL for [`GpuView`] and [`GpuFrame`] and their bindings in group 1.
 pub const WGSL: &str = r#"
+const VIEW_HISTORY_VALID: u32 = 1u;
+const VIEW_PREVIOUS_EQUALS_CURRENT: u32 = 2u;
+
 struct View {
     clip_from_render: mat4x4f,
     render_from_clip: mat4x4f,
     view_from_render: mat4x4f,
     clip_from_view: mat4x4f,
     previous_clip_from_render: mat4x4f,
+    reproject_clip_from_render: mat4x4f,
     viewport: vec4f,
     render_size: vec4f,
     exposure: vec4f,
@@ -144,8 +165,13 @@ impl ViewBindings {
         }
         self.scratch.clear();
         for v in views {
-            let has_history = v.previous_clip_from_render.is_some();
+            let has_history = v.previous_clip_from_render.is_some() && v.reproject_clip_from_render.is_some();
             let previous = v.previous_clip_from_render.unwrap_or(v.view_projection);
+            let reproject = v.reproject_clip_from_render.unwrap_or(v.view_projection);
+            let mut flags = if has_history { VIEW_HISTORY_VALID } else { 0 };
+            if mat4_bits_eq(previous, v.view_projection) {
+                flags |= VIEW_PREVIOUS_EQUALS_CURRENT;
+            }
             let (w, h) = (v.render_size.0 as f32, v.render_size.1 as f32);
             self.scratch.push(GpuView {
                 clip_from_render: v.view_projection.to_cols_array_2d(),
@@ -153,11 +179,12 @@ impl ViewBindings {
                 view_from_render: v.view.to_cols_array_2d(),
                 clip_from_view: v.projection.to_cols_array_2d(),
                 previous_clip_from_render: previous.to_cols_array_2d(),
+                reproject_clip_from_render: reproject.to_cols_array_2d(),
                 viewport: [v.viewport.x as f32, v.viewport.y as f32, v.viewport.width as f32, v.viewport.height as f32],
                 render_size: [w, h, 1.0 / w, 1.0 / h],
                 exposure: [v.pre_exposure, v.previous_pre_exposure, v.camera.ev100, 0.0],
                 jitter: [0.0; 4],
-                ids: [v.temporal_index, has_history as u32, v.layers, v.id.index()],
+                ids: [v.temporal_index, flags, v.layers, v.id.index()],
                 seed: frame.seed.random(TAG_VIEW, v.id.index(), 0),
             });
         }

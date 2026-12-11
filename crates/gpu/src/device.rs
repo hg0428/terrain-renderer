@@ -606,7 +606,7 @@ fn check_required(available: wgpu::Features, desc: &DeviceDesc) -> Result<()> {
     if !missing_wgpu.is_empty() {
         return Err(Error::MissingFeatures {
             missing: missing_wgpu.iter_names().map(|(n, _)| n.to_string()).collect(),
-            why: "bindless tables (decision 0003); the no-bindless fallback is not built yet",
+            why: "bindless tables (see crates/gpu/README.md); the no-bindless fallback is not built yet",
         });
     }
     let missing: Vec<String> = FEATURE_MAP

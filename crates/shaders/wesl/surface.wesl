@@ -107,7 +107,7 @@ struct Coat {
     darkening: f32,
 }
 
-// Weather and growth (materials §7), on top of any surface.
+// Weather and growth (materials.md), on top of any surface.
 const ENV_NONE: u32 = 0u;
 const ENV_WET: u32 = 1u;     // thin absorbing dielectric film (IOR 1.33)
 const ENV_SNOW: u32 = 2u;    // scattering slab
@@ -117,11 +117,11 @@ const ENV_MOSS: u32 = 5u;    // fuzz plus diffuse with its own albedo
 
 struct EnvLayer {
     kind: u32,
-    coverage: f32,            // 0..1 of the footprint covered
-    color: vec3f,             // albedo (scattering layers) or absorption tint (films)
-    roughness: f32,
-    ior: f32,
-    thickness: f32,           // metres
+    coverage: f32,            // horizontal fraction 0..1 of the footprint covered (not opacity); independent across layers
+    color: vec3f,             // snow: optically deep volume albedo; films (later): absorption tint
+    roughness: f32,           // snow: air/ice interface roughness
+    ior: f32,                 // snow: air/ice interface IOR (about 1.31)
+    thickness: f32,           // metres, converted to optical depth (not geometric displacement); required positive with coverage
 }
 
 struct Fuzz {
@@ -136,7 +136,7 @@ struct SampleIds {
     instance: u32,
 }
 
-// Which layers are present (uniform branches skip the rest; materials §5).
+// Which layers are present (uniform branches skip the rest; materials.md).
 const PROFILE_COAT: u32 = 1u;
 const PROFILE_FUZZ: u32 = 2u;
 const PROFILE_THIN_FILM: u32 = 4u;
@@ -150,8 +150,8 @@ struct SurfaceSample {
     base: BaseSlab,
     thin_film: ThinFilm,
     coat: Coat,
-    env0: EnvLayer,
-    env1: EnvLayer,
+    env0: EnvLayer,          // lower environment layer (nearer the base)
+    env1: EnvLayer,          // upper environment layer
     fuzz: Fuzz,
     emission: vec3f,          // nits, under coat and fuzz
     ids: SampleIds,

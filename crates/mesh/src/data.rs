@@ -46,6 +46,19 @@ impl MeshData {
         Ok(())
     }
 
+    /// A sphere around every vertex: the box centre and the farthest vertex from it (object
+    /// space, metres). A mesh without vertices gets a point at the origin.
+    pub fn bounding_sphere(&self) -> (Vec3, f32) {
+        let Some(first) = self.vertices.first() else { return (Vec3::ZERO, 0.0) };
+        let p = |v: &VertexGpu| glam::DVec3::from(v.position.map(f64::from));
+        let (lo, hi) = self.vertices.iter().fold((p(first), p(first)), |(lo, hi), v| (lo.min(p(v)), hi.max(p(v))));
+        // Distances from the centre as stored (f32), rounded outward: the radius must not cut
+        // off the farthest vertex.
+        let centre = ((lo + hi) * 0.5).as_vec3();
+        let r2 = self.vertices.iter().map(|v| p(v).distance_squared(centre.as_dvec3())).fold(0.0, f64::max);
+        (centre, r2.sqrt() as f32 * (1.0 + 4.0 * f32::EPSILON) + f32::MIN_POSITIVE)
+    }
+
     /// A UV sphere of `radius` around the origin: `segments` around the equator, half as many
     /// rings. u runs east with longitude, v from the north pole (+z) to the south pole.
     pub fn sphere(radius: f32, segments: u32) -> MeshData {

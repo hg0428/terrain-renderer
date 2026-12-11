@@ -17,4 +17,4 @@ Each entry connects a source to an implementation question or experiment. A **pr
 
 When adding a reference, record the technique or failure, why it matters to a specific scene or subsystem, and any stated hardware or workload. Link to the original talk, paper, documentation, or source where available. Add a tracker entry when an idea changes a foundation or needs a decision across multiple features. Keep local measurements with the relevant lab and link them back here.
 
-The [existing architecture survey](../docs/research/2026-12-survey.md) and [framework survey](../docs/research/2026-12-frameworks.md) retain their role as detailed project context. The [reference images](../reference-images/) and [stretch challenge](../docs/plan.md#reference-scene-stretch-challenges) define what the scene work should ultimately demonstrate.
+The [existing architecture survey](../docs/research/2026-12-survey.md) and [framework survey](../docs/research/2026-12-frameworks.md) retain their role as detailed project context. The [reference images](../reference-images/) and [stretch challenge](../docs/plan.md#5-slices) define what the scene work should ultimately demonstrate.

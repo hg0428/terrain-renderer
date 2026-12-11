@@ -1,7 +1,7 @@
 # 0004 — Precision: fixed-point `GpuPos`, per-frame view origins, conversion on the GPU
 
 - **Status:** accepted (2026-12-10).
-- **Supersedes:** the `GpuPos` proposal in [core-model §2](../design/core-model.md#2-coordinate-spaces-and-precision): an i32 sector plus an f32 offset, S = 4096 m. Answers open decision 5 in [system.md](../design/system.md) and details plan D4.
+- **Supersedes:** an earlier `GpuPos` proposal of an i32 sector plus an f32 offset, S = 4096 m.
 - **Evidence:** [`lab/precision-spike`](../../lab/precision-spike/README.md), measured on the M3 Max (Metal) with wgpu 31.0.1.
 
 ## Context
@@ -54,7 +54,7 @@ pub struct GpuPos {
 
 ### 3. Each view gets one origin per reference frame
 
-Render space has world-aligned axes with the camera at the origin (core-model §2). Positions live in a **frame**:
+Render space has world-aligned axes with the camera at the origin . Positions live in a **frame**:
 
 - the world frame (inertial);
 - a body-fixed frame (terrain and surface instances), which rotates with its body.
@@ -82,7 +82,7 @@ pub struct FrameView {
 - **Alignment:** a chunk's origin must be a multiple of its local unit (`GpuPos::align`). Then rounding a point to the local grid gives the same absolute position whichever chunk encodes it. `GpuPos::local_offset` refuses a misaligned origin.
 - **Seams:** neighbouring chunks that encode a shared edge from the same f64 value, at the same shift, get the same integers and therefore bit-identical render positions. The lab's f32 offsets cracked because each chunk rounded its own sum.
 - **Cost:** 12 bytes per vertex, the same as f32.
-- **Left to F7:** which shift a chunk uses, and how neighbours at different shifts or resolutions stitch.
+- **Left to the terrain work ([foundations §4](../foundations.md#4-world-data-and-streaming)):** which shift a chunk uses, and how neighbours at different shifts or resolutions stitch.
 
 Meshes with an ordinary transform keep f32 local vertices: an instance `GpuPos`, plus f32 rotation and scale.
 
@@ -109,7 +109,7 @@ The integer part is deterministic. The projection after it might compile differe
   - camera given in world f64: the pebble lands 0.2–0.4 mm off, and a moving camera steps in ~1 mm increments;
   - camera given in the planet's frame (`FrameView::from_origin`): 0.75 µm.
 
-  So the camera and instance APIs must let the host place things relative to a frame, typically the body they are near, as well as in world f64. This changes core-model §5's `Camera { position: DVec3 }`.
+  So the camera and instance APIs must let the host place things relative to a frame, typically the body they are near, as well as in world f64.
 
 ## Verified (M3 Max, Metal, 2026-12-10)
 
@@ -141,5 +141,5 @@ All in `tools/conformance` (`cargo test -p conformance`, `cargo bench -p conform
 
 - Measure on Vulkan and DX12 once we have those machines.
 - Reduce the vertex cost if it matters once frames have real shading: only vertices on chunk edges must take the exact path (they are the only ones two chunks share). Interior vertices could use the chunk's exact render-space origin plus an f32 offset, computed once per chunk per view, for example by F6's culling pass.
-- The camera and instance API (core-model §5): world f64 plus a frame-relative form.
-- F7: the chunk shift policy and stitching across levels.
+- The camera and instance API: world f64 plus a frame-relative form.
+- The chunk shift policy and stitching across levels ([foundations §4](../foundations.md#4-world-data-and-streaming)).

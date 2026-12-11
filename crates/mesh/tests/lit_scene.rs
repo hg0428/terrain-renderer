@@ -11,12 +11,13 @@ use material::{Materials, OpenPbr, openpbr};
 use mesh::{MeshData, MeshInstance, Meshes};
 use render_core::determinism::{Seed, SimTime};
 use render_core::gpu::*;
-use render_core::graph::{BufferAccess, FrameGraph, Import, PassBinding, PassContext};
 use render_core::precision::Pose;
-use render_core::shaders::compose::Link;
 use render_core::shaders::pbr::layered::{IndirectQuery, layered_indirect, layered_reflection};
 use render_core::shaders::surface::{Dual2, Dual3, SurfaceInput};
 use render_core::*;
+
+mod common;
+use common::Capture;
 
 const W: u32 = 128;
 const H: u32 = 128;
@@ -24,58 +25,6 @@ const FOV: f32 = 1.0;
 const HEIGHT: f64 = 10.0;
 const LUX: f64 = 100_000.0;
 const EV100: f32 = 15.0;
-
-/// Copies view 0's HDR colour into a storage buffer the test reads back.
-struct Capture {
-    out: Buffer,
-    size: (u32, u32),
-    layout: Option<BindingLayout>,
-    pipeline: Option<ComputePipeline>,
-    color: Option<render_core::graph::TextureRes>,
-    out_res: Option<render_core::graph::BufferRes>,
-}
-
-impl RenderFeature for Capture {
-    fn name(&self) -> &'static str {
-        "capture"
-    }
-    fn register(&mut self, ctx: &mut RegisterContext) -> std::result::Result<(), FeatureError> {
-        let layout = ctx.device.create_binding_layout(&BindingLayoutDesc {
-            label: "capture",
-            entries: &[BindingKind::Texture { sample: SampleKind::Float { filterable: false }, dimension: TextureDimension::D2 }, BindingKind::Storage { read_only: false }],
-        })?;
-        ctx.shaders.add(
-            "test::capture",
-            "@group(1) @binding(0) var color: texture_2d<f32>;
-             @group(1) @binding(1) var<storage, read_write> out: array<vec4f>;
-             @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3u) {
-                 let size = textureDimensions(color);
-                 if id.x < size.x && id.y < size.y { out[id.y * size.x + id.x] = textureLoad(color, id.xy, 0); }
-             }",
-        );
-        let shader = ctx.shaders.shader(ctx.device, "capture", &Link::new("test::capture"))?;
-        self.pipeline = Some(ctx.device.create_compute_pipeline(&ComputePipelineDesc { label: "capture", shader: &shader, entry: "main", sets: &[&layout], immediate_size: 0 })?);
-        self.layout = Some(layout);
-        ctx.build_in(&[Phase::Post]);
-        Ok(())
-    }
-    fn build(&mut self, graph: &mut FrameGraph, ctx: &BuildContext) -> std::result::Result<(), FeatureError> {
-        let color = ctx.view_targets[0].color;
-        let out = graph.import_buffer(&self.out, Import::READ_WRITE);
-        graph.compute_pass("capture", ctx.owner(0)).sample(color).buffer(out, BufferAccess::StorageWrite).side_effects().finish()?;
-        self.color = Some(color);
-        self.out_res = Some(out);
-        Ok(())
-    }
-    fn execute(&self, _: u32, ctx: &mut PassContext) -> std::result::Result<(), FeatureError> {
-        let set = ctx.binding_set(self.layout.as_ref().unwrap(), [PassBinding::SampledTexture(self.color.unwrap()), PassBinding::Buffer(self.out_res.unwrap())])?;
-        let cp = ctx.compute()?;
-        cp.set_pipeline(self.pipeline.as_ref().unwrap());
-        cp.set_binding_set(1, &set);
-        cp.dispatch(self.size.0.div_ceil(8), self.size.1.div_ceil(8), 1);
-        Ok(())
-    }
-}
 
 struct Scene {
     device: Device,
@@ -112,7 +61,7 @@ fn scene_sized(w: u32, h: u32) -> Scene {
     let materials = renderer.add_feature(Materials::new()).unwrap();
     let lighting = renderer.add_feature(Lighting::new()).unwrap();
     let meshes = renderer.add_feature(Meshes::new()).unwrap();
-    let capture = renderer.add_feature(Capture { out, size: (w, h), layout: None, pipeline: None, color: None, out_res: None }).unwrap();
+    let capture = renderer.add_feature(Capture::new(out, (w, h))).unwrap();
     renderer.add_feature(post::Tonemap::new(&[Format::Rgba8Unorm], post::Display::default())).unwrap();
     let q = renderer.queue();
     let world = q.create_space(SpaceDesc { label: "world".into(), parent: None, motion: SpaceMotion::Fixed(Pose::WORLD) });

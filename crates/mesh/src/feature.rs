@@ -1,10 +1,13 @@
 //! The meshes feature: static triangle meshes, instances placed in spaces, drawn forward-lit
 //! into every view and into every shadow map.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DMat3, DQuat, DVec3, Mat4, Vec3};
+use cull::{Batch, CullFrame, CullItem, CullOutput, CullView, Culler, FrameEntry, ITEM_CASTS_SHADOWS, PASSES as CULL_PASSES};
+use glam::{DMat3, Mat4, Vec3};
 use lighting::{GROUP2_ENTRIES, LightingFrame, ShadowViews};
 use material::{MaterialFrame, MaterialId, OPENPBR_PURE};
 use render_core::gpu::{
@@ -13,8 +16,10 @@ use render_core::gpu::{
 };
 use render_core::graph::{Attach, BufferAccess, BufferRes, FrameGraph, Import, PassBinding, PassContext};
 use render_core::shaders::compose::Link;
+use render_core::precision::GpuPos;
 use render_core::{
-    Allocator, BuildContext, FeatureError, GpuTable, Id, Phase, Placement, PrepareContext, RegisterContext, RenderFeature, Slots, Updates, ViewTargets,
+    Allocator, BuildContext, FeatureError, GpuTable, Id, Mode, Phase, Placement, PrepareContext, RegisterContext, RenderFeature, Slots, SpaceId, Updates,
+    ViewTargets,
 };
 
 use crate::data::{MeshData, VertexGpu};
@@ -90,13 +95,49 @@ impl MeshQueue {
     }
 }
 
-/// `Instance` in `mesh.wesl` (112 bytes).
+/// `Instance` in `mesh.wesl` (224 bytes): one per instance per frame, in its space. The vertex
+/// shader brings it to each view's render space through the frame table (decision 0004), and the
+/// previous transform through last frame's entry for motion vectors.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 struct InstanceGpu {
-    model: [[f32; 4]; 3],
+    origin: GpuPos,
+    frame: u32,
+    material: u32,
+    /// Rows of rotation · scale, in the space's axes (w unused).
+    linear: [[f32; 4]; 3],
+    /// Rows of its inverse transpose, for normals.
     normal: [[f32; 4]; 3],
-    ids: [u32; 4],
+    id: u32,
+    flags: u32,
+    pad: [u32; 2],
+    /// The origin as rendered last frame (`origin` without instance history).
+    prev_origin: GpuPos,
+    /// Alignment padding for the vec4 rows after the 24-byte `GpuPos`.
+    prev_pad: [u32; 2],
+    /// Rows of last frame's rotation · scale, in the space's axes (w unused).
+    prev_linear: [[f32; 4]; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<InstanceGpu>() == 224);
+
+/// `InstanceGpu::flags`: the previous transform is bit-identical to the current one. Mirrored in
+/// `mesh.wesl`; bit 0 is the instance's shadow-casting flag.
+const INSTANCE_PREVIOUS_EQUALS_CURRENT: u32 = 2;
+
+/// The part of an instance's placement and scale that positions vertices, exactly as uploaded
+/// in [`InstanceGpu`]. Kept per instance for the next frame's motion vectors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InstanceTransform {
+    origin: GpuPos,
+    linear: [[f32; 4]; 3],
+}
+
+/// Strict bitwise transform equality. The exact-zero motion path must not treat `-0.0` and
+/// `+0.0` as interchangeable inputs even though they compare equal as floats.
+fn transform_bits_eq(a: &InstanceTransform, b: &InstanceTransform) -> bool {
+    a.origin == b.origin
+        && a.linear.iter().zip(&b.linear).all(|(ar, br)| ar.iter().zip(br).all(|(x, y)| x.to_bits() == y.to_bits()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -105,14 +146,36 @@ struct MeshRange {
     vertices: u32,
     first_index: u32,
     indices: u32,
+    /// Object-space bounding sphere.
+    centre: Vec3,
+    radius: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Draw {
-    record: u32,
+/// One live instance. Its GPU slot, batch slot and frame-table column stay put across frames so a
+/// camera move or an edit to some other instance does not rewrite this record.
+#[derive(Debug)]
+struct Live {
+    desc: MeshInstance,
+    /// Index in `order` and in the instance and cull-item tables.
+    index: u32,
+    batch: u32,
+    slot: u32,
+    column: u32,
+    placed: bool,
+    /// `desc.cast_shadows` as of the last time this instance was seated in a batch.
+    casts: bool,
+    /// `Meshes::touch_epoch` of the prepare that last rewrote this record.
+    touch: u32,
+}
+
+/// One mesh's draw. Members are dense: slot `i` is `members[i]`, and removals swap with the last
+/// so a batch's items occupy slots `0..capacity` exactly once (deterministic compact).
+#[derive(Debug)]
+struct BatchGroup {
+    mesh: MeshId,
+    index_count: u32,
     first_index: u32,
-    indices: u32,
-    cast_shadows: bool,
+    members: Vec<InstanceId>,
 }
 
 /// Ranges of a growable arena, first fit with a free list.
@@ -143,8 +206,29 @@ impl Arena {
 }
 
 const PASS_UPLOAD: u32 = 0;
-const PASS_SHADOWS: u32 = 1;
-const PASS_VIEW0: u32 = 2;
+const PASS_CULL0: u32 = 1;
+const PASS_SHADOWS: u32 = PASS_CULL0 + CULL_PASSES;
+const PASS_STATISTICS: u32 = PASS_SHADOWS + 1;
+const PASS_VIEW0: u32 = PASS_STATISTICS + 1;
+
+/// Instances drawn per view in one frame, from [`Meshes::read_statistics`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrawStatistics {
+    /// Instances placed this frame (each may be drawn in several views).
+    pub instances: u32,
+    /// Instances drawn into each camera view, in the frame's view order.
+    pub views: Vec<u32>,
+    /// Instances drawn into each shadow view, in `lighting::ShadowViews` order.
+    pub shadow_views: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StatisticsLayout {
+    instances: u32,
+    views: u32,
+    cull_views: u32,
+    batches: u32,
+}
 
 /// Static meshes and their instances. Needs the `Materials` and `Lighting` features (it reads
 /// their blackboard values). Add it to the renderer and keep its [`MeshQueue`].
@@ -152,7 +236,27 @@ const PASS_VIEW0: u32 = 2;
 pub struct Meshes {
     queue: MeshQueue,
     meshes: Slots<Mesh, MeshRange>,
-    instances: Slots<Instance, MeshInstance>,
+    instances: Slots<Instance, Live>,
+    /// Each placed instance's transform as last rendered, keyed with generations like `instances`.
+    previous_transforms: Slots<Instance, InstanceTransform>,
+    /// Transforms rewritten this prepare, committed to `previous_transforms` at the end so a
+    /// second pass over the same instance still sees last frame's pose.
+    rendered: Vec<(InstanceId, InstanceTransform)>,
+    /// Dense GPU order. `order[i]` is the instance whose record lives at index `i`.
+    order: Vec<InstanceId>,
+    groups: Vec<BatchGroup>,
+    /// Created but not yet seated, or seated instances whose mesh disappeared. Retried next frame.
+    pending: Vec<InstanceId>,
+    /// Seated instances whose description changed, plus instances displaced by a swap-remove.
+    dirty: Vec<InstanceId>,
+    /// Seated instances whose previous pose still differs from the current one. The next prepare
+    /// rewrites the record so a stopped instance becomes bit-identical to itself, then drops off.
+    settling: Vec<InstanceId>,
+    /// Bumped at the start of each prepare. A record rewritten this prepare is not rewritten again
+    /// by the settling pass.
+    touch_epoch: u32,
+    /// Placed instances with `cast_shadows`.
+    casters: u32,
     vertex_arena: Arena,
     index_arena: Arena,
     gpu: Option<Gpu>,
@@ -160,10 +264,25 @@ pub struct Meshes {
     removed_meshes: Vec<MeshId>,
     removed_instances: Vec<InstanceId>,
     errors: Vec<String>,
-    // This frame.
-    records: Vec<InstanceGpu>,
-    draws: Vec<Draw>,
-    view_draws: Vec<(u32, u32)>,
+    frustum_culling: bool,
+    first_instance: Option<bool>,
+    statistics: bool,
+    statistics_buffer: Option<render_core::gpu::Buffer>,
+    statistics_need: u64,
+    statistics_layout: Option<StatisticsLayout>,
+    statistics_res: Option<BufferRes>,
+    /// Instance records plus cull items uploaded by the latest execute. Zero when nothing moved.
+    last_instance_upload_bytes: AtomicU64,
+    // This frame's cull inputs. Batches are rebuilt from `groups`; frames from the stable columns.
+    batches: Vec<Batch>,
+    batch_of_mesh: HashMap<MeshId, u32>,
+    columns: HashMap<SpaceId, u32>,
+    column_spaces: Vec<SpaceId>,
+    column_counts: Vec<u32>,
+    frames: Vec<FrameEntry>,
+    cull_views: Vec<CullView>,
+    view_count: u32,
+    cull: Option<CullOutput>,
     res: Option<FrameRes>,
     shadow_views: ShadowViews,
     lighting: Option<LightingFrame>,
@@ -176,7 +295,9 @@ pub struct Meshes {
 struct Gpu {
     vertices: GpuTable<VertexGpu>,
     indices: GpuTable<u32>,
-    instances: render_core::gpu::Buffer,
+    instances: GpuTable<InstanceGpu>,
+    items: GpuTable<CullItem>,
+    culler: Culler,
     mesh_layout: BindingLayout,
     lighting_layout: BindingLayout,
     empty_set: BindingSet,
@@ -189,6 +310,7 @@ struct FrameRes {
     vertices: BufferRes,
     indices: BufferRes,
     instances: BufferRes,
+    items: BufferRes,
 }
 
 impl Default for Meshes {
@@ -204,6 +326,15 @@ impl Meshes {
             queue: MeshQueue { meshes: Arc::new(Allocator::new()), instances: Arc::new(Allocator::new()), updates: Updates::default() },
             meshes: Slots::default(),
             instances: Slots::default(),
+            previous_transforms: Slots::default(),
+            rendered: Vec::new(),
+            order: Vec::new(),
+            groups: Vec::new(),
+            pending: Vec::new(),
+            dirty: Vec::new(),
+            settling: Vec::new(),
+            touch_epoch: 0,
+            casters: 0,
             vertex_arena: Arena::default(),
             index_arena: Arena::default(),
             gpu: None,
@@ -211,9 +342,23 @@ impl Meshes {
             removed_meshes: Vec::new(),
             removed_instances: Vec::new(),
             errors: Vec::new(),
-            records: Vec::new(),
-            draws: Vec::new(),
-            view_draws: Vec::new(),
+            frustum_culling: true,
+            first_instance: None,
+            statistics: false,
+            statistics_buffer: None,
+            statistics_need: 0,
+            statistics_layout: None,
+            statistics_res: None,
+            last_instance_upload_bytes: AtomicU64::new(0),
+            batches: Vec::new(),
+            batch_of_mesh: HashMap::new(),
+            columns: HashMap::new(),
+            column_spaces: Vec::new(),
+            column_counts: Vec::new(),
+            frames: Vec::new(),
+            cull_views: Vec::new(),
+            view_count: 0,
+            cull: None,
             res: None,
             shadow_views: ShadowViews::default(),
             lighting: None,
@@ -228,9 +373,56 @@ impl Meshes {
         self.queue.clone()
     }
 
+    /// Turns frustum culling off (every instance is drawn into every view and every shadow
+    /// view) or on (the default). For debugging and for proving culling changes no pixels.
+    pub fn set_frustum_culling(&mut self, on: bool) {
+        self.frustum_culling = on;
+    }
+
+    /// Forces the draw path: `Some(true)` draws each view with one multi-draw whose draws carry
+    /// `first_instance` (needs `INDIRECT_FIRST_INSTANCE`), `Some(false)` with one indirect
+    /// draw per mesh and the list start as an immediate (every device), `None` (the default)
+    /// picks the first where the device has it. Applies from the next frame.
+    pub fn set_first_instance(&mut self, on: Option<bool>) {
+        self.first_instance = on;
+    }
+
+    /// Copies each frame's drawn-instance counts where [`Meshes::read_statistics`] can read
+    /// them (a small copy per frame while on).
+    pub fn set_statistics(&mut self, on: bool) {
+        self.statistics = on;
+        if !on {
+            self.statistics_buffer = None;
+            self.statistics_layout = None;
+        }
+    }
+
+    /// The counts of the latest frame that recorded them: `None` when statistics are off or the
+    /// frame's counts didn't fit the buffer sized from the frame before (the first frame, or
+    /// after the number of views or meshes grew). Waits for the GPU; for tools and tests.
+    pub fn read_statistics(&self, device: &render_core::gpu::Device) -> Result<Option<DrawStatistics>, FeatureError> {
+        let (Some(layout), Some(buffer)) = (self.statistics_layout, &self.statistics_buffer) else { return Ok(None) };
+        let draws = layout.cull_views as u64 * layout.batches as u64;
+        let bytes = device.read_buffer(buffer, 0, (draws * cull::DRAW_ARGS_SIZE).max(4))?;
+        let args: &[[u32; 5]] = bytemuck::cast_slice(&bytes[..(draws * cull::DRAW_ARGS_SIZE) as usize]);
+        let count = |v: u32| (0..layout.batches).map(|b| args[(v * layout.batches + b) as usize][1]).sum::<u32>();
+        Ok(Some(DrawStatistics {
+            instances: layout.instances,
+            views: (0..layout.views).map(count).collect(),
+            shadow_views: (layout.views..layout.cull_views).map(count).collect(),
+        }))
+    }
+
     /// Rejected updates and skipped instances since the last call (capped).
     pub fn take_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.errors)
+    }
+
+    /// Bytes of instance and cull-item records the latest executed upload wrote. A steady frame,
+    /// and a frame where only the camera or a space moved, is zero: those motions live in the
+    /// frame table, which the culler uploads, not in the instance records.
+    pub fn last_instance_upload_bytes(&self) -> u64 {
+        self.last_instance_upload_bytes.load(Ordering::Relaxed)
     }
 
     fn report(&mut self, m: String) {
@@ -263,24 +455,52 @@ impl Meshes {
                     for (i, &x) in data.indices.iter().enumerate() {
                         gpu.indices.set(first_index + i as u32, first_vertex + x);
                     }
-                    self.meshes.insert(id, MeshRange { first_vertex, vertices: data.vertices.len() as u32, first_index, indices: data.indices.len() as u32 });
+                    let (centre, radius) = data.bounding_sphere();
+                    self.meshes.insert(id, MeshRange { first_vertex, vertices: data.vertices.len() as u32, first_index, indices: data.indices.len() as u32, centre, radius });
                 }
                 Update::RemoveMesh(id) => match self.meshes.remove(id) {
                     Some(r) => {
                         self.vertex_arena.release(r.first_vertex, r.vertices);
                         self.index_arena.release(r.first_index, r.indices);
                         self.removed_meshes.push(id);
+                        let mut i = 0;
+                        while i < self.order.len() {
+                            let inst = self.order[i];
+                            if self.instances.get(inst).is_some_and(|live| live.desc.mesh == id) {
+                                self.report(format!("instance {inst:?}: mesh {id:?} does not exist"));
+                                self.unplace(inst);
+                            } else {
+                                i += 1;
+                            }
+                        }
                     }
                     None => self.report(format!("remove: {id:?} does not exist")),
                 },
-                Update::CreateInstance(id, inst) => self.instances.insert(id, inst),
+                Update::CreateInstance(id, inst) => {
+                    self.instances.insert(id, Live { desc: inst, index: 0, batch: 0, slot: 0, column: 0, placed: false, casts: false, touch: 0 });
+                    self.pending.push(id);
+                }
                 Update::SetInstance(id, inst) => match self.instances.get_mut(id) {
-                    Some(slot) => *slot = inst,
+                    Some(live) => {
+                        let placed = live.placed;
+                        live.desc = inst;
+                        if placed {
+                            self.dirty.push(id);
+                        } else {
+                            self.pending.push(id);
+                        }
+                    }
                     None => self.report(format!("set: {id:?} does not exist")),
                 },
-                Update::RemoveInstance(id) => match self.instances.remove(id) {
-                    Some(_) => self.removed_instances.push(id),
-                    None => self.report(format!("remove: {id:?} does not exist")),
+                Update::RemoveInstance(id) => {
+                    if self.instances.get(id).is_some() {
+                        self.unplace(id);
+                        self.instances.remove(id);
+                        self.previous_transforms.remove(id);
+                        self.removed_instances.push(id);
+                    } else {
+                        self.report(format!("remove: {id:?} does not exist"));
+                    }
                 },
             }
         }
@@ -289,27 +509,274 @@ impl Meshes {
         self.queue.instances.flush_and_release(&self.removed_instances);
         Ok(())
     }
+
+    fn column_for(&mut self, space: SpaceId) -> u32 {
+        if let Some(&column) = self.columns.get(&space) {
+            return column;
+        }
+        let column = self.column_spaces.len() as u32;
+        self.columns.insert(space, column);
+        self.column_spaces.push(space);
+        self.column_counts.push(0);
+        column
+    }
+
+    fn batch_for(&mut self, mesh: MeshId, range: &MeshRange) -> u32 {
+        if let Some(&batch) = self.batch_of_mesh.get(&mesh) {
+            return batch;
+        }
+        let batch = self.groups.len() as u32;
+        self.groups.push(BatchGroup { mesh, index_count: range.indices, first_index: range.first_index, members: Vec::new() });
+        self.batch_of_mesh.insert(mesh, batch);
+        batch
+    }
+
+    /// Drops `id` from its batch slot and its dense GPU index. The instance that slides into
+    /// either hole is queued dirty so its record is rewritten at the new index before the cull.
+    fn unplace(&mut self, id: InstanceId) {
+        let Some(live) = self.instances.get(id) else { return };
+        if !live.placed {
+            return;
+        }
+        let index = live.index;
+        let batch = live.batch;
+        let slot = live.slot;
+        let column = live.column;
+        let casts = live.casts;
+        self.detach_slot(batch, slot);
+        self.order.swap_remove(index as usize);
+        if (index as usize) < self.order.len() {
+            let moved = self.order[index as usize];
+            if let Some(m) = self.instances.get_mut(moved) {
+                m.index = index;
+                m.touch = 0;
+            }
+            self.dirty.push(moved);
+        }
+        self.column_counts[column as usize] = self.column_counts[column as usize].saturating_sub(1);
+        if casts {
+            self.casters = self.casters.saturating_sub(1);
+        }
+        if let Some(live) = self.instances.get_mut(id) {
+            live.placed = false;
+            live.casts = false;
+        }
+        self.previous_transforms.remove(id);
+    }
+
+    fn detach_slot(&mut self, batch: u32, slot: u32) {
+        let members = &mut self.groups[batch as usize].members;
+        members.swap_remove(slot as usize);
+        if (slot as usize) < members.len() {
+            let moved = members[slot as usize];
+            if let Some(m) = self.instances.get_mut(moved) {
+                m.slot = slot;
+                m.touch = 0;
+            }
+            self.dirty.push(moved);
+        }
+    }
+
+    /// Seats new instances and rewrites the ones that changed. A frame with both lists empty
+    /// uploads no instance or cull-item bytes.
+    fn sync_instances(&mut self, ctx: &PrepareContext) -> Result<(), FeatureError> {
+        self.touch_epoch = self.touch_epoch.wrapping_add(1);
+        let epoch = self.touch_epoch;
+        let mut pending = std::mem::take(&mut self.pending);
+        dedup_ids(&mut pending);
+        for id in pending {
+            if self.instances.get(id).is_none_or(|live| live.placed) {
+                continue;
+            }
+            if let Err(e) = self.place(id, ctx) {
+                self.report(e);
+                self.unplace(id);
+                self.pending.push(id);
+            }
+        }
+        // Reseating and swap-remove push more ids onto `dirty` while this runs.
+        loop {
+            let mut dirty = std::mem::take(&mut self.dirty);
+            if dirty.is_empty() {
+                break;
+            }
+            dedup_ids(&mut dirty);
+            for id in dirty {
+                let Some(live) = self.instances.get(id) else { continue };
+                if !live.placed || live.touch == epoch {
+                    continue;
+                }
+                if let Err(e) = self.refresh(id, ctx, epoch) {
+                    self.report(e);
+                    self.unplace(id);
+                    self.pending.push(id);
+                }
+            }
+        }
+        let mut settling = std::mem::take(&mut self.settling);
+        dedup_ids(&mut settling);
+        for id in settling {
+            let Some(live) = self.instances.get(id) else { continue };
+            if !live.placed {
+                continue;
+            }
+            // Rewritten earlier this prepare (it also moved). That rewrite already re-queued it
+            // when the pose is still changing; keep the queue entry when this list was the one
+            // just filled, so the stopped frame can publish previous = current.
+            if live.touch == epoch {
+                self.settling.push(id);
+                continue;
+            }
+            if let Err(e) = self.refresh(id, ctx, epoch) {
+                self.report(e);
+                self.unplace(id);
+                self.pending.push(id);
+            }
+        }
+        for (id, transform) in self.rendered.drain(..) {
+            self.previous_transforms.insert(id, transform);
+        }
+        Ok(())
+    }
+
+    fn place(&mut self, id: InstanceId, ctx: &PrepareContext) -> Result<(), String> {
+        let desc = self.instances.get(id).ok_or_else(|| format!("instance {id:?} missing"))?.desc;
+        let range = *self.meshes.get(desc.mesh).ok_or_else(|| format!("instance {id:?}: mesh {:?} does not exist", desc.mesh))?;
+        instance_record(&desc, &range).map_err(|e| format!("instance {id:?} skipped: {e}"))?;
+        let index = self.order.len() as u32;
+        self.order.push(id);
+        let column = self.column_for(desc.placement.space);
+        self.column_counts[column as usize] += 1;
+        let batch = self.batch_for(desc.mesh, &range);
+        let slot = self.groups[batch as usize].members.len() as u32;
+        self.groups[batch as usize].members.push(id);
+        if desc.cast_shadows {
+            self.casters += 1;
+        }
+        if let Some(live) = self.instances.get_mut(id) {
+            live.index = index;
+            live.batch = batch;
+            live.slot = slot;
+            live.column = column;
+            live.placed = true;
+            live.casts = desc.cast_shadows;
+        }
+        self.refresh(id, ctx, self.touch_epoch)
+    }
+
+    fn refresh(&mut self, id: InstanceId, ctx: &PrepareContext, epoch: u32) -> Result<(), String> {
+        let live = self.instances.get(id).ok_or_else(|| format!("instance {id:?} missing"))?;
+        if !live.placed {
+            return Ok(());
+        }
+        let desc = live.desc;
+        let index = live.index;
+        let mut batch = live.batch;
+        let mut slot = live.slot;
+        let mut column = live.column;
+        let casts = live.casts;
+        let range = *self.meshes.get(desc.mesh).ok_or_else(|| format!("instance {id:?}: mesh {:?} does not exist", desc.mesh))?;
+        if self.groups.get(batch as usize).map(|g| g.mesh) != Some(desc.mesh) {
+            self.detach_slot(batch, slot);
+            batch = self.batch_for(desc.mesh, &range);
+            slot = self.groups[batch as usize].members.len() as u32;
+            self.groups[batch as usize].members.push(id);
+        }
+        if self.column_spaces.get(column as usize).copied() != Some(desc.placement.space) {
+            self.column_counts[column as usize] = self.column_counts[column as usize].saturating_sub(1);
+            column = self.column_for(desc.placement.space);
+            self.column_counts[column as usize] += 1;
+        }
+        if casts != desc.cast_shadows {
+            if desc.cast_shadows {
+                self.casters += 1;
+            } else {
+                self.casters = self.casters.saturating_sub(1);
+            }
+        }
+        if let Some(live) = self.instances.get_mut(id) {
+            live.batch = batch;
+            live.slot = slot;
+            live.column = column;
+            live.casts = desc.cast_shadows;
+            live.touch = epoch;
+        }
+        let (mut record, transform, centre, radius) = instance_record(&desc, &range).map_err(|e| format!("instance {id:?} skipped: {e}"))?;
+        let previous = if ctx.frame.mode == Mode::Deterministic { transform } else { self.previous_transforms.get(id).copied().unwrap_or(transform) };
+        record.prev_origin = previous.origin;
+        record.prev_linear = previous.linear;
+        record.frame = column;
+        record.id = id.index();
+        if transform_bits_eq(&previous, &transform) {
+            record.flags |= INSTANCE_PREVIOUS_EQUALS_CURRENT;
+        }
+        let item = CullItem {
+            center: centre,
+            radius,
+            frame: column,
+            batch,
+            payload: index,
+            flags: if desc.cast_shadows { ITEM_CASTS_SHADOWS } else { 0 },
+            slot,
+        };
+        let gpu = self.gpu.as_mut().ok_or("meshes: not registered")?;
+        if !same_record(&gpu.instances, index, &record) {
+            gpu.instances.set(index, record);
+        }
+        if !same_record(&gpu.items, index, &item) {
+            gpu.items.set(index, item);
+        }
+        self.rendered.push((id, transform));
+        if !transform_bits_eq(&previous, &transform) {
+            self.settling.push(id);
+        }
+        Ok(())
+    }
 }
 
-/// Object → render space (rows of an affine matrix) and its inverse transpose, for one view.
-fn instance_record(inst: &MeshInstance, ctx: &PrepareContext, view: usize) -> Result<InstanceGpu, String> {
-    let v = &ctx.views[view];
-    let cam = v.camera.placement;
-    let spaces = ctx.spaces;
-    let local = spaces.transform_point(inst.placement.space, inst.placement.position, cam.space).map_err(|e| e.to_string())?;
-    let to_render = spaces.rotation_to_root(cam.space).ok_or("the camera's space does not exist")?;
-    let origin = to_render * (local - cam.position);
-    let rotation: DQuat = spaces.rotation_to_root(inst.placement.space).ok_or("the instance's space does not exist")? * inst.placement.rotation;
-    let linear = DMat3::from_quat(rotation) * DMat3::from_diagonal(inst.scale.as_dvec3());
+fn dedup_ids(ids: &mut Vec<InstanceId>) {
+    ids.sort_by_key(|id| id.to_bits());
+    ids.dedup();
+}
+
+fn same_record<T: Pod>(table: &GpuTable<T>, index: u32, value: &T) -> bool {
+    table.get(index).is_some_and(|old| bytemuck::bytes_of(old) == bytemuck::bytes_of(value))
+}
+
+/// An instance in its space: its record, the transform to keep for next frame's motion, and its
+/// cull sphere's centre and radius.
+fn instance_record(inst: &MeshInstance, range: &MeshRange) -> Result<(InstanceGpu, InstanceTransform, GpuPos, f32), String> {
+    let linear = DMat3::from_quat(inst.placement.rotation) * DMat3::from_diagonal(inst.scale.as_dvec3());
     let normal = linear.inverse().transpose();
     if !normal.is_finite() {
         return Err("its scale has a zero axis".into());
     }
-    let rows = |m: DMat3, t: DVec3| -> [[f32; 4]; 3] {
+    let rows = |m: DMat3| -> [[f32; 4]; 3] {
         let r = m.transpose();
-        [r.x_axis.extend(t.x), r.y_axis.extend(t.y), r.z_axis.extend(t.z)].map(|row| row.as_vec4().to_array())
+        [r.x_axis, r.y_axis, r.z_axis].map(|row| row.extend(0.0).as_vec4().to_array())
     };
-    Ok(InstanceGpu { model: rows(linear, origin), normal: rows(normal, DVec3::ZERO), ids: [inst.material.index(), 0, inst.cast_shadows as u32, 0] })
+    let origin = GpuPos::from_f64(inst.placement.position).map_err(|e| e.to_string())?;
+    let centre = GpuPos::from_f64(inst.placement.position + linear * range.centre.as_dvec3()).map_err(|e| e.to_string())?;
+    // A sphere of radius r under a linear map fits in one of r · (largest singular value); the
+    // largest |scale| is that for rotation · scale. Rounded outward.
+    let s = inst.scale.abs().max_element() as f64;
+    let radius = (range.radius as f64 * s * (1.0 + 1e-6)) as f32;
+    let (linear, normal) = (rows(linear), rows(normal));
+    let transform = InstanceTransform { origin, linear };
+    let record = InstanceGpu {
+        origin,
+        frame: 0,
+        material: inst.material.index(),
+        linear,
+        normal,
+        id: 0,
+        flags: inst.cast_shadows as u32,
+        pad: [0; 2],
+        prev_origin: origin,
+        prev_pad: [0; 2],
+        prev_linear: linear,
+    };
+    Ok((record, transform, centre, radius))
 }
 
 impl RenderFeature for Meshes {
@@ -320,10 +787,15 @@ impl RenderFeature for Meshes {
     fn register(&mut self, ctx: &mut RegisterContext) -> Result<(), FeatureError> {
         material::add_modules(ctx.shaders);
         ctx.shaders.add("lighting::lights", lighting::gpu::LIGHTS_WGSL);
+        // `lighting::lights` imports it (sun transmittance); lighting registers it too, but mesh
+        // composes its pipeline standalone.
+        ctx.shaders.add("lighting::atmosphere", lighting::gpu::ATMOSPHERE_WGSL);
         ctx.shaders.add("mesh::mesh", include_str!("mesh.wesl"));
         let device = ctx.device;
+        let culler = Culler::new(device, ctx.shaders, ctx.mode)?;
         let storage = BindingKind::Storage { read_only: true };
-        let mesh_layout = device.create_binding_layout(&BindingLayoutDesc { label: "meshes", entries: &[storage, storage, storage] })?;
+        // Vertices, instances, materials, the visible lists, the frame table.
+        let mesh_layout = device.create_binding_layout(&BindingLayoutDesc { label: "meshes", entries: &[storage; 5] })?;
         let lighting_layout = device.create_binding_layout(&BindingLayoutDesc { label: "meshes: lighting", entries: &GROUP2_ENTRIES })?;
         let empty = device.create_binding_layout(&BindingLayoutDesc { label: "meshes: empty", entries: &[] })?;
         let empty_set = device.create_binding_set(&empty, &[])?;
@@ -336,7 +808,7 @@ impl RenderFeature for Meshes {
             vertex_entry: "vs_forward",
             fragment_entry: Some("fs_forward"),
             vertex_buffers: &[],
-            targets: &[ColorTarget { format: ViewTargets::COLOR, blend: Blend::Replace }],
+            targets: &[ColorTarget { format: ViewTargets::COLOR, blend: Blend::Replace }, ColorTarget { format: ViewTargets::MOTION, blend: Blend::Replace }],
             depth: depth(true),
             primitive: Primitive::default(),
             sets: &[ctx.view_layout, &lighting_layout, &mesh_layout],
@@ -355,16 +827,22 @@ impl RenderFeature for Meshes {
             immediate_size: 80,
         })?;
         // On a new device (recovery), re-upload every mesh from the arenas' CPU copies.
-        let (vertices, indices) = match self.gpu.take() {
+        let (vertices, indices, instances, items) = match self.gpu.take() {
             Some(mut old) => {
                 old.vertices.recreate(device)?;
                 old.indices.recreate(device)?;
-                (old.vertices, old.indices)
+                old.instances.recreate(device)?;
+                old.items.recreate(device)?;
+                (old.vertices, old.indices, old.instances, old.items)
             }
-            None => (GpuTable::new(device, "mesh vertices", 4096, BufferUsage::empty())?, GpuTable::new(device, "mesh indices", 4096, BufferUsage::INDEX)?),
+            None => (
+                GpuTable::new(device, "mesh vertices", 4096, BufferUsage::empty())?,
+                GpuTable::new(device, "mesh indices", 4096, BufferUsage::INDEX)?,
+                GpuTable::new(device, "mesh instances", 64, BufferUsage::empty())?,
+                GpuTable::new(device, "mesh cull items", 64, BufferUsage::empty())?,
+            ),
         };
-        let instances = device.create_buffer(&BufferDesc { label: "mesh instances", size: 64 * 112, usage: BufferUsage::STORAGE | BufferUsage::COPY_DST, pool: MemoryPool::BUFFERS })?;
-        self.gpu = Some(Gpu { vertices, indices, instances, mesh_layout, lighting_layout, empty_set, forward, shadow });
+        self.gpu = Some(Gpu { vertices, indices, instances, items, culler, mesh_layout, lighting_layout, empty_set, forward, shadow });
         ctx.build_in(&[Phase::Upload, Phase::Shadows, Phase::Opaque]);
         Ok(())
     }
@@ -374,35 +852,34 @@ impl RenderFeature for Meshes {
             let gpu = self.gpu.as_mut().ok_or("meshes: not registered")?;
             gpu.vertices.begin_frame();
             gpu.indices.begin_frame();
+            gpu.instances.begin_frame();
+            gpu.items.begin_frame();
         }
         self.apply()?;
-        // One record per (view, instance), and the draws per view.
-        self.records.clear();
-        self.draws.clear();
-        self.view_draws.clear();
+        // Instance records and cull items stay resident. This rewrites only new, changed, or
+        // just-stopped instances; columns and batch slots are stable across frames.
+        self.sync_instances(ctx)?;
+        self.frames.clear();
+        self.view_count = ctx.views.len() as u32;
         let mut skipped = Vec::new();
         for view in 0..ctx.views.len() {
-            let start = self.draws.len() as u32;
-            for (id, inst) in self.instances.iter() {
-                let Some(range) = self.meshes.get(inst.mesh) else {
-                    if view == 0 {
-                        skipped.push(format!("instance {id:?}: mesh {:?} does not exist", inst.mesh));
-                    }
-                    continue;
-                };
-                match instance_record(inst, ctx, view) {
-                    Ok(mut r) => {
-                        r.ids[1] = id.index();
-                        self.draws.push(Draw { record: self.records.len() as u32, first_index: range.first_index, indices: range.indices, cast_shadows: inst.cast_shadows });
-                        self.records.push(r);
-                    }
-                    Err(e) => skipped.push(format!("instance {id:?} skipped for view {view}: {e}")),
+            for (c, &space) in self.column_spaces.iter().enumerate() {
+                let current = ctx.frame_view(view, space);
+                if current.is_none() && self.column_counts[c] > 0 {
+                    skipped.push(format!(
+                        "view {view}: {} instances in space {space:?} not drawn: the space is not in the view's world, or the camera is out of fixed-point range there",
+                        self.column_counts[c]
+                    ));
                 }
+                self.frames.push(FrameEntry::new(current, ctx.previous_frame_view(view, space)));
             }
-            self.view_draws.push((start, self.draws.len() as u32 - start));
         }
-        for m in skipped {
-            self.report(m);
+        for message in skipped {
+            self.report(message);
+        }
+        self.batches.clear();
+        for group in &self.groups {
+            self.batches.push(Batch { index_count: group.index_count, first_index: group.first_index, base_vertex: 0, capacity: group.members.len() as u32, ..Default::default() });
         }
         let gpu = self.gpu.as_mut().ok_or("meshes: not registered")?;
         if gpu.vertices.is_empty() {
@@ -413,35 +890,39 @@ impl RenderFeature for Meshes {
         }
         gpu.vertices.reserve(ctx.device)?;
         gpu.indices.reserve(ctx.device)?;
-        let need = (self.records.len().max(1) * std::mem::size_of::<InstanceGpu>()) as u64;
-        if gpu.instances.size() < need {
-            gpu.instances = ctx.device.create_buffer(&BufferDesc {
-                label: "mesh instances",
-                size: need.next_power_of_two(),
-                usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        gpu.instances.reserve(ctx.device)?;
+        gpu.items.reserve(ctx.device)?;
+        if self.statistics && self.statistics_buffer.as_ref().is_none_or(|b| b.size() < self.statistics_need) {
+            self.statistics_buffer = Some(ctx.device.create_buffer(&BufferDesc {
+                label: "mesh statistics",
+                size: self.statistics_need.max(256).next_power_of_two(),
+                usage: BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
                 pool: MemoryPool::BUFFERS,
-            })?;
+            })?);
         }
-        if self.records.is_empty() {
-            self.records.push(InstanceGpu::default());
+        gpu.culler.set_frustum_culling(self.frustum_culling);
+        if let Some(on) = self.first_instance {
+            gpu.culler.set_first_instance(on)?;
         }
         Ok(())
     }
 
     fn build(&mut self, graph: &mut FrameGraph, ctx: &BuildContext) -> Result<(), FeatureError> {
-        let gpu = self.gpu.as_ref().ok_or("meshes: not registered")?;
         match ctx.phase {
             Phase::Upload => {
+                let gpu = self.gpu.as_ref().ok_or("meshes: not registered")?;
                 let res = FrameRes {
                     vertices: graph.import_buffer(gpu.vertices.buffer(), Import::READ_WRITE),
                     indices: graph.import_buffer(gpu.indices.buffer(), Import::READ_WRITE),
-                    instances: graph.import_buffer(&gpu.instances, Import::READ_WRITE),
+                    instances: graph.import_buffer(gpu.instances.buffer(), Import::READ_WRITE),
+                    items: graph.import_buffer(gpu.items.buffer(), Import::READ_WRITE),
                 };
                 graph
                     .transfer_pass("meshes upload", ctx.owner(PASS_UPLOAD))
                     .buffer(res.vertices, BufferAccess::CopyDst)
                     .buffer(res.indices, BufferAccess::CopyDst)
                     .buffer(res.instances, BufferAccess::CopyDst)
+                    .buffer(res.items, BufferAccess::CopyDst)
                     .finish()?;
                 self.res = Some(res);
             }
@@ -453,7 +934,40 @@ impl RenderFeature for Meshes {
                 self.lighting = Some(lighting);
                 self.materials = Some(materials);
                 self.view_set = Some(ctx.view_set.clone());
-                if !self.shadow_views.as_slice().is_empty() && self.draws.iter().any(|d| d.cast_shadows) {
+                // Cull views: the cameras first (index = view), then every shadow view.
+                self.cull_views.clear();
+                self.cull_views.extend(ctx.views.iter().enumerate().map(|(v, info)| CullView::camera(v as u32, info.view_projection)));
+                self.cull_views.extend(self.shadow_views.as_slice().iter().map(|sv| CullView::shadow(sv.view, sv.clip_from_render)));
+                let gpu = self.gpu.as_mut().ok_or("meshes: not registered")?;
+                let frame = CullFrame {
+                    items: res.items,
+                    item_count: self.order.len() as u32,
+                    views: &self.cull_views,
+                    frames: &self.frames,
+                    frame_count: self.column_spaces.len() as u32,
+                    batches: &self.batches,
+                };
+                let out = gpu.culler.build(graph, |p| ctx.owner(PASS_CULL0 + p), &frame)?;
+                self.cull = Some(out);
+                // Statistics: copy the draw arguments if the buffer sized last frame holds them.
+                let need = out.view_count as u64 * out.batch_count as u64 * cull::DRAW_ARGS_SIZE;
+                self.statistics_need = need;
+                self.statistics_res = None;
+                if let Some(buffer) = self.statistics_buffer.as_ref().filter(|b| self.statistics && need > 0 && b.size() >= need) {
+                    let stats = graph.import_buffer(buffer, Import::READ_WRITE);
+                    graph
+                        .transfer_pass("meshes statistics", ctx.owner(PASS_STATISTICS))
+                        .buffer(out.args, BufferAccess::CopySrc)
+                        .buffer(stats, BufferAccess::CopyDst)
+                        .side_effects()
+                        .finish()?;
+                    self.statistics_res = Some(stats);
+                    self.statistics_layout =
+                        Some(StatisticsLayout { instances: self.order.len() as u32, views: self.view_count, cull_views: out.view_count, batches: out.batch_count });
+                } else if self.statistics {
+                    self.statistics_layout = None;
+                }
+                if !self.shadow_views.as_slice().is_empty() && !self.order.is_empty() && self.casters > 0 {
                     graph
                         .render_pass("meshes shadows", ctx.owner(PASS_SHADOWS))
                         .depth(lighting.atlas, Attach::Keep)
@@ -461,6 +975,9 @@ impl RenderFeature for Meshes {
                         .buffer(res.instances, BufferAccess::StorageRead)
                         .buffer(res.indices, BufferAccess::Index)
                         .buffer(materials.openpbr, BufferAccess::StorageRead)
+                        .buffer(out.visible, BufferAccess::StorageRead)
+                        .buffer(out.frames, BufferAccess::StorageRead)
+                        .buffer(out.args, BufferAccess::Indirect)
                         .finish()?;
                 }
             }
@@ -468,19 +985,23 @@ impl RenderFeature for Meshes {
                 let res = self.res.ok_or("meshes: no upload this frame")?;
                 let lighting = self.lighting.ok_or("meshes need the Lighting feature")?;
                 let materials = self.materials.ok_or("meshes need the Materials feature")?;
-                for (v, vt) in ctx.view_targets.iter().enumerate() {
-                    if self.view_draws[v].1 == 0 {
-                        continue;
+                let out = self.cull.ok_or("meshes: not culled this frame")?;
+                if !self.order.is_empty() {
+                    for (v, vt) in ctx.view_targets.iter().enumerate() {
+                        let pass = graph
+                            .render_pass("meshes forward", ctx.owner(PASS_VIEW0 + v as u32))
+                            .color(vt.color, Attach::Keep)
+                            .color(vt.motion, Attach::Keep)
+                            .depth(vt.depth, Attach::Keep)
+                            .buffer(res.vertices, BufferAccess::StorageRead)
+                            .buffer(res.instances, BufferAccess::StorageRead)
+                            .buffer(res.indices, BufferAccess::Index)
+                            .buffer(materials.openpbr, BufferAccess::StorageRead)
+                            .buffer(out.visible, BufferAccess::StorageRead)
+                            .buffer(out.frames, BufferAccess::StorageRead)
+                            .buffer(out.args, BufferAccess::Indirect);
+                        lighting.declare(pass).finish()?;
                     }
-                    let pass = graph
-                        .render_pass("meshes forward", ctx.owner(PASS_VIEW0 + v as u32))
-                        .color(vt.color, Attach::Keep)
-                        .depth(vt.depth, Attach::Keep)
-                        .buffer(res.vertices, BufferAccess::StorageRead)
-                        .buffer(res.instances, BufferAccess::StorageRead)
-                        .buffer(res.indices, BufferAccess::Index)
-                        .buffer(materials.openpbr, BufferAccess::StorageRead);
-                    lighting.declare(pass).finish()?;
                 }
                 self.viewports.clear();
                 self.viewports.extend(ctx.views.iter().map(|v| v.viewport));
@@ -497,12 +1018,37 @@ impl RenderFeature for Meshes {
             let enc = ctx.encoder()?;
             gpu.vertices.upload(enc)?;
             gpu.indices.upload(enc)?;
-            enc.upload(&gpu.instances, 0, bytemuck::cast_slice(&self.records))?;
+            let bytes = |runs: &[std::ops::Range<usize>], size: usize| runs.iter().map(|r| r.len()).sum::<usize>() * size;
+            self.last_instance_upload_bytes.store((bytes(&gpu.instances.dirty_runs(), std::mem::size_of::<InstanceGpu>()) + bytes(&gpu.items.dirty_runs(), std::mem::size_of::<CullItem>())) as u64, Ordering::Relaxed);
+            gpu.instances.upload(enc)?;
+            gpu.items.upload(enc)?;
+            return Ok(());
+        }
+        if (PASS_CULL0..PASS_CULL0 + CULL_PASSES).contains(&pass) {
+            return gpu.culler.execute(pass - PASS_CULL0, ctx);
+        }
+        let out = self.cull.ok_or("meshes: not culled this frame")?;
+        if pass == PASS_STATISTICS {
+            let stats = self.statistics_res.ok_or("meshes: no statistics this frame")?;
+            let (args, stats) = (ctx.buffer(out.args)?.clone(), ctx.buffer(stats)?.clone());
+            let size = out.view_count as u64 * out.batch_count as u64 * cull::DRAW_ARGS_SIZE;
+            ctx.encoder()?.copy_buffer(&args, 0, &stats, 0, size);
             return Ok(());
         }
         let materials = self.materials.ok_or("meshes need the Materials feature")?;
-        let mesh_set = ctx.binding_set(&gpu.mesh_layout, [PassBinding::Buffer(res.vertices), PassBinding::Buffer(res.instances), PassBinding::Buffer(materials.openpbr)])?;
+        let mesh_set = ctx.binding_set(
+            &gpu.mesh_layout,
+            [
+                PassBinding::Buffer(res.vertices),
+                PassBinding::Buffer(res.instances),
+                PassBinding::Buffer(materials.openpbr),
+                PassBinding::Buffer(out.visible),
+                PassBinding::Buffer(out.frames),
+            ],
+        )?;
+        let args = ctx.buffer(out.args)?.clone();
         let view_set = self.view_set.as_ref().ok_or("meshes: not built")?;
+        let draw = Draws { culler: &gpu.culler, out, args: &args };
         if pass == PASS_SHADOWS {
             let atlas = self.lighting.ok_or("meshes: no lighting")?.atlas_size;
             let rp = ctx.render()?;
@@ -511,28 +1057,20 @@ impl RenderFeature for Meshes {
             rp.set_binding_set(2, &gpu.empty_set);
             rp.set_binding_set(3, &mesh_set);
             rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
-            for sv in self.shadow_views.as_slice() {
+            for (k, sv) in self.shadow_views.as_slice().iter().enumerate() {
                 let [x, y, w, h] = sv.rect;
                 if x + w > atlas || y + h > atlas {
                     continue;
                 }
                 rp.set_viewport(x as f32, y as f32, w as f32, h as f32);
                 rp.set_scissor(x, y, w, h);
-                rp.set_immediates(0, &immediates(sv.clip_from_render, sv.view));
-                let (start, count) = self.view_draws[sv.view as usize];
-                for d in &self.draws[start as usize..(start + count) as usize] {
-                    if d.cast_shadows {
-                        rp.draw_indexed(d.first_index..d.first_index + d.indices, 0, d.record..d.record + 1);
-                    }
-                }
+                draw.record(rp, self.view_count + k as u32, sv.clip_from_render, sv.view);
             }
             return Ok(());
         }
         let v = (pass - PASS_VIEW0) as usize;
         let lighting = self.lighting.ok_or("meshes: no lighting")?;
-        let light_set = ctx.binding_set(
-            &gpu.lighting_layout,
-lighting.bindings())?;
+        let light_set = ctx.binding_set(&gpu.lighting_layout, lighting.bindings())?;
         let vp = self.viewports[v];
         let rp = ctx.render()?;
         rp.set_viewport(vp.x as f32, vp.y as f32, vp.width as f32, vp.height as f32);
@@ -542,11 +1080,7 @@ lighting.bindings())?;
         rp.set_binding_set(2, &light_set);
         rp.set_binding_set(3, &mesh_set);
         rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
-        rp.set_immediates(0, &immediates(Mat4::IDENTITY, v as u32));
-        let (start, count) = self.view_draws[v];
-        for d in &self.draws[start as usize..(start + count) as usize] {
-            rp.draw_indexed(d.first_index..d.first_index + d.indices, 0, d.record..d.record + 1);
-        }
+        draw.record(rp, v as u32, Mat4::IDENTITY, v as u32);
         Ok(())
     }
 
@@ -554,14 +1088,46 @@ lighting.bindings())?;
         if let Some(gpu) = &mut self.gpu {
             gpu.vertices.commit();
             gpu.indices.commit();
+            gpu.instances.commit();
+            gpu.items.commit();
         }
     }
 }
 
-/// The `Draw` immediates: a matrix and a view index, padded to the struct's 80 bytes.
-fn immediates(m: Mat4, view: u32) -> [u8; 80] {
+/// Records one cull view's draws.
+struct Draws<'a> {
+    culler: &'a Culler,
+    out: CullOutput,
+    args: &'a render_core::gpu::Buffer,
+}
+
+impl Draws<'_> {
+    /// Draws cull view `cull_view` with `clip` (shadow views; unused by forward passes),
+    /// placing instances with camera view `view`'s frame-table row.
+    fn record(&self, rp: &mut render_core::gpu::RenderPass, cull_view: u32, clip: Mat4, view: u32) {
+        let o = &self.out;
+        if o.batch_count == 0 {
+            return;
+        }
+        if self.culler.uses_first_instance() {
+            rp.set_immediates(0, &immediates(clip, view, 0, o.frame_count));
+            rp.multi_draw_indexed_indirect(self.args, o.view_args(cull_view), o.batch_count);
+        } else {
+            for b in 0..o.batch_count {
+                rp.set_immediates(0, &immediates(clip, view, self.culler.list_start(cull_view, b), o.frame_count));
+                rp.draw_indexed_indirect(self.args, o.draw_args(cull_view, b));
+            }
+        }
+    }
+}
+
+/// The `Draw` immediates (80 bytes): a matrix, the view (frame-table row), the list start
+/// added to `instance_index`, and the frame table's row length.
+fn immediates(m: Mat4, view: u32, base: u32, frame_count: u32) -> [u8; 80] {
     let mut out = [0u8; 80];
     out[..64].copy_from_slice(bytemuck::cast_slice(&m.to_cols_array()));
     out[64..68].copy_from_slice(&view.to_le_bytes());
+    out[68..72].copy_from_slice(&base.to_le_bytes());
+    out[72..76].copy_from_slice(&frame_count.to_le_bytes());
     out
 }

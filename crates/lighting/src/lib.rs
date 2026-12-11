@@ -35,7 +35,7 @@ mod queue;
 pub use atmosphere::{AtmosphereDesc, AtmosphereId, MAX_ATMOSPHERES};
 pub use cascade::{Cascade, CascadeConfig, Cascades, MAX_CASCADES};
 pub use feature::{DEFAULT_ATLAS_SIZE, Lighting, ResolvedLight};
-pub use environment::{EnvironmentDesc, EnvironmentId, MAX_ENVIRONMENTS, MAX_PROBES, PROBE_MIPS, PROBE_SIZE, Radiance};
+pub use environment::{AtmosphereAmbient, EnvironmentDesc, EnvironmentId, MAX_ENVIRONMENTS, MAX_PROBES, PROBE_MIPS, PROBE_SIZE, Radiance};
 pub use gpu::{GROUP2_ENTRIES, LightRecordGpu, LightingFrame, MAX_SHADOW_VIEWS, SHADOW_RECORD_ENTRIES, ShadowView, ShadowViews};
 pub use light::{AU, DirectionalLight, Illuminance, Light, LightId, SUN_INTENSITY_CD, Source};
 pub use queue::LightQueue;
