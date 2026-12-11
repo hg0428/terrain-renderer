@@ -1,0 +1,8 @@
+/target
+.DS_Store
+# Photos used as quality targets: large and not ours to redistribute.
+/reference-images/
+# Simulator worlds and exports used by lab experiments (regenerate with the planet CLI).
+/lab/data/
+# Lab outputs (renders, timings).
+/lab/out/
