@@ -187,3 +187,11 @@ Found by tracing posts that the dedicated account's For You feed surfaced. Follo
 - **@starburstw_, @gensfx:** Roblox cloud demo posts with no technique, repo or write-up (x-showcase, Round 5 skips). @gensfx's profile says sound designer, with 175 followers.
 - **@janekm:** DemoBench, a coding benchmark for 4 KiB demos on a fictional machine. Not a rendering technique.
 - **@VFX_Therapy:** reposts VFX clips with one-line captions. No technique.
+
+## Round 6 accounts (added 2026-12-12, from a repo Hudson sent)
+
+### Sky and clouds
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@OdinLovis](https://x.com/OdinLovis) | Lovis Odin, GitHub [lovisdotio](https://github.com/lovisdotio) (11.9k followers on 2026-12-12; profile: "AI / Technical Artist / ComfyUI expert", ML creative engineer, San Francisco; a third-party page names his employer as fal). He posts agent-built graphics demos with the prompt and source. **Cloud Lab** is a high-quality WebGL 2 volumetric cloud renderer with **no licence**, so it's ideas only. Ask him for MIT if we want to port shader code. Mostly ComfyUI and generative-AI posts otherwise. | [Cloud Lab post](https://x.com/OdinLovis/status/2131825651758125216) (229 likes, 197 bookmarks) · [repo](https://github.com/lovisdotio/cloud-lab) · [demo](https://cloud-lab-lovis.vercel.app/). See x-showcase #54. |
