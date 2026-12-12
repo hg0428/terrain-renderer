@@ -22,7 +22,7 @@ use shaders::compose::Link;
 
 use crate::medium::{
     AEROSOL_EXTINCTION, AEROSOL_SCALE_HEIGHT, AEROSOL_SCATTERING_ALBEDO, FOG_BACKWARD_G, FOG_EXTINCTION,
-    FOG_FORWARD_G, FOG_FORWARD_WEIGHT, FOG_MAX, FOG_MIN, FOG_SCATTERING_ALBEDO, HEIGHT_X, HEIGHT_Z,
+    FOG_FORWARD_G, FOG_FORWARD_WEIGHT, FOG_MAX, FOG_MIN, FOG_MULTIPLE_SCATTERING, FOG_MS_VERTICAL_ATTENUATION, FOG_SCATTERING_ALBEDO, DENSITY_X, DENSITY_Y, DENSITY_Z, HEIGHT_X, HEIGHT_Z,
     INVERSION_TOP, NOISE_N, NOISE_TILE, WORLD_MIN_X, WORLD_MIN_Z, WORLD_SIZE_X, WORLD_SIZE_Z,
 };
 use crate::reference::{CpuAtmosphereLuts, IntegratorSettings};
@@ -110,6 +110,8 @@ fn fog_link() -> Link {
         .constant("FOG_FORWARD_G", fmt_f32(FOG_FORWARD_G))
         .constant("FOG_BACKWARD_G", fmt_f32(FOG_BACKWARD_G))
         .constant("FOG_FORWARD_WEIGHT", fmt_f32(FOG_FORWARD_WEIGHT))
+        .constant("FOG_MULTIPLE_SCATTERING", fmt_f32(FOG_MULTIPLE_SCATTERING))
+        .constant("FOG_MS_VERTICAL_ATTENUATION", fmt_f32(FOG_MS_VERTICAL_ATTENUATION))
         .constant("FOG_MIN_X", fmt_f32(FOG_MIN.x))
         .constant("FOG_MIN_Y", fmt_f32(FOG_MIN.y))
         .constant("FOG_MIN_Z", fmt_f32(FOG_MIN.z))
@@ -274,6 +276,8 @@ pub struct GpuRenderer {
     tables: AtmosphereTables,
     noise_texture: Texture,
     noise_sampler: Sampler,
+    density_texture: Texture,
+    density_sampler: Sampler,
     lut_sampler: Sampler,
     height_buffer: Buffer,
     params_buffer: Buffer,
@@ -318,6 +322,27 @@ impl GpuRenderer {
             anisotropy: 1,
         })?;
 
+        let density_texture = device.create_texture(&TextureDesc {
+            label: "baked valley density",
+            width: DENSITY_X as u32,
+            height: DENSITY_Y as u32,
+            depth_or_layers: DENSITY_Z as u32,
+            mip_levels: 1,
+            dimension: TextureDimension::D3,
+            format: Format::Rg16Float,
+            usage: TextureUsage::SAMPLED | TextureUsage::COPY_DST,
+            pool: MemoryPool::TEXTURES,
+        })?;
+        device.write_texture(&density_texture, 0, cast_slice(&scene.density.data))?;
+        let density_sampler = device.create_sampler(&SamplerDesc {
+            label: "density clamp linear",
+            mag: Filter::Linear,
+            min: Filter::Linear,
+            mip: Filter::Nearest,
+            address: AddressMode::Clamp,
+            anisotropy: 1,
+        })?;
+
         let height_buffer = device.create_buffer_init(
             &BufferDesc { label: "heightfield", size: 0, usage: BufferUsage::STORAGE, pool: MemoryPool::BUFFERS },
             cast_slice(&scene.heightfield.heights),
@@ -340,6 +365,8 @@ impl GpuRenderer {
                 BindingKind::Storage { read_only: true },
                 BindingKind::Storage { read_only: true },
                 BindingKind::Storage { read_only: false },
+                BindingKind::Texture { sample: SampleKind::Float { filterable: true }, dimension: TextureDimension::D3 },
+                BindingKind::Sampler { filtering: true },
             ],
         })?;
         let fog_shader = compile(&mut shaders, &device, "valley fog", &fog_link())?;
@@ -359,6 +386,8 @@ impl GpuRenderer {
             tables,
             noise_texture,
             noise_sampler,
+            density_texture,
+            density_sampler,
             lut_sampler,
             height_buffer,
             params_buffer,
@@ -405,6 +434,8 @@ impl GpuRenderer {
                 Binding::Buffer(&self.height_buffer),
                 Binding::Buffer(&self.params_buffer),
                 Binding::Buffer(&output),
+                Binding::Texture(self.density_texture.view()),
+                Binding::Sampler(&self.density_sampler),
             ],
         )?;
         self.output_buffer = Some(output);

@@ -162,6 +162,18 @@ fn cases() -> Vec<Case> {
                 let thickness = 0.0005 * (1000f32.powf(r.unit() as f32));
                 *env_layer = EnvLayer::snow(coverage, col(&mut r), u(0.05, 1.0, &mut r), thickness);
                 env_layer.ior = u(1.1, 1.8, &mut r);
+                env_layer.scattering = 30.0 * 1000f32.powf(r.unit() as f32);
+                env_layer.forward = match r.below(4) {
+                    0 => 0.0,
+                    1 => r.unit() as f32 * 0.3,
+                    _ => r.unit() as f32,
+                };
+                env_layer.normal = if r.below(3) == 0 {
+                    Vec3::ZERO
+                } else {
+                    let perturbed = n + unit_vec(&mut r) * u(0.05, 0.65, &mut r);
+                    if perturbed.length_squared() > 1e-8 { perturbed.normalize() } else { n }
+                };
             } else {
                 env_layer.kind = env::NONE;
                 env_layer.coverage = w(&mut r);
@@ -222,12 +234,18 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.env0.roughness", 'f', f(s.env0.roughness)),
         ("s.env0.ior", 'f', f(s.env0.ior)),
         ("s.env0.thickness", 'f', f(s.env0.thickness)),
+        ("s.env0.normal", 'f', v3(s.env0.normal)),
+        ("s.env0.scattering", 'f', f(s.env0.scattering)),
+        ("s.env0.forward", 'f', f(s.env0.forward)),
         ("s.env1.kind", 'u', f(s.env1.kind as f32)),
         ("s.env1.coverage", 'f', f(s.env1.coverage)),
         ("s.env1.color", 'f', v3(s.env1.color)),
         ("s.env1.roughness", 'f', f(s.env1.roughness)),
         ("s.env1.ior", 'f', f(s.env1.ior)),
         ("s.env1.thickness", 'f', f(s.env1.thickness)),
+        ("s.env1.normal", 'f', v3(s.env1.normal)),
+        ("s.env1.scattering", 'f', f(s.env1.scattering)),
+        ("s.env1.forward", 'f', f(s.env1.forward)),
         ("s.profile", 'u', f(s.profile as f32)),
     ]
 }

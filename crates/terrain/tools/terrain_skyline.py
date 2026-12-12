@@ -61,6 +61,32 @@ class ElevationGrid:
         self.dy = (self.north - self.south) / self.height
         self.source = sidecar.get("source", "")
 
+    @classmethod
+    def from_array(cls, data: np.ndarray, west: float, south: float, east: float,
+                   north: float, source: str = "array") -> "ElevationGrid":
+        """Build a grid from an in-memory north-up array (row 0 = north edge),
+        pixel-centre registration with cell edges at the bounds — the same
+        contract as the on-disk raster pairs."""
+        grid = cls.__new__(cls)
+        grid.height, grid.width = data.shape
+        grid.west, grid.south, grid.east, grid.north = west, south, east, north
+        grid.data = np.ascontiguousarray(data, dtype=np.float32)
+        grid.dx = (east - west) / grid.width
+        grid.dy = (north - south) / grid.height
+        grid.source = source
+        return grid
+
+    @classmethod
+    def load_global_npy(cls, npy_path: str | Path) -> "ElevationGrid":
+        """The prepare_base.py global cache: float32 rows in netCDF source order
+        (south-to-north), which the PNG conversion flips north-up — mirror that
+        here. Registration is the heightmap contract: pixel centres spanning
+        lon -180..180 left-to-right, lat 90..-90 top-to-bottom."""
+        raw = np.load(npy_path)
+        north_up = raw[::-1]
+        return cls.from_array(north_up, -180.0, -90.0, 180.0, 90.0,
+                              source=f"global base cache {npy_path}")
+
     def contains(self, lat, lon) -> np.ndarray:
         lat = np.asarray(lat, dtype=np.float64)
         lon = np.asarray(lon, dtype=np.float64)
@@ -104,6 +130,100 @@ class ElevationGrid:
         """Replace NaN samples in place. Coverage analysis uses fill=0 (sea
         level) so missing ocean tiles read as flat sea rather than holes."""
         np.nan_to_num(self.data, nan=fill, copy=False)
+
+
+class CompositeGrid:
+    """A priority-ordered stack of elevation grids, highest detail first —
+    the offline mirror of how the cooker composites zones. Each sample reads
+    the first layer that returns a finite value; layers beneath fill the gaps.
+    The interface matches ElevationGrid so the skyline engine is agnostic."""
+
+    def __init__(self, layers: list):
+        if not layers:
+            raise ValueError("CompositeGrid needs at least one layer")
+        self.layers = list(layers)
+
+    def sample(self, lat, lon) -> np.ndarray:
+        lat = np.asarray(lat, dtype=np.float64)
+        lon = np.asarray(lon, dtype=np.float64)
+        shape = np.broadcast(lat, lon).shape
+        if self._layers_solid():
+            return self._sample_priority(lat, lon, shape)
+        out = np.full(shape, np.nan)
+        remaining = np.ones(shape, dtype=bool)
+        for layer in self.layers:
+            if not remaining.any():
+                break
+            value = layer.sample(lat, lon)
+            take = remaining & np.isfinite(value)
+            out[take] = value[take]
+            remaining &= ~np.isfinite(value)
+        return out
+
+    def _layers_solid(self) -> bool:
+        """True when every layer is finite everywhere inside its own bounds —
+        verified once per grid. Under that condition the priority winner is
+        exactly the highest-priority layer whose bounds contain the point, so
+        sampling needs one bilinear pass instead of one per layer. Verified
+        data property of the validation rasters (all report 100% valid), not
+        an assumption baked into the format."""
+        if not hasattr(self, "_solid_cache"):
+            solid = True
+            for layer in self.layers:
+                data = getattr(layer, "data", None)
+                if data is None or not np.isfinite(data).all():
+                    solid = False
+                    break
+            self._solid_cache = solid
+        return self._solid_cache
+
+    def _sample_priority(self, lat, lon, shape) -> np.ndarray:
+        out = np.full(shape, np.nan)
+        # Winner determination: the highest-priority layer whose bounds contain
+        # each point. Containment masks are cheap boolean passes; each point is
+        # then bilinearly interpolated exactly once, in its winning layer only.
+        winner = np.full(shape, -1, dtype=np.int64)
+        unassigned = np.ones(shape, dtype=bool)
+        for index, layer in enumerate(self.layers):
+            if not unassigned.any():
+                break
+            inside = layer.contains(lat, lon)
+            take = inside & unassigned
+            winner[take] = index
+            unassigned &= ~inside
+        for index, layer in enumerate(self.layers):
+            sel = winner == index
+            if not sel.any():
+                continue
+            value = layer.sample(lat[sel] if lat.shape == sel.shape else lat,
+                                 lon[sel] if lon.shape == sel.shape else lon)
+            out[sel] = value
+        return out
+
+    def sample_layer(self, lat, lon) -> np.ndarray:
+        """Which layer (0 = highest priority) provides each sample; -1 where
+        no layer covers. Used to attribute skyline points to resolution tiers."""
+        lat = np.asarray(lat, dtype=np.float64)
+        lon = np.asarray(lon, dtype=np.float64)
+        shape = np.broadcast(lat, lon).shape
+        out = np.full(shape, -1, dtype=np.int64)
+        remaining = np.ones(shape, dtype=bool)
+        for index, layer in enumerate(self.layers):
+            if not remaining.any():
+                break
+            value = layer.sample(lat, lon)
+            take = remaining & np.isfinite(value)
+            out[take] = index
+            remaining &= ~np.isfinite(value)
+        return out
+
+    def contains(self, lat, lon) -> np.ndarray:
+        lat = np.asarray(lat, dtype=np.float64)
+        lon = np.asarray(lon, dtype=np.float64)
+        inside = np.zeros(np.broadcast(lat, lon).shape, dtype=bool)
+        for layer in self.layers:
+            inside |= layer.contains(lat, lon)
+        return inside
 
 
 def destination(lat_deg, lon_deg, azimuth_deg, angular_distance_rad):

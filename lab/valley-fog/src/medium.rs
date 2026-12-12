@@ -1,4 +1,4 @@
-//! World-space synthetic valley, heightfield and inversion-fog density field.
+//! World-space Rosengarten heightfield and inversion-fog density/lighting fields.
 //!
 //! The heightfield and noise are data, not camera state: every density evaluation is a function
 //! of world position only. The GPU renderer samples the same arrays that this CPU reference
@@ -6,20 +6,35 @@
 
 use glam::Vec3;
 
-/// Heightmap texel counts. The spacing is deliberately broader than the smallest terrain
-/// wavelength used by the synthetic generator, so the demo ray intersection cannot skip a ridge.
-pub const HEIGHT_X: usize = 256;
-pub const HEIGHT_Z: usize = 256;
-pub const WORLD_MIN_X: f32 = -30_000.0;
-pub const WORLD_MIN_Z: f32 = -28_000.0;
-pub const WORLD_SIZE_X: f32 = 60_000.0;
-pub const WORLD_SIZE_Z: f32 = 56_000.0;
+/// Heightmap texel counts. This is a deliberately downsampled static copy of the Rosengarten DEM;
+/// it is experiment input, not the production terrain-page representation.
+pub const HEIGHT_X: usize = 512;
+pub const HEIGHT_Z: usize = 384;
+pub const WORLD_MIN_X: f32 = -19_200.0;
+pub const WORLD_MIN_Z: f32 = -20_450.0;
+pub const WORLD_SIZE_X: f32 = 38_400.0;
+pub const WORLD_SIZE_Z: f32 = 40_900.0;
 
 /// Tiled noise texture. One tile is 8192 m in every axis before the density function's
 /// anisotropic scaling. Values are stored as f16 on the GPU; the CPU keeps the same quantized
 /// values in f32 so both sides sample one density field.
 pub const NOISE_N: usize = 128;
 pub const NOISE_TILE: f32 = 8192.0;
+
+/// Baked unit-strength fog-density texture dimensions. The texture covers `FOG_MIN..FOG_MAX`;
+/// x/z horizontal texels are about 86/162 m and y texels about 14 m. Two f16 channels store the
+/// two independent basins, so runtime valley strengths remain data rather than camera state.
+pub const DENSITY_X: usize = 256;
+pub const DENSITY_Y: usize = 96;
+pub const DENSITY_Z: usize = 192;
+
+/// Lower-resolution directional lighting/acceleration texture over the same fog box. Optical
+/// depth is horizontally smoother than density because it is an integral upstream, so the lighting
+/// grid can be coarser without changing the authored density input. Channels are documented on
+/// [`LightingField`].
+pub const LIGHT_X: usize = 96;
+pub const LIGHT_Y: usize = 48;
+pub const LIGHT_Z: usize = 64;
 
 /// Valley inversion and aerosol constants. `FOG_EXTINCTION` is a peak extinction coefficient
 /// (1/m), not a mass density. At 1.2e-3/m the meteorological visibility of dense fog is about
@@ -38,12 +53,20 @@ pub const AEROSOL_SCALE_HEIGHT: f32 = 750.0;
 pub const FOG_FORWARD_G: f32 = 0.82;
 pub const FOG_BACKWARD_G: f32 = -0.15;
 pub const FOG_FORWARD_WEIGHT: f32 = 0.86;
+/// Isotropic multiple-scattering closure for the slab-like inversion cloud, expressed as an
+/// additional phase-equivalent radiance per unit scattering coefficient. 0.13 is approximately
+/// 0.65 * mu_sun / pi for the demo sun elevation: the bright top of an optically thick bank is a
+/// substantial fraction of a Lambertian snow surface, while the exponential in the integrator
+/// closes off the underside. This is a documented two-stream-style closure, not a free ambient
+/// colour; it is driven by the transmitted sun and by vertical optical depth.
+pub const FOG_MULTIPLE_SCATTERING: f32 = 0.13;
+pub const FOG_MS_VERTICAL_ATTENUATION: f32 = 0.65;
 
 /// Fog bounding box used for empty-space skipping. It includes the spill plume and the noisy
 /// inversion-top displacement. The second, clear valley is inside it only so its independently
 /// controlled density can be enabled without changing the bounds.
-pub const FOG_MIN: Vec3 = Vec3::new(-18_000.0, 1_100.0, -14_000.0);
-pub const FOG_MAX: Vec3 = Vec3::new(19_000.0, 2_420.0, 8_000.0);
+pub const FOG_MIN: Vec3 = Vec3::new(-16_000.0, 1_100.0, -12_000.0);
+pub const FOG_MAX: Vec3 = Vec3::new(6_000.0, 2_420.0, 19_000.0);
 
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -155,22 +178,23 @@ pub fn sample_noise(data: &[f32], p: Vec3, scale: Vec3, offset: Vec3) -> f32 {
     mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z)
 }
 
-/// Synthetic Alpine heightfield stored as a regular grid. A real cooked elevation tile can fill
-/// the same structure; the medium does not depend on the synthetic generator.
+/// Regular-grid Rosengarten heightfield used by the isolated experiment. Production terrain
+/// supplies depth/visibility through the interfaces in the integration document instead.
 pub struct Heightfield {
     pub heights: Vec<f32>,
 }
 
 impl Heightfield {
-    pub fn synthetic() -> Self {
-        let mut heights = vec![0.0; HEIGHT_X * HEIGHT_Z];
-        for iz in 0..HEIGHT_Z {
-            for ix in 0..HEIGHT_X {
-                let x = WORLD_MIN_X + WORLD_SIZE_X * ix as f32 / (HEIGHT_X - 1) as f32;
-                let z = WORLD_MIN_Z + WORLD_SIZE_Z * iz as f32 / (HEIGHT_Z - 1) as f32;
-                heights[iz * HEIGHT_X + ix] = synthetic_height(x, z);
-            }
-        }
+    /// Resampled TINITALY Rosengarten elevation input (see `assets/README.md`). The experiment
+    /// uses real terrain because valley/inversion behaviour depends on the actual coupled shape
+    /// of ridges, saddles and basins; the medium itself remains independently parameterised.
+    pub fn rosengarten() -> Self {
+        let bytes = include_bytes!("../assets/rosengarten-512x384.f32");
+        assert_eq!(bytes.len(), HEIGHT_X * HEIGHT_Z * 4);
+        let heights = bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
         Heightfield { heights }
     }
 
@@ -199,8 +223,8 @@ impl Heightfield {
     }
 
     /// First intersection with the bilinear heightfield, using a 100 m bracket and bisection.
-    /// The synthetic terrain's narrowest large features are several hundred metres across and the
-    /// height data itself is bilinear, so this is a geometry lookup for the demo—not the proposed
+    /// The downsampled DEM's narrowest represented features are still broad compared with this
+    /// bracket, and the height data itself is bilinear. This is a geometry lookup for the demo—not the proposed
     /// production terrain interface. Production compositing must instead use the rendered depth.
     pub fn intersect(&self, origin: Vec3, dir: Vec3, max_distance: f32) -> Option<f32> {
         // Clip to the horizontal heightfield rectangle. If the ray starts inside it, t0 is zero.
@@ -296,48 +320,6 @@ impl Heightfield {
     }
 }
 
-fn value_noise2(x: f32, z: f32) -> f32 {
-    let ix = x.floor() as i32;
-    let iz = z.floor() as i32;
-    let fx = x - x.floor();
-    let fz = z - z.floor();
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uz = fz * fz * (3.0 - 2.0 * fz);
-    let h = |x, z| lattice_hash(x, z, 19_991);
-    let a = h(ix, iz);
-    let b = h(ix + 1, iz);
-    let c = h(ix, iz + 1);
-    let d = h(ix + 1, iz + 1);
-    mix(mix(a, b, ux), mix(c, d, ux), uz)
-}
-
-fn fbm2(x: f32, z: f32) -> f32 {
-    let mut v = 0.0;
-    let mut amp = 0.54;
-    let mut freq = 1.0;
-    let mut norm = 0.0;
-    for _ in 0..4 {
-        v += amp * value_noise2(x * freq, z * freq);
-        norm += amp;
-        amp *= 0.52;
-        freq *= 2.0;
-    }
-    v / norm
-}
-
-fn ridge_noise(x: f32, z: f32) -> f32 {
-    // Deterministic broad sine/cosine roughness for the static height data. It is baked once;
-    // runtime terrain sampling reads only the grid.
-    let a = (x * 0.00021 + z * 0.00013).sin();
-    let b = (x * 0.00011 - z * 0.00019 + 1.7).cos();
-    let c = ((x + z) * 0.000047 + 0.4).sin();
-    0.45 * a + 0.35 * b + 0.2 * c
-}
-
-fn gaussian(delta: f32, width: f32) -> f32 {
-    (-(delta * delta) / (width * width)).exp()
-}
-
 fn capsule_distance(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32) -> (f32, f32) {
     let px = x - ax;
     let pz = z - az;
@@ -349,39 +331,6 @@ fn capsule_distance(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32) -> (f32,
     ((dx * dx + dz * dz).sqrt(), t)
 }
 
-fn synthetic_height(x: f32, z: f32) -> f32 {
-    let rough = ridge_noise(x, z);
-    // Two static detail octaves are baked into the height data. Their shortest useful wavelength
-    // stays above two heightfield texels (~470 m), so both the bilinear surface and the 100 m ray
-    // bracket represent the same terrain rather than hiding detail the intersection cannot resolve.
-    let detail = fbm2(x / 2_700.0, z / 2_700.0) - 0.5;
-    let detail2 = fbm2(x / 1_050.0 + 31.7, z / 1_050.0 - 8.2) - 0.5;
-    let mut h = 1360.0 + 240.0 * rough + 190.0 * detail + 82.0 * detail2;
-
-    // Foreground ridge (the occluder), then an emergent broken ridge in the fog basin, then the
-    // farther ridge and a high distant range. The z values are north-positive; the demo camera
-    // is south of them looking north.
-    let fg_mod = 0.82 + 0.18 * (x * 0.00013).sin() + 0.08 * (x * 0.00041 + 0.6).cos();
-    h += 1180.0 * gaussian(z - 8_200.0, 1_950.0) * fg_mod;
-
-    let emergent_mod = 0.62 + 0.38 * (x * 0.00019 + 1.1).sin();
-    h += 1780.0 * gaussian(z - 100.0, 1_250.0) * gaussian(x + 2_500.0, 8_500.0) * emergent_mod;
-
-    let far_mod = 0.80 + 0.20 * (x * 0.00009 - 0.3).sin() + 0.10 * (x * 0.00031).cos();
-    h += 1450.0 * gaussian(z + 6_800.0, 3_400.0) * far_mod;
-    h += 2600.0 * gaussian(z + 18_500.0, 6_500.0) * (0.72 + 0.28 * (x * 0.00007 + 0.8).cos());
-
-    // Carve two independent elongated basins. Basin one is the foggy left/central valley in the
-    // demo. Basin two is adjacent and normally clear. Carving after adding the ridges makes the
-    // inversion confinement visible rather than painted onto flat ground.
-    let (d1, _) = capsule_distance(x, z, -14_000.0, 5_000.0, 2_000.0, -3_000.0);
-    let (d2, _) = capsule_distance(x, z, 7_000.0, 6_000.0, 17_000.0, -5_000.0);
-    let v1 = smoothstep(6_800.0, 2_600.0, d1);
-    let v2 = smoothstep(6_000.0, 2_400.0, d2);
-    h -= 720.0 * v1 + 620.0 * v2;
-    h.max(850.0)
-}
-
 fn capsule_mask(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32, width: f32, soft: f32) -> f32 {
     let (d, _) = capsule_distance(x, z, ax, az, bx, bz);
     smoothstep(width, width - soft, d)
@@ -390,10 +339,17 @@ fn capsule_mask(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32, width: f32, 
 /// Horizontal valley confinement. Returns (foggy basin, adjacent independently controlled basin,
 /// low-saddle spill). All three are world-space masks independent of camera position.
 pub fn valley_masks(x: f32, z: f32) -> Vec3 {
-    let basin1 = capsule_mask(x, z, -14_000.0, 5_000.0, 2_000.0, -3_000.0, 6_800.0, 2_000.0);
-    let basin2 = capsule_mask(x, z, 7_000.0, 6_000.0, 17_000.0, -5_000.0, 6_000.0, 1_700.0);
-    let (spill_d, spill_t) = capsule_distance(x, z, -2_000.0, -2_500.0, -7_000.0, -12_000.0);
-    let spill = smoothstep(2_100.0, 700.0, spill_d) * (1.0 - 0.55 * spill_t);
+    // Main basin: the long west-side Rosengarten valley whose floor stays mostly between 700 and
+    // 1500 m for 18 km. The width is broad enough to include its tributary slopes; the bake's
+    // terrain-confinement term removes the air above ridges inside that envelope.
+    let basin1 = capsule_mask(x, z, -12_000.0, 10_000.0, -10_000.0, -8_000.0, 5_200.0, 2_000.0);
+    // Adjacent northern valley. It is controlled separately and is clear in the canonical outside
+    // frame, making the inversion confinement obvious instead of looking like a global fog plane.
+    let basin2 = capsule_mask(x, z, -14_000.0, 12_000.0, -7_000.0, 18_000.0, 4_500.0, 1_700.0);
+    // A lower saddle/spill branch toward the high central ridge. It is deliberately weaker with
+    // distance, so plumes form through the gap instead of the fog becoming a uniform rectangle.
+    let (spill_d, spill_t) = capsule_distance(x, z, -9_000.0, 2_000.0, -4_000.0, 3_000.0);
+    let spill = smoothstep(2_200.0, 700.0, spill_d) * (1.0 - 0.55 * spill_t);
     Vec3::new(basin1, basin2, spill)
 }
 
@@ -419,49 +375,297 @@ impl MediumDensity {
     }
 }
 
-/// Local fog/aerosol density at a world position. This is the one CPU-side density function whose
-/// arithmetic is mirrored statement-for-statement in `fog.wesl`.
-pub fn medium_density_at(heightfield: &Heightfield, noise: &[f32], p: Vec3, valley_strengths: [f32; 2]) -> MediumDensity {
-    let masks = valley_masks(p.x, p.z);
-    let mut horizontal = valley_strengths[0] * masks.x + valley_strengths[1] * masks.y + 0.42 * valley_strengths[0] * masks.z;
-    horizontal = horizontal.clamp(0.0, 1.35);
-
-    // Height-dependent background aerosol. This is intentionally small compared with both the
-    // atmosphere's standard Mie term and the fog bank; it represents the local humid valley
-    // aerosol increment and falls off with altitude.
-    let aerosol_height = (p.y - 1250.0).max(0.0);
-    let aerosol = AEROSOL_EXTINCTION * (-aerosol_height / AEROSOL_SCALE_HEIGHT).exp() * (0.35 + 0.65 * horizontal.min(1.0));
-
+fn procedural_fog_shape(heightfield: &Heightfield, noise: &[f32], p: Vec3, horizontal: f32) -> f32 {
     if horizontal <= 0.0 {
-        return MediumDensity { fog: 0.0, aerosol };
+        return 0.0;
     }
-
     let ground = heightfield.height(p.x, p.z);
-    let top_n = sample_noise(noise, Vec3::new(p.x, 0.0, p.z), Vec3::new(0.62, 0.0, 0.62), Vec3::new(0.19, 0.41, 0.73));
-    let top = INVERSION_TOP + (top_n - 0.5) * 170.0;
+    let top_n = sample_noise(noise, Vec3::new(p.x, 0.0, p.z), Vec3::new(1.8, 0.0, 1.8), Vec3::new(0.19, 0.41, 0.73));
+    let top_detail = sample_noise(noise, Vec3::new(p.x, 0.0, p.z), Vec3::new(3.4, 0.0, 3.4), Vec3::new(0.67, 0.23, 0.39));
+    let top = INVERSION_TOP + (top_n - 0.5) * 145.0 + (top_detail - 0.5) * 78.0;
     let above = p.y - top;
-    // Nearly level inversion top: full strength slightly below it, a soft 25..110 m transition
-    // above it. The noise displacement makes the upper edge irregular without making it unlevel.
-    let vertical = 1.0 - smoothstep(-25.0, 110.0, above);
+    // Nearly level inversion top: full strength slightly below it, a soft 15..85 m transition
+    // above it. Two horizontal noise scales make the upper edge irregular without making it unlevel.
+    let vertical = 1.0 - smoothstep(-15.0, 85.0, above);
     if vertical <= 0.0 {
-        return MediumDensity { fog: 0.0, aerosol };
+        return 0.0;
     }
     let ground_fade = smoothstep(-20.0, 35.0, p.y - ground);
     if ground_fade <= 0.0 {
-        return MediumDensity { fog: 0.0, aerosol };
+        return 0.0;
     }
 
-    let detail = sample_noise(noise, p, Vec3::new(1.0, 2.4, 1.0), Vec3::new(0.31, 0.17, 0.47));
-    let large = sample_noise(noise, p, Vec3::new(0.31, 0.55, 0.31), Vec3::new(0.77, 0.53, 0.11));
+    let detail = sample_noise(noise, p, Vec3::new(3.2, 5.2, 3.2), Vec3::new(0.31, 0.17, 0.47));
+    let large = sample_noise(noise, p, Vec3::new(0.45, 0.75, 0.45), Vec3::new(0.77, 0.53, 0.11));
     let billow = smoothstep(0.24, 0.82, detail);
-    let patchiness = 0.58 + 0.68 * large;
-    let shape = horizontal * vertical * ground_fade * (0.48 + 1.05 * billow) * patchiness;
-    MediumDensity { fog: FOG_EXTINCTION * shape.min(1.65), aerosol }
+    // Keep the deep core continuous and put most of the erosion in the noisy inversion-top zone.
+    // Otherwise holes extend through the whole bank and the result looks like floating foam rather
+    // than a valley cloud with a dense core and irregular upper surface.
+    let edge_factor = smoothstep(-180.0, -20.0, above);
+    let top_texture = 0.15 + 1.75 * billow;
+    let texture = mix(1.0, top_texture, edge_factor);
+    let patchiness = 0.72 + 0.52 * large;
+    (horizontal * vertical * ground_fade * patchiness * texture).min(1.65)
+}
+
+/// Baked two-channel unit density field. `r` is basin one plus its saddle spill, `g` is basin
+/// two; neither includes the small height-dependent aerosol, which stays analytic.
+pub struct DensityField {
+    /// Interleaved f16 `(basin1, basin2)`, x fastest, then y, then z.
+    pub data: Vec<half::f16>,
+}
+
+impl DensityField {
+    /// Bakes the world-space medium once. CPU and GPU then integrate the same finite-resolution
+    /// input field; the CPU reference refines quadrature, not the input data.
+    pub fn bake(heightfield: &Heightfield, noise: &[f32]) -> Self {
+        use rayon::prelude::*;
+        let texels = DENSITY_X * DENSITY_Y * DENSITY_Z;
+        let values: Vec<half::f16> = (0..texels * 2)
+            .into_par_iter()
+            .map(|index| {
+                let texel = index / 2;
+                let channel = index % 2;
+                let x = texel % DENSITY_X;
+                let yz = texel / DENSITY_X;
+                let y = yz % DENSITY_Y;
+                let z = yz / DENSITY_Y;
+                let p = Vec3::new(
+                    FOG_MIN.x + (x as f32 + 0.5) / DENSITY_X as f32 * (FOG_MAX.x - FOG_MIN.x),
+                    FOG_MIN.y + (y as f32 + 0.5) / DENSITY_Y as f32 * (FOG_MAX.y - FOG_MIN.y),
+                    FOG_MIN.z + (z as f32 + 0.5) / DENSITY_Z as f32 * (FOG_MAX.z - FOG_MIN.z),
+                );
+                let masks = valley_masks(p.x, p.z);
+                let horizontal = if channel == 0 {
+                    (masks.x + 0.42 * masks.z).clamp(0.0, 1.35)
+                } else {
+                    masks.y.clamp(0.0, 1.35)
+                };
+                let ground = heightfield.height(p.x, p.z);
+                let confinement = smoothstep(1950.0, 1500.0, ground);
+                half::f16::from_f32(procedural_fog_shape(heightfield, noise, p, horizontal * confinement))
+            })
+            .collect();
+        DensityField { data: values }
+    }
+
+    /// Hardware-exact trilinear ClampToEdge sample of the two unit-density channels.
+    pub fn sample(&self, p: Vec3) -> [f32; 2] {
+        let n = Vec3::new(DENSITY_X as f32, DENSITY_Y as f32, DENSITY_Z as f32);
+        let normalized = (p - FOG_MIN) / (FOG_MAX - FOG_MIN);
+        if normalized.x < 0.0 || normalized.y < 0.0 || normalized.z < 0.0 || normalized.x > 1.0 || normalized.y > 1.0 || normalized.z > 1.0 {
+            return [0.0, 0.0];
+        }
+        let u = (normalized * n - Vec3::splat(0.5)).clamp(Vec3::ZERO, n - Vec3::ONE);
+        let i = u.floor();
+        let f = u - i;
+        let dims = [DENSITY_X, DENSITY_Y, DENSITY_Z];
+        let ii = [i.x as usize, i.y as usize, i.z as usize];
+        let mut i1 = [0usize; 3];
+        for a in 0..3 {
+            i1[a] = (ii[a] + 1).min(dims[a] - 1);
+        }
+        let at = |x: usize, y: usize, z: usize, c: usize| self.data[((z * DENSITY_Y + y) * DENSITY_X + x) * 2 + c].to_f32();
+        let mut out = [0.0f32; 2];
+        for c in 0..2 {
+            let x00 = mix(at(ii[0], ii[1], ii[2], c), at(i1[0], ii[1], ii[2], c), f.x);
+            let x10 = mix(at(ii[0], i1[1], ii[2], c), at(i1[0], i1[1], ii[2], c), f.x);
+            let x01 = mix(at(ii[0], ii[1], i1[2], c), at(i1[0], ii[1], i1[2], c), f.x);
+            let x11 = mix(at(ii[0], i1[1], i1[2], c), at(i1[0], i1[1], i1[2], c), f.x);
+            out[c] = mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+        }
+        out
+    }
+}
+
+/// Height-dependent additional valley aerosol extinction in 1/m. This is intentionally global
+/// rather than keyed to the fog masks: unlike water-droplet fog, haze does not start at a hard
+/// catchment boundary, and a boundary discontinuity would be visible as an edge leak.
+pub fn aerosol_extinction_at(y: f32) -> f32 {
+    let aerosol_height = (y - 1250.0).max(0.0);
+    AEROSOL_EXTINCTION * (-aerosol_height / AEROSOL_SCALE_HEIGHT).exp()
+}
+
+/// Exact optical depth of the exponential aerosol along a straight segment. `dir_y` is the y
+/// component of the unit direction and `length` is metres. The closed form is used by both the
+/// reference and real-time paths, so aerosol never depends on the shadow quadrature.
+pub fn aerosol_optical_depth(y: f32, dir_y: f32, length: f32) -> f32 {
+    if length <= 0.0 {
+        return 0.0;
+    }
+    let density0 = aerosol_extinction_at(y);
+    if dir_y.abs() < 1e-6 {
+        return density0 * length;
+    }
+    density0 * (AEROSOL_SCALE_HEIGHT / dir_y) * (1.0 - (-dir_y * length / AEROSOL_SCALE_HEIGHT).exp())
+}
+
+/// Baked unit-optical-depth field used by the real-time integrator.
+///
+/// Channels are `(sun basin1, sun basin2, vertical basin1, vertical basin2)` in dimensionless
+/// optical-depth units for unit density multiplied by [`FOG_EXTINCTION`]. Because extinction is
+/// linear in the two independent valley strengths, runtime strengths remain exact linear combinations
+/// of these channels. The aerosol is deliberately not baked: its exponential height profile has the
+/// closed-form integral in [`aerosol_optical_depth`]. A separate R8 visibility texture stores the
+/// heightfield sun occlusion at the same texel centres.
+///
+/// This is an acceleration structure, not a change to the authored density field. The CPU reference
+/// integrates density directly at fine steps; validation therefore measures the lighting grid and
+/// quadrature approximation together instead of hiding it.
+pub struct LightingField {
+    /// Interleaved f16 RGBA optical depths, x fastest, then y, then z.
+    pub data: Vec<half::f16>,
+    /// Quantized binary terrain visibility per texel (`0` or `255`).
+    pub visibility: Vec<u8>,
+}
+
+impl LightingField {
+    /// Bakes directional and vertical unit fog optical depth plus terrain visibility. The steps
+    /// are finer than the runtime grid spacing in the direction that matters: 64 m upward and
+    /// 96 m along the Sun. This bake is static experiment input; production must update the same
+    /// acceleration structure asynchronously when sun or weather changes (see the integration doc).
+    pub fn bake(heightfield: &Heightfield, density: &DensityField, sun_direction: Vec3) -> Self {
+        use rayon::prelude::*;
+        let texels = LIGHT_X * LIGHT_Y * LIGHT_Z;
+        let mut visibility = vec![0u8; texels];
+        let data: Vec<half::f16> = (0..texels)
+            .into_par_iter()
+            .flat_map(|texel| {
+                let x = texel % LIGHT_X;
+                let yz = texel / LIGHT_X;
+                let y = yz % LIGHT_Y;
+                let z = yz / LIGHT_Y;
+                let p = Vec3::new(
+                    FOG_MIN.x + (x as f32 + 0.5) / LIGHT_X as f32 * (FOG_MAX.x - FOG_MIN.x),
+                    FOG_MIN.y + (y as f32 + 0.5) / LIGHT_Y as f32 * (FOG_MAX.y - FOG_MIN.y),
+                    FOG_MIN.z + (z as f32 + 0.5) / LIGHT_Z as f32 * (FOG_MAX.z - FOG_MIN.z),
+                );
+
+                let mut sun_tau = [0.0f32; 2];
+                if let Some((t0, t1)) = ray_box(p, sun_direction, FOG_MIN, FOG_MAX) {
+                    let start = t0.max(0.0);
+                    let end = t1.min(24_000.0);
+                    if end > start {
+                        let len = end - start;
+                        let steps = ((len / 96.0).ceil() as u32).clamp(1, 256);
+                        let dt = len / steps as f32;
+                        for i in 0..steps {
+                            let q = p + sun_direction * (start + dt * (i as f32 + 0.5));
+                            let unit = density.sample(q);
+                            sun_tau[0] += unit[0] * FOG_EXTINCTION * dt;
+                            sun_tau[1] += unit[1] * FOG_EXTINCTION * dt;
+                        }
+                    }
+                }
+
+                let mut up_tau = [0.0f32; 2];
+                let len = (FOG_MAX.y - p.y).max(0.0).min(2_500.0);
+                if len > 0.0 {
+                    let steps = ((len / 64.0).ceil() as u32).max(1);
+                    let dt = len / steps as f32;
+                    for i in 0..steps {
+                        let q = p + Vec3::Y * (dt * (i as f32 + 0.5));
+                        let unit = density.sample(q);
+                        up_tau[0] += unit[0] * FOG_EXTINCTION * dt;
+                        up_tau[1] += unit[1] * FOG_EXTINCTION * dt;
+                    }
+                }
+
+                // Store through the same quantizers used on GPU so CPU mirror sampling sees exactly
+                // the data the shader samples.
+                [
+                    half::f16::from_f32(sun_tau[0]),
+                    half::f16::from_f32(sun_tau[1]),
+                    half::f16::from_f32(up_tau[0]),
+                    half::f16::from_f32(up_tau[1]),
+                ]
+            })
+            .collect();
+
+        // Visibility is binary but stored unorm so linear filtering produces a small penumbral
+        // transition after texture reconstruction. Compute it in parallel after the optical-depth pass.
+        visibility.par_iter_mut().enumerate().for_each(|(texel, out)| {
+            let x = texel % LIGHT_X;
+            let yz = texel / LIGHT_X;
+            let y = yz % LIGHT_Y;
+            let z = yz / LIGHT_Y;
+            let p = Vec3::new(
+                FOG_MIN.x + (x as f32 + 0.5) / LIGHT_X as f32 * (FOG_MAX.x - FOG_MIN.x),
+                FOG_MIN.y + (y as f32 + 0.5) / LIGHT_Y as f32 * (FOG_MAX.y - FOG_MIN.y),
+                FOG_MIN.z + (z as f32 + 0.5) / LIGHT_Z as f32 * (FOG_MAX.z - FOG_MIN.z),
+            );
+            let vis = heightfield.sun_visibility(p + Vec3::Y * 0.35, sun_direction, 22_000.0, 96);
+            *out = (vis.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        });
+
+        LightingField { data, visibility }
+    }
+
+    fn sample_trilinear(data: &[half::f16], p: Vec3, channels: usize) -> [f32; 4] {
+        let n = Vec3::new(LIGHT_X as f32, LIGHT_Y as f32, LIGHT_Z as f32);
+        let normalized = (p - FOG_MIN) / (FOG_MAX - FOG_MIN);
+        let u = (normalized * n - Vec3::splat(0.5)).clamp(Vec3::ZERO, n - Vec3::ONE);
+        let i = u.floor();
+        let f = u - i;
+        let dims = [LIGHT_X, LIGHT_Y, LIGHT_Z];
+        let ii = [i.x as usize, i.y as usize, i.z as usize];
+        let mut i1 = [0usize; 3];
+        for a in 0..3 {
+            i1[a] = (ii[a] + 1).min(dims[a] - 1);
+        }
+        let at = |x: usize, y: usize, z: usize, c: usize| data[((z * LIGHT_Y + y) * LIGHT_X + x) * channels + c].to_f32();
+        let mut out = [0.0f32; 4];
+        for c in 0..channels.min(4) {
+            let x00 = mix(at(ii[0], ii[1], ii[2], c), at(i1[0], ii[1], ii[2], c), f.x);
+            let x10 = mix(at(ii[0], i1[1], ii[2], c), at(i1[0], i1[1], ii[2], c), f.x);
+            let x01 = mix(at(ii[0], ii[1], i1[2], c), at(i1[0], ii[1], i1[2], c), f.x);
+            let x11 = mix(at(ii[0], i1[1], i1[2], c), at(i1[0], i1[1], i1[2], c), f.x);
+            out[c] = mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+        }
+        out
+    }
+
+    /// Hardware-mirror trilinear sample of the four optical-depth channels.
+    pub fn sample(&self, p: Vec3) -> [f32; 4] {
+        Self::sample_trilinear(&self.data, p, 4)
+    }
+
+    /// Hardware-mirror trilinear sample of quantized terrain visibility.
+    pub fn visibility_at(&self, p: Vec3) -> f32 {
+        // Reuse the same indexing arithmetic as the four-channel texture. Quantize inputs exactly
+        // as R8Unorm does; linear filtering then intentionally creates the narrow penumbra.
+        let n = Vec3::new(LIGHT_X as f32, LIGHT_Y as f32, LIGHT_Z as f32);
+        let normalized = (p - FOG_MIN) / (FOG_MAX - FOG_MIN);
+        let u = (normalized * n - Vec3::splat(0.5)).clamp(Vec3::ZERO, n - Vec3::ONE);
+        let i = u.floor();
+        let f = u - i;
+        let dims = [LIGHT_X, LIGHT_Y, LIGHT_Z];
+        let ii = [i.x as usize, i.y as usize, i.z as usize];
+        let mut i1 = [0usize; 3];
+        for a in 0..3 {
+            i1[a] = (ii[a] + 1).min(dims[a] - 1);
+        }
+        let at = |x: usize, y: usize, z: usize| self.visibility[(z * LIGHT_Y + y) * LIGHT_X + x] as f32 / 255.0;
+        let x00 = mix(at(ii[0], ii[1], ii[2]), at(i1[0], ii[1], ii[2]), f.x);
+        let x10 = mix(at(ii[0], i1[1], ii[2]), at(i1[0], i1[1], ii[2]), f.x);
+        let x01 = mix(at(ii[0], ii[1], i1[2]), at(i1[0], ii[1], i1[2]), f.x);
+        let x11 = mix(at(ii[0], i1[1], i1[2]), at(i1[0], i1[1], i1[2]), f.x);
+        mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z)
+    }
+}
+
+/// Local fog/aerosol density at a world position. The dense fog is read from the baked world-space
+/// field; the small aerosol increment is analytic, exponential in height, and present everywhere.
+pub fn medium_density_at(density: &DensityField, p: Vec3, valley_strengths: [f32; 2]) -> MediumDensity {
+    let aerosol = aerosol_extinction_at(p.y);
+    let unit = density.sample(p);
+    let fog = FOG_EXTINCTION * (unit[0] * valley_strengths[0] + unit[1] * valley_strengths[1]);
+    MediumDensity { fog, aerosol }
 }
 
 /// Extinction coefficient of the local aerosol plus fog in 1/m.
-pub fn fog_extinction_at(heightfield: &Heightfield, noise: &[f32], p: Vec3, valley_strengths: [f32; 2]) -> f32 {
-    medium_density_at(heightfield, noise, p, valley_strengths).total()
+pub fn fog_extinction_at(density: &DensityField, p: Vec3, valley_strengths: [f32; 2]) -> f32 {
+    medium_density_at(density, p, valley_strengths).total()
 }
 
 /// Normalized Henyey-Greenstein phase (per steradian).
@@ -500,14 +704,23 @@ pub fn ray_box(origin: Vec3, dir: Vec3, mn: Vec3, mx: Vec3) -> Option<(f32, f32)
 
 /// Albedo for the illustrative heightfield. This is not the production terrain material; it only
 /// gives the medium realistic bright snow/dark forest occluders to act against.
-pub fn surface_albedo(heightfield: &Heightfield, p: Vec3) -> Vec3 {
+pub fn surface_albedo(heightfield: &Heightfield, noise: &[f32], p: Vec3) -> Vec3 {
     let n = heightfield.normal(p.x, p.z);
     let slope = 1.0 - n.y;
-    let forest = smoothstep(0.18, 0.08, slope) * smoothstep(2350.0, 1750.0, p.y);
-    let rock = smoothstep(0.18, 0.34, slope);
-    let snow = Vec3::new(0.82, 0.86, 0.90);
-    let tree = Vec3::new(0.025, 0.075, 0.035);
-    let stone = Vec3::new(0.20, 0.16, 0.12);
-    snow.lerp(tree, forest.clamp(0.0, 0.85)).lerp(stone, rock.clamp(0.0, 0.75))
+    // Baked noise controls tree clumps and snow brightness at world-space scales large enough to
+    // survive the heightfield resolution. This is still illustrative material data, but not a
+    // uniform colour plastered over every mountain.
+    let clump = sample_noise(noise, Vec3::new(p.x, 0.0, p.z), Vec3::new(3.1, 0.0, 3.1), Vec3::new(0.11, 0.83, 0.29));
+    let variation = sample_noise(noise, Vec3::new(p.x, 0.0, p.z), Vec3::new(7.0, 0.0, 7.0), Vec3::new(0.59, 0.07, 0.61));
+    let tree_line = 2050.0 + (clump - 0.5) * 260.0;
+    let low_enough = 1.0 - smoothstep(tree_line, tree_line + 160.0, p.y);
+    let flat_enough = 1.0 - smoothstep(0.10, 0.28, slope);
+    let forest = (low_enough * flat_enough * smoothstep(0.30, 0.68, clump)).clamp(0.0, 0.92);
+    let rock = (smoothstep(0.13, 0.30, slope) * (0.55 + 0.45 * variation)).clamp(0.0, 0.88);
+    let snow_bright = 0.70 + 0.24 * variation;
+    let snow = Vec3::new(0.82, 0.86, 0.90) * snow_bright;
+    let tree = Vec3::new(0.018, 0.058, 0.027) * (0.75 + 0.5 * variation);
+    let stone = Vec3::new(0.16, 0.115, 0.085) * (0.75 + 0.5 * clump);
+    snow.lerp(tree, forest).lerp(stone, rock)
 }
 

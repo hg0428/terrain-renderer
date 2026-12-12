@@ -122,6 +122,9 @@ struct EnvLayer {
     roughness: f32,           // snow: air/ice interface roughness
     ior: f32,                 // snow: air/ice interface IOR (about 1.31)
     thickness: f32,           // metres, converted to optical depth (not geometric displacement); required positive with coverage
+    normal: vec3f,            // snow surface normal; zero inherits the geometry normal
+    scattering: f32,          // snow: transport scattering coefficient, m^-1
+    forward: f32,             // snow: energy-neutral first-order forward redistribution strength, 0..1
 }
 
 struct Fuzz {
@@ -171,7 +174,7 @@ fn surface_default(position: vec3f, normal: vec3f, tangent: vec3f) -> SurfaceSam
     );
     s.thin_film = ThinFilm(0.0, 0.5, 1.4);
     s.coat = Coat(0.0, vec3f(1.0), 0.0, 0.0, 1.6, 1.0);
-    s.env0 = EnvLayer(ENV_NONE, 0.0, vec3f(1.0), 0.0, 1.33, 0.0);
+    s.env0 = EnvLayer(ENV_NONE, 0.0, vec3f(1.0), 0.0, 1.33, 0.0, vec3f(0.0), 300.0, 0.0);
     s.env1 = s.env0;
     s.fuzz = Fuzz(0.0, vec3f(1.0), 0.5);
     s.emission = vec3f(0.0);

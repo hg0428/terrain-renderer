@@ -295,6 +295,7 @@ impl HeightGrid {
                 let z0 = ray.z_at(cursor);
                 let z1 = ray.z_at(end);
                 let zmin = z0.min(z1);
+                let zmax = z0.max(z1);
                 let [hmin, hmax] = self.node_minmax(level, cx, cy);
                 node_tests += 1;
 
@@ -488,7 +489,7 @@ impl HorizontalRay {
             return None;
         }
         let d = direction.normalize();
-        let horizontal_len = d.xy().length();
+        let horizontal_len = d.x.hypot(d.y);
         if horizontal_len < 1e-12 {
             return None;
         }
@@ -559,7 +560,7 @@ mod tests {
         }
         let grid = HeightGrid::new(width, 1.0, h).unwrap();
         let hit = grid
-            .trace_reference(DVec3::new(0.2, 0.5, 3.0), DVec3::new(1.0, 0.0, -0.5).normalize(), 0.0, 10.0)
+            .trace_reference(DVec3::new(0.2, 0.5, 3.0), DVec3::new(1.0, 0.0, -1.0).normalize(), 0.0, 10.0)
             .expect("diagonal ray intersects the sloped plane");
         assert!((hit.position.x - hit.position.z).abs() < 1e-7, "{:?}", hit.position);
     }

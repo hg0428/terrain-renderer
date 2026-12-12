@@ -16,7 +16,7 @@ import constants::{
     WORLD_MIN_X, WORLD_MIN_Z, WORLD_SIZE_X, WORLD_SIZE_Z, HEIGHT_X, HEIGHT_Z,
     NOISE_TILE, INVERSION_TOP, FOG_EXTINCTION, FOG_SCATTERING_ALBEDO,
     AEROSOL_EXTINCTION, AEROSOL_SCATTERING_ALBEDO, AEROSOL_SCALE_HEIGHT,
-    FOG_FORWARD_G, FOG_BACKWARD_G, FOG_FORWARD_WEIGHT,
+    FOG_FORWARD_G, FOG_BACKWARD_G, FOG_FORWARD_WEIGHT, FOG_MULTIPLE_SCATTERING, FOG_MS_VERTICAL_ATTENUATION,
     FOG_MIN_X, FOG_MIN_Y, FOG_MIN_Z, FOG_MAX_X, FOG_MAX_Y, FOG_MAX_Z,
 };
 
@@ -41,6 +41,8 @@ struct RenderParams {
 @group(1) @binding(5) var<storage, read> heights: array<f32>;
 @group(1) @binding(6) var<storage, read> params: RenderParams;
 @group(1) @binding(7) var<storage, read_write> output: array<vec4f>;
+@group(1) @binding(8) var density_tex: texture_3d<f32>;
+@group(1) @binding(9) var density_sampler: sampler;
 
 fn ss(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
@@ -175,6 +177,11 @@ fn sample_noise(p: vec3f, scale: vec3f, offset: vec3f) -> f32 {
     return textureSampleLevel(noise_tex, noise_sampler, q, 0.0).r;
 }
 
+fn sample_density(p: vec3f) -> vec2f {
+    let q = (p - fog_min()) / (fog_max() - fog_min());
+    return textureSampleLevel(density_tex, density_sampler, q, 0.0).rg;
+}
+
 fn capsule_distance(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32) -> vec2f {
     let px = x - ax;
     let pz = z - az;
@@ -192,10 +199,10 @@ fn capsule_mask(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32, width: f32, 
 }
 
 fn valley_masks(x: f32, z: f32) -> vec3f {
-    let basin1 = capsule_mask(x, z, -14000.0, 5000.0, 2000.0, -3000.0, 6800.0, 2000.0);
-    let basin2 = capsule_mask(x, z, 7000.0, 6000.0, 17000.0, -5000.0, 6000.0, 1700.0);
-    let spill_dt = capsule_distance(x, z, -2000.0, -2500.0, -7000.0, -12000.0);
-    let spill = ss(2100.0, 700.0, spill_dt.x) * (1.0 - 0.55 * spill_dt.y);
+    let basin1 = capsule_mask(x, z, -12000.0, 10000.0, -10000.0, -8000.0, 5200.0, 2000.0);
+    let basin2 = capsule_mask(x, z, -14000.0, 12000.0, -7000.0, 18000.0, 4500.0, 1700.0);
+    let spill_dt = capsule_distance(x, z, -9000.0, 2000.0, -4000.0, 3000.0);
+    let spill = ss(2200.0, 700.0, spill_dt.x) * (1.0 - 0.55 * spill_dt.y);
     return vec3f(basin1, basin2, spill);
 }
 
@@ -210,27 +217,9 @@ fn medium_density_at(p: vec3f, valley_strengths: vec2f) -> MediumDensity {
     horizontal = clamp(horizontal, 0.0, 1.35);
     let aerosol_height = max(p.y - 1250.0, 0.0);
     let aerosol = AEROSOL_EXTINCTION * exp(-aerosol_height / AEROSOL_SCALE_HEIGHT) * (0.35 + 0.65 * min(horizontal, 1.0));
-    if horizontal <= 0.0 {
-        return MediumDensity(0.0, aerosol);
-    }
-    let ground = height_at(p.x, p.z);
-    let top_n = sample_noise(vec3f(p.x, 0.0, p.z), vec3f(0.62, 0.0, 0.62), vec3f(0.19, 0.41, 0.73));
-    let top = INVERSION_TOP + (top_n - 0.5) * 170.0;
-    let above = p.y - top;
-    let vertical = 1.0 - ss(-25.0, 110.0, above);
-    if vertical <= 0.0 {
-        return MediumDensity(0.0, aerosol);
-    }
-    let ground_fade = ss(-20.0, 35.0, p.y - ground);
-    if ground_fade <= 0.0 {
-        return MediumDensity(0.0, aerosol);
-    }
-    let detail = sample_noise(p, vec3f(1.0, 2.4, 1.0), vec3f(0.31, 0.17, 0.47));
-    let large = sample_noise(p, vec3f(0.31, 0.55, 0.31), vec3f(0.77, 0.53, 0.11));
-    let billow = ss(0.24, 0.82, detail);
-    let patchiness = 0.58 + 0.68 * large;
-    let shape = horizontal * vertical * ground_fade * (0.48 + 1.05 * billow) * patchiness;
-    return MediumDensity(FOG_EXTINCTION * min(shape, 1.65), aerosol);
+    let unit = sample_density(p);
+    let fog = FOG_EXTINCTION * (unit.x * valley_strengths.x + unit.y * valley_strengths.y);
+    return MediumDensity(fog, aerosol);
 }
 
 fn hg_phase(g: f32, cos_theta: f32) -> f32 {
@@ -370,26 +359,32 @@ fn integrate_uniform_segment(
         let extinction = air_extinction + vec3f(fog_extinction);
 
         let sun_atmosphere = atmosphere_transmittance(transmittance_luts, lut_sampler, 0u, atm, r, dot(normalize(ap), sun_dir));
-        let terrain_vis = terrain_sun_visibility(p + vec3f(0.0, 0.35, 0.0), sun_dir, params.step_lengths.z, params.sample_counts.z);
+        let fog_active = local.fog > 1e-7;
+        var terrain_vis = 1.0;
+        if fog_active {
+            terrain_vis = terrain_sun_visibility(p + vec3f(0.0, 0.35, 0.0), sun_dir, params.step_lengths.z, params.sample_counts.z);
+        }
         var tau_shadow = 0.0;
-        if in_fog_box {
+        if in_fog_box && fog_active {
             tau_shadow = medium_shadow_optical_depth(p, sun_dir, valley_strengths, params.sample_counts.x);
         }
         let direct_transmittance = sun_atmosphere * terrain_vis * exp(-tau_shadow);
         let direct_air = sun_e * direct_transmittance * air_phase_scattering;
         let fog_direct_scattering = local.fog * FOG_SCATTERING_ALBEDO * fog_ph + local.aerosol * AEROSOL_SCATTERING_ALBEDO * mie_ph;
         let direct_fog = sun_e * direct_transmittance * vec3f(fog_direct_scattering);
+        var tau_up = 0.0;
+        if in_fog_box && fog_active {
+            tau_up = medium_vertical_optical_depth(p, valley_strengths, params.sample_counts.y);
+        }
+        let ms_transmittance = sun_atmosphere * terrain_vis * exp(-tau_up * FOG_MS_VERTICAL_ATTENUATION);
+        let multiple_fog = sun_e * ms_transmittance * vec3f(local.fog * FOG_SCATTERING_ALBEDO * FOG_MULTIPLE_SCATTERING);
 
         let mu_sun = dot(normalize(ap), sun_dir);
         let psi = atmosphere_multiscattering(multiscattering_luts, lut_sampler, 0u, atm, r, mu_sun);
-        var tau_up = 0.0;
-        if in_fog_box {
-            tau_up = medium_vertical_optical_depth(p, valley_strengths, params.sample_counts.y);
-        }
         let fog_ambient_visibility = exp(-tau_up * 1.35);
         let ambient = sun_e * psi * (air_scattering + vec3f(fog_scattering * fog_ambient_visibility));
 
-        let source = direct_air + direct_fog + ambient;
+        let source = direct_air + direct_fog + multiple_fog + ambient;
         let tau = extinction * dt;
         let transmittance_step = exp(-tau);
         let integral = safe_ratio(source * (vec3f(1.0) - transmittance_step), extinction);
@@ -447,12 +442,18 @@ fn integrate_medium_ray(origin: vec3f, dir: vec3f, max_distance: f32) -> MediumR
 fn surface_albedo(p: vec3f) -> vec3f {
     let n = height_normal(p.x, p.z);
     let slope = 1.0 - n.y;
-    let forest = ss(0.18, 0.08, slope) * ss(2350.0, 1750.0, p.y);
-    let rock = ss(0.18, 0.34, slope);
-    let snow = vec3f(0.82, 0.86, 0.90);
-    let tree = vec3f(0.025, 0.075, 0.035);
-    let stone = vec3f(0.20, 0.16, 0.12);
-    return mix(mix(snow, tree, clamp(forest, 0.0, 0.85)), stone, clamp(rock, 0.0, 0.75));
+    let clump = sample_noise(vec3f(p.x, 0.0, p.z), vec3f(3.1, 0.0, 3.1), vec3f(0.11, 0.83, 0.29));
+    let variation = sample_noise(vec3f(p.x, 0.0, p.z), vec3f(7.0, 0.0, 7.0), vec3f(0.59, 0.07, 0.61));
+    let tree_line = 2050.0 + (clump - 0.5) * 260.0;
+    let low_enough = 1.0 - ss(tree_line, tree_line + 160.0, p.y);
+    let flat_enough = 1.0 - ss(0.10, 0.28, slope);
+    let forest = clamp(low_enough * flat_enough * ss(0.30, 0.68, clump), 0.0, 0.92);
+    let rock = clamp(ss(0.13, 0.30, slope) * (0.55 + 0.45 * variation), 0.0, 0.88);
+    let snow_bright = 0.70 + 0.24 * variation;
+    let snow = vec3f(0.82, 0.86, 0.90) * snow_bright;
+    let tree = vec3f(0.018, 0.058, 0.027) * (0.75 + 0.5 * variation);
+    let stone = vec3f(0.16, 0.115, 0.085) * (0.75 + 0.5 * clump);
+    return mix(mix(snow, tree, forest), stone, rock);
 }
 
 fn shade_surface(p: vec3f) -> vec3f {

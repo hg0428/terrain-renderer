@@ -15,7 +15,7 @@ use render_core::shaders::atmosphere::{
 use serde::{Deserialize, Serialize};
 
 use crate::medium::{
-    AEROSOL_SCATTERING_ALBEDO, FOG_MAX, FOG_MIN, FOG_SCATTERING_ALBEDO, fog_phase, medium_density_at,
+    AEROSOL_SCATTERING_ALBEDO, FOG_EXTINCTION, FOG_MAX, FOG_MIN, FOG_MULTIPLE_SCATTERING, FOG_MS_VERTICAL_ATTENUATION, FOG_SCATTERING_ALBEDO, aerosol_optical_depth, fog_phase, medium_density_at,
     ray_box, surface_albedo,
 };
 use crate::scene::{Camera, DemoScene};
@@ -40,6 +40,9 @@ pub struct IntegratorSettings {
     pub terrain_shadow_distance: f32,
     /// Coarse terrain visibility samples.
     pub terrain_shadow_steps: u32,
+    /// Use the baked optical-depth/terrain-visibility acceleration grid. The real-time path sets
+    /// this; the fine CPU reference leaves it false and integrates the same density field directly.
+    pub use_baked_lighting: bool,
     /// Independent density multipliers for the two basins.
     pub valley_strengths: [f32; 2],
     /// Exposure in output linear units per nit, used only for image writing.
@@ -54,10 +57,11 @@ impl IntegratorSettings {
             max_fog_steps: 160,
             air_step_length: 1000.0,
             max_air_steps: 40,
-            shadow_steps: 8,
-            ambient_steps: 4,
+            shadow_steps: 4,
+            ambient_steps: 2,
             terrain_shadow_distance: 18_000.0,
-            terrain_shadow_steps: 24,
+            terrain_shadow_steps: 12,
+            use_baked_lighting: true,
             valley_strengths: [1.0, 0.0],
             exposure: 2.2e-5,
         }
@@ -71,10 +75,11 @@ impl IntegratorSettings {
             max_fog_steps: 700,
             air_step_length: 350.0,
             max_air_steps: 180,
-            shadow_steps: 24,
-            ambient_steps: 12,
+            shadow_steps: 256,
+            ambient_steps: 64,
             terrain_shadow_distance: 22_000.0,
-            terrain_shadow_steps: 64,
+            terrain_shadow_steps: 128,
+            use_baked_lighting: false,
             valley_strengths: [1.0, 0.0],
             exposure: 2.2e-5,
         }
@@ -207,19 +212,23 @@ fn exp_negative(v: Vec3) -> Vec3 {
 /// Fog/aerosol optical depth toward the sun, confined to the fog bounding box. This is the same
 /// quadrature in the CPU reference and shader, with only `shadow_steps` differing.
 pub fn medium_shadow_optical_depth(scene: &DemoScene, settings: &IntegratorSettings, p: Vec3) -> f32 {
-    let Some((t0, t1)) = ray_box(p, scene.sun_direction, FOG_MIN, FOG_MAX) else { return 0.0 };
-    let end = t1.min(24_000.0);
-    if end <= t0.max(0.0) {
-        return 0.0;
-    }
-    let start = t0.max(0.0);
-    let len = end - start;
-    let steps = settings.shadow_steps.max(1);
-    let dt = len / steps as f32;
-    let mut tau = 0.0;
-    for i in 0..steps {
-        let q = p + scene.sun_direction * (start + dt * (i as f32 + 0.5));
-        tau += medium_density_at(&scene.heightfield, &scene.noise, q, settings.valley_strengths).total() * dt;
+    // The exponential aerosol exists outside the fog box as well; integrate it analytically over
+    // the same finite sun-march length used by the experiment. Dense water fog is then added only
+    // inside its world-space bounding box.
+    let mut tau = aerosol_optical_depth(p.y, scene.sun_direction.y, 24_000.0);
+    if let Some((t0, t1)) = ray_box(p, scene.sun_direction, FOG_MIN, FOG_MAX) {
+        let end = t1.min(24_000.0);
+        let start = t0.max(0.0);
+        if end > start {
+            let len = end - start;
+            let steps = settings.shadow_steps.max(1);
+            let dt = len / steps as f32;
+            for i in 0..steps {
+                let q = p + scene.sun_direction * (start + dt * (i as f32 + 0.5));
+                let unit = scene.density.sample(q);
+                tau += FOG_EXTINCTION * (unit[0] * settings.valley_strengths[0] + unit[1] * settings.valley_strengths[1]) * dt;
+            }
+        }
     }
     tau
 }
@@ -228,17 +237,54 @@ pub fn medium_shadow_optical_depth(scene: &DemoScene, settings: &IntegratorSetti
 /// explicit one-stream approximation, not a hidden constant ambient term.
 pub fn medium_vertical_optical_depth(scene: &DemoScene, settings: &IntegratorSettings, p: Vec3) -> f32 {
     let top = (FOG_MAX.y - p.y).max(0.0).min(2_500.0);
-    if top <= 0.0 {
-        return 0.0;
-    }
-    let steps = settings.ambient_steps.max(1);
-    let dt = top / steps as f32;
-    let mut tau = 0.0;
-    for i in 0..steps {
-        let q = p + Vec3::Y * (dt * (i as f32 + 0.5));
-        tau += medium_density_at(&scene.heightfield, &scene.noise, q, settings.valley_strengths).total() * dt;
+    let mut tau = aerosol_optical_depth(p.y, 1.0, 2_500.0);
+    if top > 0.0 {
+        let steps = settings.ambient_steps.max(1);
+        let dt = top / steps as f32;
+        for i in 0..steps {
+            let q = p + Vec3::Y * (dt * (i as f32 + 0.5));
+            let unit = scene.density.sample(q);
+            tau += FOG_EXTINCTION * (unit[0] * settings.valley_strengths[0] + unit[1] * settings.valley_strengths[1]) * dt;
+        }
     }
     tau
+}
+
+/// Lighting lookup for one volume/sample position. In the real-time path this reads the baked
+/// unit-optical-depth grid; in the reference it performs the direct fine quadrature. The returned
+/// optical depths include the analytic aerosol in both modes.
+#[derive(Clone, Copy, Debug)]
+pub struct MediumLighting {
+    /// Binary or filtered terrain sun visibility.
+    pub terrain_visibility: f32,
+    /// Optical depth toward the sun.
+    pub tau_shadow: f32,
+    /// Vertical optical depth used by diffuse/multiple-scattering closures.
+    pub tau_up: f32,
+}
+
+/// True when a point is inside the lighting acceleration grid's domain.
+pub fn in_lighting_grid(p: Vec3) -> bool {
+    p.x >= FOG_MIN.x && p.x <= FOG_MAX.x && p.y >= FOG_MIN.y && p.y <= FOG_MAX.y && p.z >= FOG_MIN.z && p.z <= FOG_MAX.z
+}
+
+pub fn medium_lighting_at(scene: &DemoScene, settings: &IntegratorSettings, p: Vec3) -> MediumLighting {
+    if settings.use_baked_lighting && in_lighting_grid(p) {
+        let light = scene.lighting.sample(p);
+        let fog_shadow = light[0] * settings.valley_strengths[0] + light[1] * settings.valley_strengths[1];
+        let fog_up = light[2] * settings.valley_strengths[0] + light[3] * settings.valley_strengths[1];
+        MediumLighting {
+            terrain_visibility: scene.lighting.visibility_at(p),
+            tau_shadow: fog_shadow + aerosol_optical_depth(p.y, scene.sun_direction.y, 24_000.0),
+            tau_up: fog_up + aerosol_optical_depth(p.y, 1.0, 2_500.0),
+        }
+    } else {
+        MediumLighting {
+            terrain_visibility: scene.heightfield.sun_visibility(p + Vec3::Y * 0.35, scene.sun_direction, settings.terrain_shadow_distance, settings.terrain_shadow_steps),
+            tau_shadow: medium_shadow_optical_depth(scene, settings, p),
+            tau_up: medium_vertical_optical_depth(scene, settings, p),
+        }
+    }
 }
 
 fn integrate_uniform_segment(
@@ -276,11 +322,9 @@ fn integrate_uniform_segment(
         let air_extinction = extinction_at(atm, altitude);
         let air_phase_scattering = scattering_phase_at(atm, altitude, mu_view_sun);
 
-        let local = if in_fog_box {
-            medium_density_at(&scene.heightfield, &scene.noise, p, settings.valley_strengths)
-        } else {
-            Default::default()
-        };
+        // Aerosol is part of the local medium everywhere. The dense fog channels read zero
+        // outside their world-space box, so this does not create a boundary discontinuity.
+        let local = medium_density_at(&scene.density, p, settings.valley_strengths);
         let fog_extinction = local.total();
         let fog_scattering = local.scattering();
         let extinction = air_extinction + Vec3::splat(fog_extinction);
@@ -289,8 +333,19 @@ fn integrate_uniform_segment(
         // single-scattering self-shadowing through the local medium. The binary terrain visibility
         // also applies to air scattering; a ridge really does shadow the illuminated air column.
         let sun_atmosphere = atmosphere_transmittance_cpu(atm, luts, ap, scene.sun_direction);
-        let terrain_vis = scene.heightfield.sun_visibility(p + Vec3::Y * 0.35, scene.sun_direction, settings.terrain_shadow_distance, settings.terrain_shadow_steps);
-        let tau_shadow = if in_fog_box { medium_shadow_optical_depth(scene, settings, p) } else { 0.0 };
+        // Terrain occlusion is evaluated for the local fog medium and for surfaces. Clear-air
+        // Rayleigh/Mie aerial scattering deliberately follows the production atmosphere tables,
+        // which do not carry terrain shadowing; adding a per-sample heightfield march there would
+        // dominate cost for a negligible radiance change in this experiment.
+        let fog_active = local.fog > 1e-7;
+        let mut terrain_vis = 1.0;
+        let lighting = if fog_active { medium_lighting_at(scene, settings, p) } else {
+            MediumLighting { terrain_visibility: 1.0, tau_shadow: 0.0, tau_up: 0.0 }
+        };
+        if fog_active {
+            terrain_vis = lighting.terrain_visibility;
+        }
+        let tau_shadow = lighting.tau_shadow;
         let medium_sun_transmittance = (-tau_shadow).exp();
         let direct_transmittance = sun_atmosphere * terrain_vis * medium_sun_transmittance;
 
@@ -299,16 +354,22 @@ fn integrate_uniform_segment(
         let direct_air = scene.sun_illuminance * direct_transmittance * air_phase_scattering;
         let fog_direct_scattering = local.fog * FOG_SCATTERING_ALBEDO * fog_ph + local.aerosol * AEROSOL_SCATTERING_ALBEDO * mie_ph;
         let direct_fog = scene.sun_illuminance * direct_transmittance * Vec3::splat(fog_direct_scattering);
+        let tau_up = lighting.tau_up;
+        // Slab multiple scattering. The direct beam is attenuated through the fog overhead rather
+        // than along the exact sun ray a second time; the closure coefficient is calibrated in
+        // phase-equivalent units and documented in medium.rs. It is zero outside fog because it is
+        // multiplied by the fog scattering coefficient.
+        let ms_transmittance = sun_atmosphere * terrain_vis * (-tau_up * FOG_MS_VERTICAL_ATTENUATION).exp();
+        let multiple_fog = scene.sun_illuminance * ms_transmittance * Vec3::splat(local.fog * FOG_SCATTERING_ALBEDO * FOG_MULTIPLE_SCATTERING);
 
         // Diffuse skylight: the atmosphere LUT's multiscattered radiance field drives both air and
         // fog scattering. Fog skylight is attenuated by the explicit vertical optical depth, giving
         // blue-grey shadowed interiors rather than a constant ambient hack.
         let psi = atmosphere_multiscattering_cpu(atm, luts, ap, scene.sun_direction);
-        let tau_up = if in_fog_box { medium_vertical_optical_depth(scene, settings, p) } else { 0.0 };
         let fog_ambient_visibility = (-tau_up * 1.35).exp();
         let ambient = scene.sun_illuminance * psi * (air_scattering + Vec3::splat(fog_scattering * fog_ambient_visibility));
 
-        let source = direct_air + direct_fog + ambient;
+        let source = direct_air + direct_fog + multiple_fog + ambient;
         let tau = extinction * dt;
         let transmittance_step = exp_negative(tau);
         let integral = safe_ratio(source * (Vec3::ONE - transmittance_step), extinction);
@@ -377,23 +438,18 @@ pub fn shade_surface(
     p: Vec3,
 ) -> Vec3 {
     let n = scene.heightfield.normal(p.x, p.z);
-    let albedo = surface_albedo(&scene.heightfield, p);
+    let albedo = surface_albedo(&scene.heightfield, &scene.noise, p);
     let ap = atmosphere_position(&scene.atmosphere, p);
     let ndotl = n.dot(scene.sun_direction).max(0.0);
-    let terrain_vis = if ndotl > 0.0 {
-        scene.heightfield.sun_visibility(p + n * 0.6, scene.sun_direction, settings.terrain_shadow_distance, settings.terrain_shadow_steps)
-    } else {
-        0.0
-    };
-    let tau_shadow = medium_shadow_optical_depth(scene, settings, p + n * 0.6);
-    let sun_t = atmosphere_transmittance_cpu(&scene.atmosphere, luts, ap, scene.sun_direction) * terrain_vis * (-tau_shadow).exp();
+    let lighting = medium_lighting_at(scene, settings, p + n * 0.6);
+    let terrain_vis = if ndotl > 0.0 { lighting.terrain_visibility } else { 0.0 };
+    let sun_t = atmosphere_transmittance_cpu(&scene.atmosphere, luts, ap, scene.sun_direction) * terrain_vis * (-lighting.tau_shadow).exp();
     let direct = scene.sun_illuminance * sun_t * (ndotl / std::f32::consts::PI);
 
     // Crude but explicit sky irradiance proxy for the illustrative surface. Fog interiors receive
     // attenuated blue skylight through the same vertical optical-depth estimate as the volume.
     let psi = atmosphere_multiscattering_cpu(&scene.atmosphere, luts, ap, scene.sun_direction);
-    let tau_up = medium_vertical_optical_depth(scene, settings, p);
-    let fog_vis = (-tau_up * 1.2).exp();
+    let fog_vis = (-lighting.tau_up * 1.2).exp();
     let hemisphere = 0.5 + 0.5 * n.y;
     // psi is a radiance-like scattering source; converting it to surface irradiance exactly would
     // require a separate sky irradiance integral. This experiment uses the production sky only for

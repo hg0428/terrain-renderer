@@ -32,12 +32,12 @@ impl LayeredResponse {
     }
 }
 
-/// The reference snow volume's Kubelka–Munk scattering coefficient, m⁻¹. At 300 m⁻¹ the
-/// non-absorbing two-stream scattering length is about 3.3 mm, so a few centimetres of snow are
-/// optically deep in the visible. Measured snow transport varies over a wide range with grain size,
-/// density, impurities, wavelength and measurement geometry. The compact environment-layer
-/// contract has no grain-size field yet, so this is the canonical snow type until that field
-/// exists. It is not a scene- or photograph-specific tune.
+/// The reference snow volume's Kubelka–Munk transport scattering coefficient, m⁻¹. At 300 m⁻¹
+/// the non-absorbing two-stream scattering length is about 3.3 mm, so a few centimetres of snow
+/// are optically deep in the visible. Measured snow transport varies widely with grain size,
+/// density, impurities, wavelength and measurement geometry. Explicit snow material evaluation
+/// supplies its own `EnvLayer::scattering`; this constant is the compatibility/reference value
+/// used by `EnvLayer::snow`, not a scene- or photograph-specific tune.
 pub const SNOW_SCATTERING_COEFFICIENT: f32 = 300.0;
 
 /// The two-stream reflectance and transmittance of a snow volume before its rough air/ice
@@ -55,14 +55,14 @@ pub struct SnowRadiativeTransfer {
 
 /// `layered_snow_rt_channel`: one Kubelka–Munk channel. The albedo inversion is exact for the
 /// two-stream model: for an optically deep layer the reflectance is the input albedo.
-fn snow_rt_channel(albedo_in: f32, thickness: f32) -> Vec2 {
+fn snow_rt_channel(albedo_in: f32, thickness: f32, scattering: f32) -> Vec2 {
     let rho = albedo_in.clamp(0.0, 1.0);
     if rho == 0.0 || thickness <= 0.0 {
         return Vec2::ZERO;
     }
     if rho >= 1.0 {
         // K/S = 0: R = Sd/(1 + Sd), T = 1/(1 + Sd).
-        let x = SNOW_SCATTERING_COEFFICIENT * thickness;
+        let x = scattering * thickness;
         return Vec2::new(x / (1.0 + x), 1.0 / (1.0 + x));
     }
 
@@ -75,7 +75,7 @@ fn snow_rt_channel(albedo_in: f32, thickness: f32) -> Vec2 {
     let a = 1.0 + a_minus_1;
     // Split the square root: the unsplit product overflows for extremely dark (but valid) snow.
     let b = a_minus_1.sqrt() * (2.0 + a_minus_1).sqrt();
-    let x = b * SNOW_SCATTERING_COEFFICIENT * thickness;
+    let x = b * scattering * thickness;
     if x > 80.0 {
         // exp(-2x) is far below f32 resolution here: the slab is optically deep.
         return Vec2::new(rho, 0.0);
@@ -100,11 +100,17 @@ fn snow_rt_channel(albedo_in: f32, thickness: f32) -> Vec2 {
     Vec2::new(sh / den, b / den)
 }
 
-/// `layered_snow_rt`: finite-depth snow volume reflectance and substrate coupling.
+/// `layered_snow_rt`: finite-depth snow volume reflectance and substrate coupling at the
+/// reference transport scattering coefficient.
 pub fn layered_snow_rt(color: Vec3, thickness: f32) -> SnowRadiativeTransfer {
-    let r = snow_rt_channel(color.x, thickness);
-    let g = snow_rt_channel(color.y, thickness);
-    let b = snow_rt_channel(color.z, thickness);
+    layered_snow_rt_scattering(color, thickness, SNOW_SCATTERING_COEFFICIENT)
+}
+
+/// `layered_snow_rt` with an explicit transport scattering coefficient in inverse metres.
+pub fn layered_snow_rt_scattering(color: Vec3, thickness: f32, scattering: f32) -> SnowRadiativeTransfer {
+    let r = snow_rt_channel(color.x, thickness, scattering);
+    let g = snow_rt_channel(color.y, thickness, scattering);
+    let b = snow_rt_channel(color.z, thickness, scattering);
     SnowRadiativeTransfer {
         reflectance: Vec3::new(r.x, g.x, b.x),
         transmittance: Vec3::new(r.y, g.y, b.y),
@@ -112,8 +118,9 @@ pub fn layered_snow_rt(color: Vec3, thickness: f32) -> SnowRadiativeTransfer {
 }
 
 /// The full-coverage snow layer for one light direction, before horizontal coverage mixing.
-/// The volume is local (no lateral BSSRDF transport), Lambertian after multiple scattering, and
-/// sits under a rough dielectric air/ice microfacet interface.
+/// The volume is local (no lateral BSSRDF transport) and sits under a rough dielectric air/ice
+/// microfacet interface. Its directional distribution is Lambertian plus a bounded first-order
+/// forward redistribution whose cosine-weighted hemispherical mean is exactly zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct SnowDirect {
     diffuse: Vec3,
@@ -121,10 +128,15 @@ struct SnowDirect {
     throughput: Vec3,
 }
 
+fn snow_layer_normal(n: Vec3, v: Vec3, e: &EnvLayer) -> Vec3 {
+    if e.normal.dot(e.normal) > 1e-12 { forward(e.normal.normalize(), v) } else { n }
+}
+
 fn snow_direct(n: Vec3, x: Vec3, l: Vec3, v: Vec3, e: &EnvLayer) -> SnowDirect {
-    let rt = layered_snow_rt(e.color, e.thickness);
+    let ns = snow_layer_normal(n, v, e);
+    let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
     let boundary = layered_dielectric(
-        n,
+        ns,
         x,
         l,
         v,
@@ -135,9 +147,15 @@ fn snow_direct(n: Vec3, x: Vec3, l: Vec3, v: Vec3, e: &EnvLayer) -> SnowDirect {
         0.0,
         1.0,
     );
-    let body = layered_oren_nayar(n, l, v, 1.0, rt.reflectance, 0.0);
+    let body = layered_oren_nayar(ns, l, v, 1.0, rt.reflectance, 0.0);
+    // First-order forward redistribution in the tangent plane. The subtracted product makes the
+    // correction exactly reciprocal in l and v; its cosine-weighted hemispherical mean is zero,
+    // so volume energy is redistributed rather than created. Positive tangent correlation is the
+    // back side of the illumination path, hence the minus sign for a forward-scattering medium.
+    let tangent_dot = (l.dot(v) - ns.dot(l) * ns.dot(v)).clamp(-1.0, 1.0);
+    let forward_shape = 1.0 - e.forward * tangent_dot;
     SnowDirect {
-        diffuse: body.response * boundary.throughput,
+        diffuse: body.response * boundary.throughput * forward_shape,
         specular: boundary.response,
         throughput: rt.transmittance * boundary.throughput,
     }
@@ -161,6 +179,10 @@ fn valid_snow_contract(e: &EnvLayer) -> bool {
         && (1.0..=2.0).contains(&e.ior)
         && e.thickness.is_finite()
         && e.thickness > 0.0
+        && e.normal.to_array().into_iter().all(f32::is_finite)
+        && e.scattering.is_finite()
+        && e.scattering > 0.0
+        && valid_unit(e.forward)
 }
 
 /// Applies one environment layer over `under`. Coverage is horizontal area mixing, so the result
@@ -542,10 +564,11 @@ struct SnowIndirect {
 }
 
 fn snow_indirect(n: Vec3, v: Vec3, e: &EnvLayer) -> SnowIndirect {
-    let rt = layered_snow_rt(e.color, e.thickness);
+    let ns = snow_layer_normal(n, v, e);
+    let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
     let alpha = openpbr_alpha(e.roughness, 0.0);
-    let boundary = layered_dielectric_indirect(n, v, 1.0, Vec3::ONE, e.ior, alpha, 0.0, 1.0);
-    let body = layered_oren_nayar_indirect(n, v, 1.0, rt.reflectance, 0.0);
+    let boundary = layered_dielectric_indirect(ns, v, 1.0, Vec3::ONE, e.ior, alpha, 0.0, 1.0);
+    let body = layered_oren_nayar_indirect(ns, v, 1.0, rt.reflectance, 0.0);
     SnowIndirect {
         diffuse: body.response * boundary.throughput,
         specular: boundary.response,
@@ -567,8 +590,9 @@ fn dielectric_interface_throughput(n: Vec3, v: Vec3, ior: f32, roughness: Vec2) 
 }
 
 fn snow_throughput(n: Vec3, v: Vec3, e: &EnvLayer) -> Vec3 {
-    let rt = layered_snow_rt(e.color, e.thickness);
-    rt.transmittance * dielectric_interface_throughput(n, v, e.ior, openpbr_alpha(e.roughness, 0.0))
+    let ns = snow_layer_normal(n, v, e);
+    let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
+    rt.transmittance * dielectric_interface_throughput(ns, v, e.ior, openpbr_alpha(e.roughness, 0.0))
 }
 
 /// `layered_environment_transmission`: the factor by which emission under the environment layers
@@ -716,9 +740,10 @@ pub fn layered_indirect(s: &SurfaceSample, v: Vec3) -> IndirectQuery {
 
     let env_shape = |e: &EnvLayer| {
         if valid_snow_contract(e) {
+            let ns = snow_layer_normal(n, v, e);
             let alpha2 = openpbr_alpha(e.roughness, 0.0);
             let alpha = mx_average_alpha(alpha2.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE));
-            (e.roughness, layered_dominant_direction(n, v, alpha))
+            (e.roughness, layered_dominant_direction(ns, v, alpha))
         } else {
             (0.0, n)
         }

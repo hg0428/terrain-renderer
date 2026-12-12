@@ -199,9 +199,12 @@ pub mod env {
 /// statistically independent; the compact contract carries no spatial correlation. For snow,
 /// `thickness` is the physical snow depth in the covered part, `color` the hemispherical albedo
 /// of the equivalent optically deep scattering medium, `roughness` the roughness of its air/ice
-/// interface, and `ior` that interface's index of refraction. Thickness sets optical depth in
+/// interface, and `ior` that interface's index of refraction. `normal` is the snow surface normal;
+/// a zero vector means that the layer inherits the geometry normal. `scattering` is the volume's
+/// transport scattering coefficient in inverse metres, and `forward` the strength of the
+/// energy-neutral first-order forward redistribution in `[0, 1]`. Thickness sets optical depth in
 /// the BSDF; it does not displace the surface geometry. A snow layer with positive coverage must
-/// have positive thickness.
+/// have positive thickness and a positive finite scattering coefficient.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[allow(missing_docs)]
 pub struct EnvLayer {
@@ -211,11 +214,29 @@ pub struct EnvLayer {
     pub roughness: f32,
     pub ior: f32,
     pub thickness: f32,
+    pub normal: Vec3,
+    pub scattering: f32,
+    pub forward: f32,
 }
 
 impl EnvLayer {
-    /// A snow layer at the reference ice IOR (OpenPBR's snow example uses 1.31).
+    /// A snow layer at the reference ice IOR (OpenPBR's snow example uses 1.31), with the
+    /// canonical reference transport scattering coefficient and no first-order forward correction.
     pub fn snow(coverage: f32, color: Vec3, roughness: f32, thickness: f32) -> Self {
+        Self::snow_optics(coverage, color, roughness, thickness, Vec3::ZERO, crate::pbr::layered::SNOW_SCATTERING_COEFFICIENT, 0.0)
+    }
+
+    /// A snow layer with explicit optical response fields. `normal == Vec3::ZERO` inherits the
+    /// geometry normal; `scattering` is in inverse metres; `forward` is in `[0, 1]`.
+    pub fn snow_optics(
+        coverage: f32,
+        color: Vec3,
+        roughness: f32,
+        thickness: f32,
+        normal: Vec3,
+        scattering: f32,
+        forward: f32,
+    ) -> Self {
         EnvLayer {
             kind: env::SNOW,
             coverage,
@@ -223,6 +244,9 @@ impl EnvLayer {
             roughness,
             ior: 1.31,
             thickness,
+            normal,
+            scattering,
+            forward,
         }
     }
 }
@@ -274,6 +298,29 @@ pub enum EnvironmentLayerError {
         /// The offending value.
         value: f32,
     },
+    /// A snow interface-normal component is NaN or infinite.
+    InvalidNormal {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// XYZ component index.
+        channel: usize,
+        /// The offending value.
+        value: f32,
+    },
+    /// Snow transport scattering is NaN, infinite, or not positive.
+    InvalidScattering {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The offending value.
+        value: f32,
+    },
+    /// Snow forward redistribution is NaN, infinite, or outside [0, 1].
+    InvalidForward {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The offending value.
+        value: f32,
+    },
 }
 
 impl std::fmt::Display for EnvironmentLayerError {
@@ -313,6 +360,22 @@ impl std::fmt::Display for EnvironmentLayerError {
                     "env{layer} snow thickness {value} m is negative, not finite, or zero with positive coverage"
                 )
             }
+            EnvironmentLayerError::InvalidNormal {
+                layer,
+                channel,
+                value,
+            } => write!(
+                f,
+                "env{layer} snow normal component {channel} is {value}, not finite"
+            ),
+            EnvironmentLayerError::InvalidScattering { layer, value } => write!(
+                f,
+                "env{layer} snow scattering {value} m^-1 is negative, zero, or not finite"
+            ),
+            EnvironmentLayerError::InvalidForward { layer, value } => write!(
+                f,
+                "env{layer} snow forward redistribution {value} is outside [0, 1] or not finite"
+            ),
         }
     }
 }
@@ -368,6 +431,27 @@ pub fn validate_environment_layer(
         return Err(EnvironmentLayerError::InvalidThickness {
             layer,
             value: env.thickness,
+        });
+    }
+    for (channel, value) in env.normal.to_array().into_iter().enumerate() {
+        if !value.is_finite() {
+            return Err(EnvironmentLayerError::InvalidNormal {
+                layer,
+                channel,
+                value,
+            });
+        }
+    }
+    if !env.scattering.is_finite() || env.scattering <= 0.0 {
+        return Err(EnvironmentLayerError::InvalidScattering {
+            layer,
+            value: env.scattering,
+        });
+    }
+    if !env.forward.is_finite() || !(0.0..=1.0).contains(&env.forward) {
+        return Err(EnvironmentLayerError::InvalidForward {
+            layer,
+            value: env.forward,
         });
     }
     Ok(())
@@ -436,7 +520,7 @@ pub struct SurfaceSample {
 impl SurfaceSample {
     /// `surface_default`: OpenPBR v1.1.2's defaults at a geometry, no optional layers.
     pub fn openpbr_default(position: Vec3, normal: Vec3, tangent: Vec3) -> Self {
-        let env = EnvLayer { kind: env::NONE, coverage: 0.0, color: Vec3::ONE, roughness: 0.0, ior: 1.33, thickness: 0.0 };
+        let env = EnvLayer { kind: env::NONE, coverage: 0.0, color: Vec3::ONE, roughness: 0.0, ior: 1.33, thickness: 0.0, normal: Vec3::ZERO, scattering: crate::pbr::layered::SNOW_SCATTERING_COEFFICIENT, forward: 0.0 };
         SurfaceSample {
             geom: Geometry { position, normal, tangent, geometric_normal: normal, coat_normal: normal, opacity: 1.0, thin_walled: false },
             base: BaseSlab {

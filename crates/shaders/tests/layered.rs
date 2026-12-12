@@ -461,6 +461,9 @@ fn env_none_leaves_every_layer_behaviour_bit_exactly_unchanged() {
         roughness: 0.9,
         ior: 1.7,
         thickness: 2.0,
+        normal: Vec3::ZERO,
+        scattering: 300.0,
+        forward: 0.0,
     };
     s.env1 = s.env0;
     s.profile |= profile::ENV;
