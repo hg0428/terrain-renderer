@@ -1,0 +1,20 @@
+[package]
+name = "valley-fog"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Isolated valley-inversion volumetric medium experiment for slice 1 step 11"
+
+[dependencies]
+gpu.workspace = true
+render-core.workspace = true
+lighting.workspace = true
+shaders.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon = "1.12.0"

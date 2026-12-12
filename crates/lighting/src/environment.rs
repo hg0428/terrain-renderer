@@ -53,6 +53,12 @@ pub enum Radiance {
     /// stands for the sun, and putting it in the SH would light every surface twice. Specular
     /// reflections see the SH. Lighting does not upload coefficients for this variant; the sky
     /// feature writes them, so register `Sky` and `Lighting` with lighting first.
+    ///
+    /// Atmospheric sky is inherently position-dependent, while an environment slot is global.
+    /// If several views share one `Atmosphere` environment, the projection is therefore defined
+    /// to use the first such view in the frame's view order, and every view sharing the slot uses
+    /// those coefficients. Create separate environments when independent view positions matter
+    /// (for example a ground camera and an orbital camera in one frame).
     Atmosphere,
 }
 
@@ -70,7 +76,11 @@ pub struct AtmosphereAmbient {
 
 impl Default for AtmosphereAmbient {
     fn default() -> Self {
-        AtmosphereAmbient { entries: [(0, 0); MAX_ENVIRONMENTS], count: 0, sampler: 0 }
+        AtmosphereAmbient {
+            entries: [(0, 0); MAX_ENVIRONMENTS],
+            count: 0,
+            sampler: 0,
+        }
     }
 }
 
@@ -89,7 +99,11 @@ pub struct EnvironmentDesc {
 impl EnvironmentDesc {
     /// A uniform environment of `nits` in every direction.
     pub fn uniform(space: SpaceId, nits: [f32; 3]) -> Self {
-        EnvironmentDesc { space, radiance: Radiance::Uniform(nits), intensity: 1.0 }
+        EnvironmentDesc {
+            space,
+            radiance: Radiance::Uniform(nits),
+            intensity: 1.0,
+        }
     }
 }
 
@@ -142,7 +156,8 @@ pub fn sh_project(size: u32, radiance: impl Fn(Vec3) -> Vec3) -> [[f32; 3]; 9] {
             for x in 0..size {
                 let (x0, y0) = (x as f32 * 2.0 * inv - 1.0, y as f32 * 2.0 * inv - 1.0);
                 let (x1, y1) = (x0 + 2.0 * inv, y0 + 2.0 * inv);
-                let dw = area_element(x0, y0) - area_element(x0, y1) - area_element(x1, y0) + area_element(x1, y1);
+                let dw = area_element(x0, y0) - area_element(x0, y1) - area_element(x1, y0)
+                    + area_element(x1, y1);
                 let d = cube_direction(face, [(x as f32 + 0.5) * inv, (y as f32 + 0.5) * inv]);
                 let c = radiance(d) * dw;
                 for (k, b) in sh_basis(d).iter().enumerate() {
@@ -162,7 +177,17 @@ pub fn area_element(x: f32, y: f32) -> f32 {
 /// Cosine-weighted mean radiance around `n` (irradiance / π) from SH; mirrors
 /// `environment_irradiance` in `lights.wesl` (before intensity).
 pub fn sh_irradiance(sh: &[[f32; 3]; 9], n: Vec3) -> Vec3 {
-    const BAND: [f32; 9] = [1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25];
+    const BAND: [f32; 9] = [
+        1.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        2.0 / 3.0,
+        0.25,
+        0.25,
+        0.25,
+        0.25,
+        0.25,
+    ];
     let y = sh_basis(n);
     let mut sum = Vec3::ZERO;
     for k in 0..9 {
@@ -217,7 +242,8 @@ mod tests {
                 for x in 0..n {
                     let (x0, y0) = (x as f32 * 2.0 * inv - 1.0, y as f32 * 2.0 * inv - 1.0);
                     let (x1, y1) = (x0 + 2.0 * inv, y0 + 2.0 * inv);
-                    total += (area_element(x0, y0) - area_element(x0, y1) - area_element(x1, y0) + area_element(x1, y1)) as f64;
+                    total += (area_element(x0, y0) - area_element(x0, y1) - area_element(x1, y0)
+                        + area_element(x1, y1)) as f64;
                 }
             }
         }
@@ -225,13 +251,22 @@ mod tests {
         // Uniform: projection equals the closed form, and irradiance/π gives the radiance back.
         let sh = sh_project(32, |_| Vec3::splat(2.0));
         let closed = sh_uniform([2.0; 3]);
-        assert!((sh[0][0] - closed[0][0]).abs() < 1e-3, "{} vs {}", sh[0][0], closed[0][0]);
+        assert!(
+            (sh[0][0] - closed[0][0]).abs() < 1e-3,
+            "{} vs {}",
+            sh[0][0],
+            closed[0][0]
+        );
         assert!((sh_irradiance(&sh, Vec3::Z).x - 2.0).abs() < 1e-3);
         // L = a + b·d.z: cosine-weighted mean around +z is a + 2b/3, around −z a − 2b/3,
         // sideways a. Band 1 holds it exactly.
         let (a, b) = (3.0, 1.5);
         let sh = sh_project(32, |d| Vec3::splat(a + b * d.z));
-        for (n, want) in [(Vec3::Z, a + 2.0 * b / 3.0), (-Vec3::Z, a - 2.0 * b / 3.0), (Vec3::X, a)] {
+        for (n, want) in [
+            (Vec3::Z, a + 2.0 * b / 3.0),
+            (-Vec3::Z, a - 2.0 * b / 3.0),
+            (Vec3::X, a),
+        ] {
             let got = sh_irradiance(&sh, n).x;
             assert!((got - want).abs() < 2e-3, "{n}: {got} vs {want}");
         }

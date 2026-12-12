@@ -625,7 +625,29 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {{
     Ok(())
 }
 
+mod geometry;
+mod mapping;
+mod seams;
+
 fn main() {
+    if let Some(mode @ ("--geometry" | "--geometry-check")) = std::env::args().nth(1).as_deref() {
+        if let Err(e) = geometry::run(mode == "--geometry") {
+            eprintln!("geometry experiment failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--cube-mapping") {
+        mapping::run();
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--terrain-seams") {
+        if let Err(e) = seams::run() {
+            eprintln!("terrain seam experiment failed: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let result = (|| -> Result<()> {
         let lab = Lab::new()?;
         let caps = lab.device.caps();

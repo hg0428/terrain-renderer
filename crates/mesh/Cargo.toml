@@ -17,5 +17,6 @@ log.workspace = true
 
 [dev-dependencies]
 post.workspace = true
+sky.workspace = true
 image.workspace = true
 half.workspace = true

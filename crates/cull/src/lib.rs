@@ -1,4 +1,4 @@
-//! One GPU culling path for every drawable (decision 0012, plan F6).
+//! One GPU culling path for every drawable.
 //!
 //! A drawing feature keeps its own items: one [`CullItem`] per instance, patch or cluster, a
 //! bounding sphere at a fixed-point position in a frame (decision 0004). Each frame it gives a
@@ -11,15 +11,18 @@
 //! `visible[base + instance_index]`.
 //!
 //! - Conservative: the GPU set contains the exact frustum set; only items within four f32 ULPs
-//!   of a plane are extra (decision 0012 §3).
+//!   of a plane are extra.
 //! - Realtime mode orders each list by atomics, so the order changes between frames: key
 //!   per-instance randomness by payload, never `instance_index`. Deterministic mode packs each
-//!   list in slot order (§6).
+//!   list in slot order.
 //!
 //! ## Two-phase Hi-Z occlusion
 //!
-//! [`HiZ`] builds one persistent reversed-Z MIN pyramid per camera view. The two-phase frame
-//! order for each drawing feature is:
+//! [`HiZ`] builds one persistent reversed-Z MIN pyramid per camera view. At the start of the
+//! frame the orchestrator obtains each pyramid with [`HiZ::pyramid`], using the view's
+//! persistent identity slot (not merely its index in this frame's dense view list) and its
+//! render/depth size. `CullView::hiz` is a separate dense index into this frame's occlusion
+//! pyramid slice. The two-phase frame order for each drawing feature is then:
 //!
 //! 1. Build each camera's [`CullView`] with [`CullView::with_occlusion`], supplying last
 //!    frame's raw render → clip matrix, and call [`Culler::build_phase1`]. Phase 1 tests items
@@ -34,8 +37,13 @@
 //! 5. Draw those rows, then declare [`HiZ::declare_build`] a second time from the complete
 //!    depth. That complete pyramid is next frame's phase-1 input.
 //!
+//! When more than one feature writes opaque depth this ordering is frame-global if the best
+//! occlusion is wanted: every feature's phase 1 before the partial build, then every phase 2,
+//! then the complete build. A feature-local pyramid only misses occluders (conservative, but
+//! less effective); the complete build must nevertheless be from the final opaque depth.
+//!
 //! Every doubt is treated as visible: invalid pyramids or deterministic mode fall back to the
-//! exactly single-phase path, invalid/resized bit storage treats every item as previously
+//! exact single-phase path, invalid/resized bit storage treats every item as previously
 //! visible, projections crossing the near plane or leaving the pyramid are untestable, and the
 //! depth comparison has a conservative f32 margin. Visibility bits need no clear pass or
 //! ping-pong: every item's bit is definitively written in phase 1 or phase 2, with neighbouring

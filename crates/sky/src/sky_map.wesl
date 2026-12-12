@@ -11,7 +11,6 @@
 // around a pixel's distance.
 
 import shaders::atmosphere::{Atmosphere, ATM_PI, ATM_TAU, dir_to_zenith_azimuth, ray_intersects_ground, ray_segment, unit_to_sub_uvs, sub_uvs_to_unit, zenith_azimuth_to_dir};
-import render_core::view::views;
 
 // Horizontal axes of a planet-up frame: [0] is +x, [1] is +z, and `up` is +y.
 fn horizontal_axes(up: vec3f) -> array<vec3f, 2> {
@@ -120,83 +119,55 @@ fn aerial_range(r: f32, bottom: f32, top: f32) -> AerialRange {
     return AerialRange(max(r - bottom, thickness) * 2.0, first);
 }
 
-const AERIAL_HORIZON_WIDTH: f32 = 0.05;
-const AERIAL_HORIZON_BOOST: f32 = 6.0;
-
-// Piecewise-linear vertical warp of the screen-space aerial volume. Texture rows are uniform in
-// the warped coordinate; inside a band of half-width `width` around the horizon they cover
-// `boost` times less screen angle than rows outside it. The total warped length is normalised to
-// [0, 1], so rows outside are correspondingly coarser rather than lost.
-fn warp_volume_y(v: f32, horizon: f32, width: f32, boost: f32) -> f32 {
-    if width <= 0.0 || boost <= 1.0 || horizon < width || horizon > 1.0 - width {
-        return v;
-    }
-    let a = horizon - width;
-    let b = horizon + width;
-    let outer = (1.0 - 2.0 * width * boost) / (1.0 - 2.0 * width);
-    if v < a {
-        return outer * v;
-    }
-    if v < b {
-        return outer * a + boost * (v - a);
-    }
-    return outer * a + 2.0 * width * boost + outer * (v - b);
-}
-
-fn unwarp_volume_y(t: f32, horizon: f32, width: f32, boost: f32) -> f32 {
-    if width <= 0.0 || boost <= 1.0 || horizon < width || horizon > 1.0 - width {
-        return t;
-    }
-    let a = horizon - width;
-    let b = horizon + width;
-    let outer = (1.0 - 2.0 * width * boost) / (1.0 - 2.0 * width);
-    let ta = outer * a;
-    let tb = ta + 2.0 * width * boost;
-    if t < ta {
-        return t / outer;
-    }
-    if t < tb {
-        return a + (t - ta) / boost;
-    }
-    return b + (t - tb) / outer;
-}
-
-// Vertical screen coordinate of the nearest point on the analytic ground horizon. The horizon
-// direction is placed at infinity in the forward/up plane; roll and off-centre horizons still
-// produce a valid warp centre, and if the horizon is outside the useful band the warp disables
-// itself through the endpoint tests above.
-fn horizon_screen_y(view: u32, r: f32, up: vec3f, bottom: f32) -> f32 {
-    let centre_ray = views[view].render_from_clip * vec4f(0.0, 0.0, 1.0, 1.0);
-    let forward = normalize(centre_ray.xyz);
-    let fu = dot(forward, up);
-    let horizontal = forward - up * fu;
-    if dot(horizontal, horizontal) < 1e-8 {
-        return 0.5;
-    }
-    let side = normalize(horizontal);
-    let ratio = min(bottom / max(r, bottom), 1.0);
-    let mu = -sqrt(max(1.0 - ratio * ratio, 0.0));
-    let horizon_dir = up * mu + side * sqrt(max(1.0 - mu * mu, 0.0));
-    let clip = views[view].clip_from_render * vec4f(horizon_dir, 0.0);
-    if abs(clip.w) < 1e-6 {
-        return 0.5;
-    }
-    return 0.5 - 0.5 * clip.y / clip.w;
-}
-
-// Per-ray far distance for the aerial slices. Ground-hit rays use their ground distance, which
-// aligns the dense-surface endpoint in neighbouring rows. Just above the horizon that distance
-// would jump back to the global range, so blend over a small mu band. The inverse mapping uses
-// the exact pixel direction, so this is not a physical approximation inside one ray; it only
-// makes adjacent volume texels represent comparable path lengths and therefore filterable.
+// Per-ray far distance for the aerial slices. Ground-hit rays end at their ground distance,
+// aligning the dense-surface endpoint in neighbouring rows. Other rays use the global range.
+// The composite reconstructs depth coherently per corner before spatial interpolation, so this
+// direction-dependent mapping remains invertible and does not mix unlike path lengths.
 fn aerial_path_max(atm: Atmosphere, r: f32, mu: f32, global_max: f32) -> f32 {
     let whole = ray_segment(atm, r, mu);
-    let hit_end = select(global_max, whole.end, ray_intersects_ground(atm, r, mu));
-    let ratio = min(atm.bottom_radius / max(r, atm.bottom_radius), 1.0);
-    let horizon_mu = -sqrt(max(1.0 - ratio * ratio, 0.0));
-    let width = 0.01;
-    let blend = smoothstep(horizon_mu - width, horizon_mu + width, mu);
-    return mix(hit_end, global_max, blend);
+    return select(global_max, whole.end, ray_intersects_ground(atm, r, mu));
+}
+
+fn aerial_path_start(atm: Atmosphere, r: f32, mu: f32) -> f32 {
+    let whole = ray_segment(atm, r, mu);
+    if whole.end <= whole.start {
+        return 0.0;
+    }
+    return whole.start;
+}
+
+// Distance of a slice when the atmosphere starts at `start` along the ray. For an observer in
+// space the empty prefix must be represented explicitly: otherwise almost half the orbital slices
+// are wasted before entry and interpolation also invents in-scatter in front of the shell. Slice 1
+// is exactly entry when the prefix is significant; the remaining slices cover the active path.
+fn aerial_distance_path(slice: u32, slices: u32, range: AerialRange, start: f32) -> f32 {
+    let count = max(slices, 2u);
+    let scale = max(range.scale, 1e-6);
+    if start <= scale {
+        return aerial_distance(slice, slices, range);
+    }
+    if slice == 0u {
+        return 0.0;
+    }
+    let length = max(range.max_distance - start, scale);
+    let growth = log(1.0 + length / scale);
+    let s = f32(min(slice, count - 1u) - 1u) / f32(count - 2u);
+    return start + scale * (exp(growth * s) - 1.0);
+}
+
+fn aerial_slice_coord_path(distance: f32, slices: u32, range: AerialRange, start: f32) -> f32 {
+    let count = max(slices, 2u);
+    let scale = max(range.scale, 1e-6);
+    if start <= scale {
+        return aerial_slice_coord(distance, slices, range);
+    }
+    if distance <= start {
+        return saturate(distance / max(start, 1e-6));
+    }
+    let length = max(range.max_distance - start, scale);
+    let growth = log(1.0 + length / scale);
+    let s = log(1.0 + (distance - start) / scale) / growth;
+    return min(1.0 + s * f32(count - 2u), f32(count - 1u));
 }
 
 // Distance, in metres, that aerial slice `slice` was marched to. Slice 0 is exactly the camera;

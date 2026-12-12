@@ -37,6 +37,12 @@ fi
 out=target/check
 mkdir -p "$out"
 
+step "terrain seam precision and grazing-light coverage"
+cargo run -q --release -p precision-spike -- --terrain-seams
+
+step "indexed geometry parity and packed shading frame"
+cargo run -q --release -p precision-spike -- --geometry-check
+
 step "capture: material fixtures"
 cargo run -q --release -p explorer --bin explorer -- \
     --shot "$out/material-sandbox.png" --width 1920 --height 1080
@@ -47,10 +53,57 @@ if [ -d "$terrain" ]; then
     step "capture: snow panorama, summit view"
     cargo run -q --release -p explorer --bin explorer -- \
         --terrain "$terrain" --terrain-view "$view" \
-        --width 1920 --height 1080 --shot "$out/snow-panorama.png"
+        --width 1920 --height 1080 --terrain-replay --pass-times --shot "$out/snow-panorama.png"
+    for mib in 12 6; do
+        step "summit return under pressure ($mib MiB)"
+        target/release/explorer --terrain "$terrain" --terrain-view "$view" \
+            --width 1920 --height 1080 --terrain-replay --mesh-mib "$mib" \
+            --shot "$out/pressure-$mib.png"
+    done
+    step "untuned summit view and sun"
+    target/release/explorer --terrain "$terrain" --terrain-view apps/explorer/scenes/summit-holdout.json \
+        --width 1920 --height 1080 --terrain-replay --shot "$out/holdout.png"
+    step "summit reference and measurements"
+    cargo run -q --release -p explorer --bin compare-captures -- --photo \
+        reference-images/snow-covered-alpine-ridge-panorama.png "$out/snow-panorama.png" \
+        apps/explorer/scenes/summit-regions.json "$out/summit-sheet.png" > "$out/summit-measures.json"
     step "frame budget (25 ms on the GPU)"
-    python3 - "$out/snow-panorama.capture.json" <<'PY'
+    python3 - "$out/snow-panorama.capture.json" "$out/pressure-12.capture.json" "$out/pressure-6.capture.json" "$out/holdout.capture.json" <<'PY'
 import json, sys
+# Regression bounds for this specific cooked view and grid. These check lost
+# coverage and settled detail independently from the renderer's 2 px goal.
+for path in sys.argv[1:]:
+    capture = json.load(open(path))
+    timing = capture["timing"]
+    mib = capture["terrain"]["settings"]["mesh_budget_bytes"] >> 20
+    min_patches, max_error = {24: (700, 11), 12: (450, 18), 6: (130, 82)}[mib]
+    evidence = timing["evidence"]
+    rows = evidence["frames"]
+    if len(rows) != timing["gpu"]["total_ms"]["samples"] or any(
+            r["frame"] != i or r["gpu_ms"] is None for i, r in enumerate(rows, 1)):
+        sys.exit(f"{path} incomplete frame timing")
+    if not evidence["diagnostic_passes"]:
+        sys.exit(f"{path} missing pass timing")
+    pending = 0
+    terrain = [r["terrain"] for r in rows]
+    for i, t in enumerate(terrain, 1):
+        pending += t["reads"] - t["completed_reads"] - t["failures"]
+        if pending != t["pending_pages"] or bool(t["completed_reads"]) != (t["max_read_frames"] is not None):
+            sys.exit(f"{path} page read accounting mismatch at frame {i}")
+    evictions = sum(t["mesh_evictions"] for t in terrain)
+    staged = sum(t["staged_meshes"] for t in terrain)
+    if terrain[-1]["resident"] != 6 + staged - evictions:
+        sys.exit(f"{path} terrain mesh accounting mismatch")
+    latency = max(t["max_read_frames"] or 0 for t in terrain)
+    print(f"{path} maximum CPU page latency {latency} frames, {evictions} mesh evictions")
+    for phase in ("return", "recovery"):
+        hold = [r["terrain"] for r in rows if r["phase"] == phase]
+        if len(hold) < 120 or any(t["refining"] or t["upload_bytes"] for t in hold[-60:]):
+            sys.exit(f"{path} {phase} never settled")
+        low = min(t["drawn"] for t in hold)
+        print(f"{path} {phase} minimum {low} patches, final error {hold[-1]['drawn_error_pixels']:.2f} px")
+        if low < min_patches or hold[-1]["drawn_error_pixels"] > max_error:
+            sys.exit(f"{path} summit detail regression")
 d = json.load(open(sys.argv[1]))
 cpu = d["timing"]["cpu"]["total_ms"]
 gpu = (d["timing"].get("gpu") or {}).get("total_ms")

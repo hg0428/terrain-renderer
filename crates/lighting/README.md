@@ -43,7 +43,7 @@ Plan: the lighting model and the binding layout will change ([foundations §6 an
 - One atmosphere per view (`set_view_atmosphere` or the default). Each frame lighting writes the view's up direction, distance from the planet's centre and altitude, with altitude in f64 so it stays exact 6,400 km out. A shaded point's altitude is computed from the camera's without cancellation.
 - `Illuminance::Intensity` is the body's own light above the atmosphere. It falls with distance squared, and lit passes multiply it by the transmittance toward the light at each shaded point (one table read per pixel). Past the terminator the planet hides the sun, softened over the sun's angular radius: half the disc at the horizon, none an angular radius below.
 - `Illuminance::Lux` is light as received, already through any air. It is never attenuated and does not drive atmospheric scattering, since that needs the light above the atmosphere.
-- The `sky` crate owns the sky-view table, the aerial-perspective volume, the sky background and sun discs, and reads the rest from group 2. Ground cameras sample the sky-view table. A camera above the atmosphere marches the background in the composite instead, because the limb is thinner than the table's filter. The sun disc is drawn there and is not in the table or the SH.
+- The `sky` crate owns the sky-view table, the aerial-perspective volume, the sky background and sun discs, and reads the rest from group 2. Empty rays sample the sky-view table; from above the atmosphere a narrow limb band is marched directly because that grazing chord is the filter's hardest case. Grazing opaque depth uses the same direct treatment, while other surface pixels reconstruct the aerial volume. The sun disc is drawn in the composite and is not in the table or the SH.
 
 ## Measured
 
@@ -55,6 +55,7 @@ Metal, M3 Max, from `crates/mesh/tests/lit_scene.rs` and `crates/lighting/tests`
 - Reflections pick the right probe and lod: plane worst 0.34%, sphere 0.73%.
 - Sun transmittance against exact optical-depth integration: zenith and 5 degrees within 1e-3 relative.
 - A lit sphere on a plane matches the CPU mirrors per pixel (plane 3.2e-4, sphere 4.9e-3).
+- Atmosphere environment integration, re-run after the sky-table work in `mesh/tests/atmosphere.rs`: worst relative error 9.13e-4 on the checked pixels, with ambient contributing 17.8% there so the signal is real. Full sky numerical conformance is documented in `crates/sky/README.md`.
 
 ## Not built / known limits
 

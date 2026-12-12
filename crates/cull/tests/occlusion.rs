@@ -1504,50 +1504,56 @@ fn content_motion_false_rejection_is_corrected_in_phase2() {
 fn malformed_occlusion_inputs_are_rejected_before_any_pass_is_declared() {
     let empty = vec![0.0; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
+    let empty_second = empty.clone();
     let mut harness = Harness::new(
         "cull occlusion input validation",
         Mode::Realtime,
         items,
-        &[empty],
+        &[empty, empty_second],
     );
     let clip = projection();
     let frames = [identity_entry(), identity_entry()];
 
-    let build_error = |harness: &mut Harness, views: &[CullView], pyramid_count: usize| {
-        let mut fg = harness.graph.begin();
-        let items_res = fg.import_buffer(&harness.item_buffer, Import::READ);
-        let pyramid_res: Vec<_> = harness
-            .pyramids
-            .iter()
-            .map(|pyramid| fg.import_texture(pyramid, Import::READ_WRITE))
-            .collect();
-        let cull_pyramids: Vec<_> = (0..pyramid_count)
-            .map(|i| CullPyramid {
-                texture: pyramid_res[i.min(pyramid_res.len() - 1)],
-                valid: true,
-            })
-            .collect();
-        let frame = CullFrame {
-            items: items_res,
-            item_count: 1,
-            views,
-            frames: &frames,
-            frame_count: 1,
-            batches: &harness.batches,
+    let build_error =
+        |harness: &mut Harness, views: &[CullView], pyramid_count: usize, share_pyramid: bool| {
+            let mut fg = harness.graph.begin();
+            let items_res = fg.import_buffer(&harness.item_buffer, Import::READ);
+            let pyramid_res: Vec<_> = harness
+                .pyramids
+                .iter()
+                .map(|pyramid| fg.import_texture(pyramid, Import::READ_WRITE))
+                .collect();
+            let cull_pyramids: Vec<_> = (0..pyramid_count)
+                .map(|i| CullPyramid {
+                    texture: if share_pyramid {
+                        pyramid_res[0]
+                    } else {
+                        pyramid_res[i.min(pyramid_res.len() - 1)]
+                    },
+                    valid: true,
+                })
+                .collect();
+            let frame = CullFrame {
+                items: items_res,
+                item_count: 1,
+                views,
+                frames: &frames,
+                frame_count: 1,
+                batches: &harness.batches,
+            };
+            let occlusion = CullOcclusion {
+                pyramids: &cull_pyramids,
+            };
+            harness
+                .culler
+                .build_phase1(&mut fg, |p| PassOwner(0, p), &frame, &occlusion)
+                .err()
+                .map(|e| e.to_string())
         };
-        let occlusion = CullOcclusion {
-            pyramids: &cull_pyramids,
-        };
-        harness
-            .culler
-            .build_phase1(&mut fg, |p| PassOwner(0, p), &frame, &occlusion)
-            .err()
-            .map(|e| e.to_string())
-    };
 
     let missing = [CullView::camera(0, clip)];
     assert!(
-        build_error(&mut harness, &missing, 1)
+        build_error(&mut harness, &missing, 1, false)
             .unwrap()
             .contains("no occlusion pyramid")
     );
@@ -1556,19 +1562,28 @@ fn malformed_occlusion_inputs_are_rejected_before_any_pass_is_declared() {
         CullView::camera(1, clip).with_occlusion(0, clip),
     ];
     assert!(
-        build_error(&mut harness, &duplicate, 1)
+        build_error(&mut harness, &duplicate, 1, false)
             .unwrap()
             .contains("used by two")
     );
+    let shared_texture = [
+        CullView::camera(0, clip).with_occlusion(0, clip),
+        CullView::camera(1, clip).with_occlusion(1, clip),
+    ];
+    assert!(
+        build_error(&mut harness, &shared_texture, 2, true)
+            .unwrap()
+            .contains("pyramid texture is used by two")
+    );
     let out_of_range = [CullView::camera(0, clip).with_occlusion(1, clip)];
     assert!(
-        build_error(&mut harness, &out_of_range, 1)
+        build_error(&mut harness, &out_of_range, 1, false)
             .unwrap()
             .contains("outside")
     );
     let unused = [CullView::camera(0, clip).with_occlusion(0, clip)];
     assert!(
-        build_error(&mut harness, &unused, 2)
+        build_error(&mut harness, &unused, 2, false)
             .unwrap()
             .contains("but only")
     );
@@ -1576,7 +1591,7 @@ fn malformed_occlusion_inputs_are_rejected_before_any_pass_is_declared() {
     shadow.hiz = 0;
     let bad_shadow = [shadow];
     assert!(
-        build_error(&mut harness, &bad_shadow, 1)
+        build_error(&mut harness, &bad_shadow, 1, false)
             .unwrap()
             .contains("shadow")
     );

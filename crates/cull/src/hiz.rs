@@ -184,8 +184,10 @@ impl HiZ {
     }
 
     /// Declares one build of `pyramid` from `depth`: mip-0 fill followed by one reduction pass
-    /// per mip. Pass numbers are contiguous and are supplied to `owner` as
-    /// `owner(first_pass + n)`; record them with [`HiZ::execute`].
+    /// per mip. The depth input's first mip must have exactly the pyramid's mip-0 size; recording
+    /// rejects a mismatch rather than sampling out of bounds or copying the wrong footprint.
+    /// Pass numbers are contiguous and are supplied to `owner` as `owner(first_pass + n)`;
+    /// record them with [`HiZ::execute`].
     ///
     /// The orchestrator chooses where in the frame this belongs. Production two-phase culling
     /// declares it once after the phase-1 opaque draws (the pyramid phase 2 tests), and again
@@ -254,6 +256,17 @@ impl HiZ {
         match *build {
             BuildPass::Fill { depth, dst } => {
                 let size = ctx.view(dst)?.size();
+                let depth_size = match depth {
+                    HiZDepth::Texture(texture) => ctx.texture(texture)?.size(),
+                    HiZDepth::View(view) => ctx.view(view)?.size(),
+                };
+                if depth_size != size {
+                    return Err(format!(
+                        "hiz: depth input is {}×{} but pyramid mip 0 is {}×{}",
+                        depth_size.0, depth_size.1, size.0, size.1
+                    )
+                    .into());
+                }
                 let depth = match depth {
                     HiZDepth::Texture(texture) => PassBinding::SampledTexture(texture),
                     HiZDepth::View(view) => PassBinding::SampledView(view),

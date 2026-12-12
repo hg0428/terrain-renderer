@@ -1,0 +1,875 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {
+    "file": "reference-images/alpine-wildflower-meadow-and-snowy-peak.png",
+    "width": 3840,
+    "height": 2160
+  },
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": [
+      "display-referred 8-bit; not scene luminance; no physical units inferable"
+    ]
+  },
+  "annotator": "g2",
+  "regions": [
+    {
+      "id": "detail_near_lupine_meadow_left",
+      "label": "near_lupine_meadow_detail",
+      "question": "How much octave-band structure is present in the nearest lupine meadow?",
+      "polygon": [
+        [
+          120,
+          1510
+        ],
+        [
+          730,
+          1480
+        ],
+        [
+          780,
+          2100
+        ],
+        [
+          80,
+          2130
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.9,
+      "depth_order": 1,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "flowered_meadow",
+        "detail_series": "meadow_depth",
+        "lighting": "low warm sun"
+      }
+    },
+    {
+      "id": "detail_near_lupine_meadow_center",
+      "label": "near_lupine_meadow_detail",
+      "question": "How much octave-band structure is present in the central nearest lupine meadow?",
+      "polygon": [
+        [
+          1250,
+          1500
+        ],
+        [
+          2000,
+          1470
+        ],
+        [
+          2070,
+          2110
+        ],
+        [
+          1220,
+          2130
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.9,
+      "depth_order": 1,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "flowered_meadow",
+        "detail_series": "meadow_depth",
+        "lighting": "low warm sun"
+      }
+    },
+    {
+      "id": "detail_mid_flowered_meadow",
+      "label": "mid_flowered_meadow_detail",
+      "question": "How much octave-band structure persists in the mid-depth flowered meadow?",
+      "polygon": [
+        [
+          1500,
+          930
+        ],
+        [
+          2500,
+          900
+        ],
+        [
+          2500,
+          1150
+        ],
+        [
+          1500,
+          1150
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.84,
+      "depth_order": 2,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "flowered_meadow",
+        "detail_series": "meadow_depth",
+        "lighting": "low warm sun"
+      }
+    },
+    {
+      "id": "detail_mid_scree_rockfield",
+      "label": "mid_scree_rockfield_detail",
+      "question": "How much octave-band structure is visible in the mid-depth scree and boulder field?",
+      "polygon": [
+        [
+          1550,
+          730
+        ],
+        [
+          2050,
+          720
+        ],
+        [
+          2100,
+          1000
+        ],
+        [
+          1600,
+          1030
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 2,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "scree_and_boulders",
+        "detail_series": "rock_depth",
+        "lighting": "low warm sun"
+      }
+    },
+    {
+      "id": "detail_distant_green_slope",
+      "label": "distant_green_slope_detail",
+      "question": "How much octave-band structure remains visible on the distant green slope?",
+      "polygon": [
+        [
+          2600,
+          620
+        ],
+        [
+          3500,
+          560
+        ],
+        [
+          3600,
+          830
+        ],
+        [
+          2700,
+          900
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 3,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "distant_meadow_shrub",
+        "detail_series": "meadow_depth",
+        "lighting": "hazy warm sun"
+      }
+    },
+    {
+      "id": "detail_distant_snow_rock_peak",
+      "label": "distant_snow_rock_peak_detail",
+      "question": "How much octave-band structure remains visible on the distant snowy rock peak?",
+      "polygon": [
+        [
+          1400,
+          520
+        ],
+        [
+          1900,
+          240
+        ],
+        [
+          2400,
+          390
+        ],
+        [
+          2500,
+          550
+        ],
+        [
+          1500,
+          600
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 4,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "snow_and_bare_rock",
+        "detail_series": "rock_depth",
+        "lighting": "sunlit haze"
+      }
+    },
+    {
+      "id": "terrain_mid_slope_coverage",
+      "label": "mid_slope_meadow_rock_tree_terrain",
+      "question": "What fraction of this mid-depth alpine slope is occupied by meadow grass, flowers, scree and trees?",
+      "polygon": [
+        [
+          1500,
+          720
+        ],
+        [
+          2500,
+          720
+        ],
+        [
+          2500,
+          1150
+        ],
+        [
+          1500,
+          1150
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 2,
+      "attributes": {
+        "role": "terrain_region",
+        "coverage_mode": "dominant_cover_approximation",
+        "surface": "alpine_meadow_rock_tree_mosaic"
+      }
+    },
+    {
+      "id": "cover_mid_grass_matrix",
+      "label": "meadow_grass_matrix_cover",
+      "question": "What fraction of the mid-depth alpine slope is covered by the grass meadow matrix?",
+      "polygon": [
+        [
+          1500,
+          720
+        ],
+        [
+          2500,
+          720
+        ],
+        [
+          2500,
+          1150
+        ],
+        [
+          1500,
+          1150
+        ]
+      ],
+      "exclusions": [
+        {
+          "polygon": [
+            [
+              1500,
+              800
+            ],
+            [
+              1920,
+              750
+            ],
+            [
+              2050,
+              900
+            ],
+            [
+              1900,
+              1030
+            ],
+            [
+              1520,
+              980
+            ]
+          ],
+          "reason": "dense left rockfield where stones rather than the grass matrix dominate"
+        },
+        {
+          "polygon": [
+            [
+              2100,
+              800
+            ],
+            [
+              2350,
+              790
+            ],
+            [
+              2380,
+              1000
+            ],
+            [
+              2140,
+              1010
+            ]
+          ],
+          "reason": "dense right scattered-rock field where stones rather than the grass matrix dominate"
+        },
+        {
+          "polygon": [
+            [
+              2320,
+              720
+            ],
+            [
+              2500,
+              720
+            ],
+            [
+              2500,
+              950
+            ],
+            [
+              2400,
+              930
+            ],
+            [
+              2360,
+              800
+            ]
+          ],
+          "reason": "right-edge conifer mass rather than open grass matrix"
+        },
+        {
+          "polygon": [
+            [
+              1980,
+              760
+            ],
+            [
+              2110,
+              780
+            ],
+            [
+              2100,
+              1110
+            ],
+            [
+              1950,
+              1080
+            ]
+          ],
+          "reason": "central conifer rather than open grass matrix"
+        }
+      ],
+      "confidence": 0.68,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_mid_slope_coverage",
+        "cover_class": "meadow_grass_matrix",
+        "surface": "grass_and_herb_matrix"
+      }
+    },
+    {
+      "id": "cover_mid_rock_scree_left",
+      "label": "scree_boulder_cover_left",
+      "question": "What fraction of the mid-depth alpine slope is covered by scree and boulders?",
+      "polygon": [
+        [
+          1500,
+          800
+        ],
+        [
+          1920,
+          750
+        ],
+        [
+          2050,
+          900
+        ],
+        [
+          1900,
+          1030
+        ],
+        [
+          1520,
+          980
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_mid_slope_coverage",
+        "cover_class": "scree_and_boulders",
+        "surface": "scree_and_boulders"
+      }
+    },
+    {
+      "id": "cover_mid_rock_scree_right",
+      "label": "scree_boulder_cover_right",
+      "question": "What fraction of the mid-depth alpine slope is covered by scree and boulders?",
+      "polygon": [
+        [
+          2100,
+          800
+        ],
+        [
+          2350,
+          790
+        ],
+        [
+          2380,
+          1000
+        ],
+        [
+          2140,
+          1010
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_mid_slope_coverage",
+        "cover_class": "scree_and_boulders",
+        "surface": "scree_and_boulders"
+      }
+    },
+    {
+      "id": "cover_mid_trees_right",
+      "label": "right_conifer_cover",
+      "question": "What fraction of the mid-depth alpine slope is covered by conifer trees?",
+      "polygon": [
+        [
+          2200,
+          720
+        ],
+        [
+          2500,
+          720
+        ],
+        [
+          2500,
+          970
+        ],
+        [
+          2320,
+          1000
+        ],
+        [
+          2180,
+          850
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_mid_slope_coverage",
+        "cover_class": "conifer_trees",
+        "surface": "conifer_trees"
+      }
+    },
+    {
+      "id": "cover_mid_tree_center",
+      "label": "central_conifer_cover",
+      "question": "What fraction of the mid-depth alpine slope is covered by conifer trees?",
+      "polygon": [
+        [
+          1970,
+          720
+        ],
+        [
+          2135,
+          720
+        ],
+        [
+          2170,
+          950
+        ],
+        [
+          2040,
+          1050
+        ],
+        [
+          1950,
+          950
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_mid_slope_coverage",
+        "cover_class": "conifer_trees",
+        "surface": "conifer_trees"
+      }
+    },
+    {
+      "id": "cover_mid_lupine_band",
+      "label": "flowering_lupine_cover",
+      "question": "What fraction of the mid-depth alpine slope carries visible flowering lupine cover?",
+      "polygon": [
+        [
+          1500,
+          980
+        ],
+        [
+          2500,
+          950
+        ],
+        [
+          2500,
+          1150
+        ],
+        [
+          1500,
+          1150
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_mid_slope_coverage",
+        "cover_class": "flowering_lupines",
+        "surface": "flowering_forbs_in_grass"
+      }
+    },
+    {
+      "id": "boundary_rockmeadow_rock",
+      "label": "rock_side_of_rockfield_meadow_boundary",
+      "question": "How large and sharp is the luminance and colour step where the rockfield meets flowered meadow?",
+      "polygon": [
+        [
+          1620,
+          907
+        ],
+        [
+          1900,
+          921
+        ],
+        [
+          1900,
+          938
+        ],
+        [
+          1620,
+          924
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "rockfield_meadow_mid",
+        "boundary_side": "rock_scree",
+        "surface": "scree_and_boulders"
+      }
+    },
+    {
+      "id": "boundary_rockmeadow_meadow",
+      "label": "meadow_side_of_rockfield_boundary",
+      "question": "How large and sharp is the luminance and colour step where the rockfield meets flowered meadow?",
+      "polygon": [
+        [
+          1620,
+          956
+        ],
+        [
+          1900,
+          970
+        ],
+        [
+          1900,
+          987
+        ],
+        [
+          1620,
+          973
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "rockfield_meadow_mid",
+        "boundary_side": "flowered_meadow",
+        "surface": "flowered_meadow"
+      }
+    },
+    {
+      "id": "boundary_rockmeadow_lane",
+      "label": "rockfield_meadow_boundary_lane",
+      "question": "How large and sharp is the luminance and colour step where the rockfield meets flowered meadow?",
+      "polygon": [
+        [
+          1620,
+          900
+        ],
+        [
+          1900,
+          914
+        ],
+        [
+          1900,
+          995
+        ],
+        [
+          1620,
+          981
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.58,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_lane",
+        "boundary_group": "rockfield_meadow_mid"
+      }
+    },
+    {
+      "id": "flower_lupine_blue_dense",
+      "label": "dense_blue_lupine_patch",
+      "question": "How do dense blue lupine flowers compare with surrounding grass in colour direction and saturation?",
+      "polygon": [
+        [
+          1510,
+          1500
+        ],
+        [
+          1740,
+          1480
+        ],
+        [
+          1770,
+          1710
+        ],
+        [
+          1530,
+          1740
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 1,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "lupine_grass",
+        "compare_side": "blue_lupine_patch",
+        "measurement_question": "How do dense blue lupine flowers compare with surrounding grass in colour direction and saturation?",
+        "same_cover": false,
+        "surface": "blue_lupines_in_grass"
+      }
+    },
+    {
+      "id": "flower_grass_reference",
+      "label": "flower_sparse_foliage_reference_for_lupines",
+      "question": "How do dense blue lupine flowers compare with surrounding grass in colour direction and saturation?",
+      "polygon": [
+        [
+          590,
+          1840
+        ],
+        [
+          790,
+          1830
+        ],
+        [
+          800,
+          1990
+        ],
+        [
+          600,
+          2000
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.52,
+      "depth_order": 1,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "lupine_grass",
+        "compare_side": "meadow_grass_reference",
+        "measurement_question": "How do dense blue lupine flowers compare with surrounding grass in colour direction and saturation?",
+        "same_cover": false,
+        "surface": "meadow_grass"
+      }
+    },
+    {
+      "id": "flower_white_seedhead_patch",
+      "label": "white_seedhead_patch",
+      "question": "How do white seed heads compare with surrounding grass in luminance, colour direction and saturation?",
+      "polygon": [
+        [
+          1635,
+          1690
+        ],
+        [
+          1745,
+          1685
+        ],
+        [
+          1760,
+          1830
+        ],
+        [
+          1640,
+          1840
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 1,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "white_seedhead_grass",
+        "compare_side": "white_seedhead_patch",
+        "measurement_question": "How do white seed heads compare with surrounding grass in luminance, colour direction and saturation?",
+        "same_cover": false,
+        "surface": "white_seedheads_in_grass"
+      }
+    },
+    {
+      "id": "white_seedhead_grass_reference",
+      "label": "flower_sparse_foliage_reference_for_white_seedheads",
+      "question": "How do white seed heads compare with surrounding grass in luminance, colour direction and saturation?",
+      "polygon": [
+        [
+          1640,
+          1880
+        ],
+        [
+          1850,
+          1870
+        ],
+        [
+          1880,
+          2050
+        ],
+        [
+          1660,
+          2060
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 1,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "white_seedhead_grass",
+        "compare_side": "meadow_grass_reference",
+        "measurement_question": "How do white seed heads compare with surrounding grass in luminance, colour direction and saturation?",
+        "same_cover": false,
+        "surface": "meadow_grass"
+      }
+    },
+    {
+      "id": "snow_patch_distant_peak",
+      "label": "distant_snow_patch",
+      "question": "How does a distant snow patch compare with adjacent exposed rock on the peak?",
+      "polygon": [
+        [
+          1975,
+          535
+        ],
+        [
+          2050,
+          520
+        ],
+        [
+          2100,
+          550
+        ],
+        [
+          2075,
+          590
+        ],
+        [
+          1985,
+          600
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.8,
+      "depth_order": 4,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "snow_rock_peak",
+        "compare_side": "snow",
+        "measurement_question": "How does a distant snow patch compare with adjacent exposed rock on the peak?",
+        "same_cover": false,
+        "surface": "snow"
+      }
+    },
+    {
+      "id": "rock_patch_distant_peak",
+      "label": "distant_exposed_rock_patch",
+      "question": "How does a distant snow patch compare with adjacent exposed rock on the peak?",
+      "polygon": [
+        [
+          2120,
+          520
+        ],
+        [
+          2250,
+          510
+        ],
+        [
+          2270,
+          600
+        ],
+        [
+          2140,
+          615
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 4,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "snow_rock_peak",
+        "compare_side": "bare_rock",
+        "measurement_question": "How does a distant snow patch compare with adjacent exposed rock on the peak?",
+        "same_cover": false,
+        "surface": "bare_rock"
+      }
+    },
+    {
+      "id": "sky_blue_above_peak",
+      "label": "clear_blue_sky_above_peak",
+      "question": "What vertical luminance gradient does the clear blue sky above the peak carry?",
+      "polygon": [
+        [
+          2250,
+          25
+        ],
+        [
+          2550,
+          25
+        ],
+        [
+          2560,
+          130
+        ],
+        [
+          2260,
+          135
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.85,
+      "attributes": {
+        "role": "sky_patch",
+        "surface": "clear_sky"
+      }
+    }
+  ]
+}

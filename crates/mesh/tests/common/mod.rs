@@ -20,7 +20,14 @@ pub struct Capture {
 impl Capture {
     /// Captures view 0's colour (`size` texels) into `out` (16 bytes a texel, `STORAGE`).
     pub fn new(out: Buffer, size: (u32, u32)) -> Self {
-        Capture { out, size, layout: None, pipeline: None, color: None, out_res: None }
+        Capture {
+            out,
+            size,
+            layout: None,
+            pipeline: None,
+            color: None,
+            out_res: None,
+        }
     }
 }
 
@@ -31,7 +38,13 @@ impl RenderFeature for Capture {
     fn register(&mut self, ctx: &mut RegisterContext) -> std::result::Result<(), FeatureError> {
         let layout = ctx.device.create_binding_layout(&BindingLayoutDesc {
             label: "capture",
-            entries: &[BindingKind::Texture { sample: SampleKind::Float { filterable: false }, dimension: TextureDimension::D2 }, BindingKind::Storage { read_only: false }],
+            entries: &[
+                BindingKind::Texture {
+                    sample: SampleKind::Float { filterable: false },
+                    dimension: TextureDimension::D2,
+                },
+                BindingKind::Storage { read_only: false },
+            ],
         })?;
         ctx.shaders.add(
             "test::capture",
@@ -42,22 +55,45 @@ impl RenderFeature for Capture {
                  if id.x < size.x && id.y < size.y { out[id.y * size.x + id.x] = textureLoad(color, id.xy, 0); }
              }",
         );
-        let shader = ctx.shaders.shader(ctx.device, "capture", &Link::new("test::capture"))?;
-        self.pipeline = Some(ctx.device.create_compute_pipeline(&ComputePipelineDesc { label: "capture", shader: &shader, entry: "main", sets: &[&layout], immediate_size: 0 })?);
+        let shader = ctx
+            .shaders
+            .shader(ctx.device, "capture", &Link::new("test::capture"))?;
+        self.pipeline = Some(ctx.device.create_compute_pipeline(&ComputePipelineDesc {
+            label: "capture",
+            shader: &shader,
+            entry: "main",
+            sets: &[&layout],
+            immediate_size: 0,
+        })?);
         self.layout = Some(layout);
         ctx.build_in(&[Phase::Post]);
         Ok(())
     }
-    fn build(&mut self, graph: &mut FrameGraph, ctx: &BuildContext) -> std::result::Result<(), FeatureError> {
+    fn build(
+        &mut self,
+        graph: &mut FrameGraph,
+        ctx: &BuildContext,
+    ) -> std::result::Result<(), FeatureError> {
         let color = ctx.view_targets[0].color;
         let out = graph.import_buffer(&self.out, Import::READ_WRITE);
-        graph.compute_pass("capture", ctx.owner(0)).sample(color).buffer(out, BufferAccess::StorageWrite).side_effects().finish()?;
+        graph
+            .compute_pass("capture", ctx.owner(0))
+            .sample(color)
+            .buffer(out, BufferAccess::StorageWrite)
+            .side_effects()
+            .finish()?;
         self.color = Some(color);
         self.out_res = Some(out);
         Ok(())
     }
     fn execute(&self, _: u32, ctx: &mut PassContext) -> std::result::Result<(), FeatureError> {
-        let set = ctx.binding_set(self.layout.as_ref().unwrap(), [PassBinding::SampledTexture(self.color.unwrap()), PassBinding::Buffer(self.out_res.unwrap())])?;
+        let set = ctx.binding_set(
+            self.layout.as_ref().unwrap(),
+            [
+                PassBinding::SampledTexture(self.color.unwrap()),
+                PassBinding::Buffer(self.out_res.unwrap()),
+            ],
+        )?;
         let cp = ctx.compute()?;
         cp.set_pipeline(self.pipeline.as_ref().unwrap());
         cp.set_binding_set(1, &set);
@@ -81,7 +117,14 @@ pub struct MotionCapture {
 impl MotionCapture {
     /// Captures view 0's motion (`size` texels) into `out` (4 bytes a texel, `STORAGE`).
     pub fn new(out: Buffer, size: (u32, u32)) -> Self {
-        MotionCapture { out, size, layout: None, pipeline: None, motion: None, out_res: None }
+        MotionCapture {
+            out,
+            size,
+            layout: None,
+            pipeline: None,
+            motion: None,
+            out_res: None,
+        }
     }
 }
 
@@ -92,7 +135,13 @@ impl RenderFeature for MotionCapture {
     fn register(&mut self, ctx: &mut RegisterContext) -> std::result::Result<(), FeatureError> {
         let layout = ctx.device.create_binding_layout(&BindingLayoutDesc {
             label: "motion capture",
-            entries: &[BindingKind::Texture { sample: SampleKind::Float { filterable: false }, dimension: TextureDimension::D2 }, BindingKind::Storage { read_only: false }],
+            entries: &[
+                BindingKind::Texture {
+                    sample: SampleKind::Float { filterable: false },
+                    dimension: TextureDimension::D2,
+                },
+                BindingKind::Storage { read_only: false },
+            ],
         })?;
         ctx.shaders.add(
             "test::motion_capture",
@@ -106,22 +155,47 @@ impl RenderFeature for MotionCapture {
                  }
              }",
         );
-        let shader = ctx.shaders.shader(ctx.device, "motion capture", &Link::new("test::motion_capture"))?;
-        self.pipeline = Some(ctx.device.create_compute_pipeline(&ComputePipelineDesc { label: "motion capture", shader: &shader, entry: "main", sets: &[&layout], immediate_size: 0 })?);
+        let shader = ctx.shaders.shader(
+            ctx.device,
+            "motion capture",
+            &Link::new("test::motion_capture"),
+        )?;
+        self.pipeline = Some(ctx.device.create_compute_pipeline(&ComputePipelineDesc {
+            label: "motion capture",
+            shader: &shader,
+            entry: "main",
+            sets: &[&layout],
+            immediate_size: 0,
+        })?);
         self.layout = Some(layout);
         ctx.build_in(&[Phase::Post]);
         Ok(())
     }
-    fn build(&mut self, graph: &mut FrameGraph, ctx: &BuildContext) -> std::result::Result<(), FeatureError> {
+    fn build(
+        &mut self,
+        graph: &mut FrameGraph,
+        ctx: &BuildContext,
+    ) -> std::result::Result<(), FeatureError> {
         let motion = ctx.view_targets[0].motion;
         let out = graph.import_buffer(&self.out, Import::READ_WRITE);
-        graph.compute_pass("motion capture", ctx.owner(0)).sample(motion).buffer(out, BufferAccess::StorageWrite).side_effects().finish()?;
+        graph
+            .compute_pass("motion capture", ctx.owner(0))
+            .sample(motion)
+            .buffer(out, BufferAccess::StorageWrite)
+            .side_effects()
+            .finish()?;
         self.motion = Some(motion);
         self.out_res = Some(out);
         Ok(())
     }
     fn execute(&self, _: u32, ctx: &mut PassContext) -> std::result::Result<(), FeatureError> {
-        let set = ctx.binding_set(self.layout.as_ref().unwrap(), [PassBinding::SampledTexture(self.motion.unwrap()), PassBinding::Buffer(self.out_res.unwrap())])?;
+        let set = ctx.binding_set(
+            self.layout.as_ref().unwrap(),
+            [
+                PassBinding::SampledTexture(self.motion.unwrap()),
+                PassBinding::Buffer(self.out_res.unwrap()),
+            ],
+        )?;
         let cp = ctx.compute()?;
         cp.set_pipeline(self.pipeline.as_ref().unwrap());
         cp.set_binding_set(1, &set);
@@ -132,7 +206,10 @@ impl RenderFeature for MotionCapture {
 
 /// The two motion channels in one captured word (`x` in the low f16 bits, `y` in the high).
 pub fn unpack_motion(word: u32) -> glam::Vec2 {
-    glam::Vec2::new(half::f16::from_bits(word as u16).to_f32(), half::f16::from_bits((word >> 16) as u16).to_f32())
+    glam::Vec2::new(
+        half::f16::from_bits(word as u16).to_f32(),
+        half::f16::from_bits((word >> 16) as u16).to_f32(),
+    )
 }
 
 /// A small explicit hash for bit-exactness tests (FNV-1a; no dependency, stable across runs).
@@ -144,4 +221,3 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     }
     h
 }
-

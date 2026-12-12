@@ -1,7 +1,9 @@
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 use std::fmt;
 use std::hash::Hash;
+
+use foldhash::{HashSet, HashSetExt};
 
 use crate::Sphere;
 
@@ -99,6 +101,12 @@ pub struct Node {
 /// Several root groups can share one selector and budget. A cluster DAG can use the same
 /// projection, with a selector specialized to its overlapping group topology.
 pub trait Source<K> {
+    /// Maximum number of replacement groups whose children can coexist with the roots.
+    /// Count pending groups too, so completing one cannot evict another active split.
+    fn replacement_capacity(&self) -> usize {
+        usize::MAX
+    }
+
     /// Coarse coverage set. Roots stay ready even outside this frame's views.
     fn roots(&self) -> &[K];
     /// Metadata and readiness as of this frame. This lookup should be cheap and nonblocking.
@@ -156,6 +164,10 @@ impl<K: Ord> Eq for RankedRequest<K> {}
 /// The budgeted draw set and work to send to the residency manager.
 #[derive(Clone, Debug)]
 pub struct Selection<K> {
+    /// Parents whose entire child group must be retained, including pending refinements.
+    pub replacements: Vec<K>,
+    /// Refinements declined because their complete group would exceed residency.
+    pub declined: usize,
     /// Resident draw set in key order. A parent and its descendants never occur together.
     pub draws: Vec<Draw<K>>,
     /// Work to queue, up to the frame's request budget.
@@ -267,6 +279,8 @@ impl<K: Ord> Default for Selector<K> {
             frontier: Vec::new(),
             children: Vec::new(),
             selection: Selection {
+                replacements: Vec::new(),
+                declined: 0,
                 draws: Vec::new(),
                 requests: Vec::new(),
                 cost: DrawCost::default(),
@@ -306,6 +320,8 @@ impl<K: Copy + Hash + Ord> Selector<K> {
         self.queue.clear();
         self.requests.clear();
         self.frontier.clear();
+        self.selection.replacements.clear();
+        self.selection.declined = 0;
         self.selection.draws.clear();
         self.selection.requests.clear();
         self.selection.cost = DrawCost::default();
@@ -418,23 +434,31 @@ impl<K: Copy + Hash + Ord> Selector<K> {
             return Ok(());
         }
 
-        if self
-            .children
-            .iter()
-            .all(|child| child.residency == Residency::Ready)
-        {
+        if self.children.iter().any(|child| child.residency == Residency::Unavailable) {
+            return Ok(());
+        }
+        let ready = self.children.iter().all(|child| child.residency == Residency::Ready);
+        if !ready && budget.requests == 0 {
+            return Ok(());
+        }
+        if self.selection.replacements.len() >= source.replacement_capacity() {
+            self.selection.declined += 1;
+            return Ok(());
+        }
+        if ready {
+            self.selection.replacements.push(parent.draw.key);
             self.split_now.insert(parent.draw.key);
             self.frontier[parent.slot] = None;
             self.selection.cost = improved_cost;
             for index in 0..self.children.len() {
                 self.insert(self.children[index], quality);
             }
-        } else if budget.requests > 0
-            && self
-                .children
-                .iter()
-                .all(|child| child.residency != Residency::Unavailable)
-        {
+        } else {
+            // A missing group that loses every request to the priority queue
+            // cannot complete this frame. Reserving it would displace a usable
+            // split during a turn. Keep pending and partially admitted groups
+            // protected, including any siblings outside the frustum.
+            let mut reserved = self.children.iter().any(|c| c.residency == Residency::Pending);
             for child in self
                 .children
                 .iter()
@@ -447,11 +471,16 @@ impl<K: Copy + Hash + Ord> Selector<K> {
                 });
                 if self.requests.len() < budget.requests {
                     self.requests.push(Reverse(request));
+                    reserved = true;
                 } else if let Some(mut worst) = self.requests.peek_mut()
                     && request > worst.0
                 {
                     *worst = Reverse(request);
+                    reserved = true;
                 }
+            }
+            if reserved {
+                self.selection.replacements.push(parent.draw.key);
             }
         }
         Ok(())

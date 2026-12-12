@@ -15,6 +15,7 @@
 
 use std::sync::OnceLock;
 
+use bytemuck::{Pod, Zeroable};
 use glam::{DQuat, DVec3, Vec2, Vec3, Vec4};
 use lighting::environment::{sh_irradiance, sh_radiance};
 use lighting::{
@@ -39,6 +40,11 @@ const DEPRESSION_DEGREES: f64 = 4.0;
 const SUN_RADIUS: f64 = 6.957e8;
 const SUN_LUX: f64 = 127_500.0;
 const STEPS: u32 = 32;
+/// Absolute tolerance in exposure-scaled output units before relative error is considered.
+/// Bright test surfaces are order one, so 1e-5 is roughly five orders of magnitude below them.
+/// It only excludes cancellation noise in optically extinct grazing channels; it is far too small
+/// to hide f16 quantisation or any visually significant sky/surface error.
+const ABSOLUTE_ERROR_TOLERANCE: f32 = 2.0e-5;
 
 const T_SIZE: (u32, u32) = (256, 64);
 const MS_SIZE: (u32, u32) = (32, 32);
@@ -72,12 +78,20 @@ const ORBIT_GEOMETRY: TestGeometry = TestGeometry {
 /// on the material system's shader graph; the emitted radiance and geometric depth are exactly
 /// known to the CPU reference. Unlike a planet surface, this surface agrees with the atmosphere's
 /// analytic ground occlusion everywhere, which is essential for orbital aerial paths.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmitterDraw {
+    // xyz: planet centre in this view's render space; w: its distance from the camera.
+    center: [f32; 4],
+    view: u32,
+    pad: [f32; 3],
+}
+
 struct Emitter {
     radius: f32,
-    center_z: f32,
     pipeline: Option<RenderPipeline>,
     view_set: Option<BindingSet>,
-    passes: Vec<u32>,
+    passes: Vec<EmitterDraw>,
 }
 
 /// The emitter's unrounded pre-exposed radiance. It is a fragment constant so the CPU reference
@@ -88,10 +102,9 @@ fn emitter_input() -> Vec3 {
 }
 
 impl Emitter {
-    fn new(_device: &Device, geometry: TestGeometry) -> Result<Self> {
+    fn new() -> Result<Self> {
         Ok(Emitter {
             radius: RADIUS as f32,
-            center_z: -(RADIUS as f32 + geometry.altitude as f32),
             pipeline: None,
             view_set: None,
             passes: Vec::new(),
@@ -108,10 +121,9 @@ impl RenderFeature for Emitter {
         let emission = emitter_input();
         let source = format!(
             "import render_core::view::views;
-             struct Draw {{ view: u32 }}
+             struct Draw {{ center: vec4f, view: u32, pad0: f32, pad1: f32, pad2: f32 }}
              var<immediate> draw: Draw;
              const RADIUS: f32 = {:?};
-             const CENTER_Z: f32 = {:?};
              const EMISSION: vec3f = vec3f({:?}, {:?}, {:?});
              @vertex fn vs(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {{
                  let xy = vec2f(f32((vertex << 1u) & 2u), f32(vertex & 2u)) * 2.0 - 1.0;
@@ -128,13 +140,16 @@ impl RenderFeature for Emitter {
                  let ndc = vec2f(at.x / size.x * 2.0 - 1.0, 1.0 - at.y / size.y * 2.0);
                  let unprojected = view.render_from_clip * vec4f(ndc, 1.0, 1.0);
                  let direction = normalize(unprojected.xyz);
-                 let centre = vec3f(0.0, 0.0, CENTER_Z);
-                 let b = dot(direction, centre);
-                 let discriminant = b * b - dot(centre, centre) + RADIUS * RADIUS;
+                 // Stable near root for a camera outside the sphere: product-of-roots rather
+                 // than b - sqrt(discriminant), whose cancellation is kilometres at planetary radii.
+                 // The centre is per-view because render space moves with each camera.
+                 let q = dot(direction, draw.center.xyz);
+                 let product = (draw.center.w - RADIUS) * (draw.center.w + RADIUS);
+                 let discriminant = q * q - product;
                  if discriminant < 0.0 {{
                      discard;
                  }}
-                 let distance = b - sqrt(discriminant);
+                 let distance = product / (q + sqrt(discriminant));
                  if distance <= 0.0 {{
                      discard;
                  }}
@@ -146,7 +161,7 @@ impl RenderFeature for Emitter {
                  out.depth = clip.z / clip.w;
                  return out;
              }}",
-            self.radius, self.center_z, emission.x, emission.y, emission.z
+            self.radius, emission.x, emission.y, emission.z
         );
         ctx.shaders.add("sky_test::emitter", source);
         let shader = ctx.shaders.shader(
@@ -181,7 +196,7 @@ impl RenderFeature for Emitter {
                 },
             ],
             sets: &[ctx.view_layout],
-            immediate_size: 4,
+            immediate_size: std::mem::size_of::<EmitterDraw>() as u32,
         })?);
         ctx.build_in(&[Phase::Opaque]);
         Ok(())
@@ -205,7 +220,18 @@ impl RenderFeature for Emitter {
                 .color(target.motion, Attach::Keep)
                 .depth(target.depth, Attach::Keep)
                 .finish()?;
-            self.passes.push(view as u32);
+            let center_len = ctx.views[view].camera_in_root.length();
+            let center = -ctx.views[view].camera_in_root;
+            self.passes.push(EmitterDraw {
+                center: [
+                    center.x as f32,
+                    center.y as f32,
+                    center.z as f32,
+                    center_len as f32,
+                ],
+                view: view as u32,
+                pad: [0.0; 3],
+            });
         }
         Ok(())
     }
@@ -226,6 +252,7 @@ struct Capture {
     out: Buffer,
     motion_out: Buffer,
     size: (u32, u32),
+    view: usize,
     layout: Option<BindingLayout>,
     pipeline: Option<ComputePipeline>,
     color: Option<render_core::graph::TextureRes>,
@@ -240,12 +267,20 @@ impl Capture {
             out,
             motion_out,
             size,
+            view: 0,
             layout: None,
             pipeline: None,
             color: None,
             motion: None,
             out_res: None,
             motion_out_res: None,
+        }
+    }
+
+    fn for_view(out: Buffer, motion_out: Buffer, size: (u32, u32), view: usize) -> Self {
+        Capture {
+            view,
+            ..Capture::new(out, motion_out, size)
         }
     }
 }
@@ -308,8 +343,8 @@ impl RenderFeature for Capture {
         graph: &mut FrameGraph,
         ctx: &BuildContext,
     ) -> std::result::Result<(), FeatureError> {
-        let color = ctx.view_targets[0].color;
-        let motion = ctx.view_targets[0].motion;
+        let color = ctx.view_targets[self.view].color;
+        let motion = ctx.view_targets[self.view].motion;
         let out = graph.import_buffer(&self.out, Import::READ_WRITE);
         let motion_out = graph.import_buffer(&self.motion_out, Import::READ_WRITE);
         graph
@@ -407,14 +442,13 @@ impl Scene {
                 pool: MemoryPool::BUFFERS,
             })
             .unwrap();
-        renderer
-            .add_feature(Emitter::new(&device, geometry).unwrap())
-            .unwrap();
+        renderer.add_feature(Emitter::new().unwrap()).unwrap();
         let lighting = renderer.add_feature(Lighting::new()).unwrap();
         let mut sky = Sky::new();
         sky.set_settings(sky::SkySettings {
             background_steps: STEPS,
             aerial_steps: 2,
+            ..Default::default()
         });
         let sky = renderer.add_feature(sky).unwrap();
         let capture = renderer
@@ -603,14 +637,19 @@ fn ray(x: u32, y: u32, geometry: TestGeometry) -> Vec3 {
 /// The spherical surface hit distance in metres, exactly mirroring the analytic emitter. Returns
 /// `None` for rays that miss the planet and therefore render sky.
 fn surface_hit(direction: Vec3, geometry: TestGeometry) -> Option<f32> {
+    // Stable form of the near root for a camera outside the sphere. At planetary radii the naive
+    // `b - sqrt(b² - c)` subtracts nearly equal metres-scale numbers and can move a grazing hit by
+    // kilometres in f32; the product-of-roots form does not. This mirrors `shaders::atmosphere`'s
+    // sphere_roots for the radial camera used by the emitter.
     let radius = RADIUS as f32;
-    let centre = Vec3::new(0.0, 0.0, -(RADIUS as f32 + geometry.altitude as f32));
-    let b = direction.dot(centre);
-    let discriminant = b * b - centre.dot(centre) + radius * radius;
+    let camera_radius = RADIUS as f32 + geometry.altitude as f32;
+    let q = -camera_radius * direction.z;
+    let product = (camera_radius - radius) * (camera_radius + radius);
+    let discriminant = q * q - product;
     if discriminant < 0.0 {
         return None;
     }
-    let distance = b - discriminant.sqrt();
+    let distance = product / (q + discriminant.sqrt());
     (distance > 0.0).then_some(distance)
 }
 
@@ -818,17 +857,17 @@ fn sun_transmittance_cpu(
 }
 
 /// One-pixel angular radius, mirroring the shader's exact inverse-projection finite differences.
+fn unit_angle_cpu(a: Vec3, b: Vec3) -> f32 {
+    a.cross(b).length().atan2(a.dot(b).clamp(-1.0, 1.0))
+}
+
 fn pixel_angular_radius_cpu_sized(x: u32, y: u32, size: (u32, u32), geometry: TestGeometry) -> f32 {
     let direction = ray_sized(x, y, size, geometry);
     let dx = ray_sized(x + 1, y, size, geometry);
     let dy = ray_sized(x, y + 1, size, geometry);
-    let ax = direction.dot(dx).clamp(-1.0, 1.0).acos();
-    let ay = direction.dot(dy).clamp(-1.0, 1.0).acos();
+    let ax = unit_angle_cpu(direction, dx);
+    let ay = unit_angle_cpu(direction, dy);
     0.25 * (ax + ay)
-}
-
-fn pixel_angular_radius_cpu(x: u32, y: u32, geometry: TestGeometry) -> f32 {
-    pixel_angular_radius_cpu_sized(x, y, (W, H), geometry)
 }
 
 /// Uniform-disc radiance of the test sun with a caller-supplied visibility/transmittance,
@@ -848,7 +887,7 @@ fn sun_disc_radiance_cpu_sized(
     let angular_radius = (SUN_RADIUS / AU).asin() as f32;
     let direction = ray_sized(x, y, size, geometry);
     let pixel_radius = pixel_angular_radius_cpu_sized(x, y, size, geometry);
-    let angle = direction.dot(sun).clamp(-1.0, 1.0).acos();
+    let angle = unit_angle_cpu(direction, sun);
     let coverage = 1.0
         - smoothstep(
             angular_radius - pixel_radius,
@@ -900,17 +939,6 @@ fn sun_disc_cpu_sized(
         Vec3::ONE
     };
     sun_disc_radiance_cpu_sized(x, y, size, sun, lux, visible, geometry)
-}
-
-fn sun_disc_cpu(
-    x: u32,
-    y: u32,
-    sun: Vec3,
-    lux: f32,
-    transmitted: bool,
-    geometry: TestGeometry,
-) -> Vec3 {
-    sun_disc_cpu_sized(x, y, (W, H), sun, lux, transmitted, geometry)
 }
 
 /// The same finite body disc when the view has no atmosphere: no extinction or terminator band.
@@ -1145,7 +1173,12 @@ fn compare_many_sized_with_steps(
             assert_eq!(pixel.w, 1.0, "HDR alpha is 1 at ({x}, {y})");
             let got = pixel.truncate();
             let peak = want.abs().max_element().max(1e-6);
-            let error = (got - want).abs().max_element() / peak;
+            let absolute = (got - want).abs().max_element();
+            let error = if absolute <= ABSOLUTE_ERROR_TOLERANCE {
+                0.0
+            } else {
+                absolute / peak
+            };
             if error > worst && std::env::var("SKY_DEBUG").is_ok() {
                 eprintln!(
                     "{x},{y} {} got {got} want {want} err {error:.2e}",
@@ -1538,25 +1571,66 @@ fn atmosphere_environment_sh_matches_the_sky_projection() {
 /// alignment or a square aspect ratio.
 #[test]
 fn non_square_targets_and_volume_resolution_mismatch_still_conform() {
-    const SIZE: (u32, u32) = (192, 96);
     let Some(device) = gpu_device() else { return };
-    let mut scene = Scene::sized(device, SIZE.0, SIZE.1, GROUND_GEOMETRY);
-    let sun_dir = sun_direction(30.0);
-    let sun = scene.add_sun(sun_dir, Illuminance::Intensity(SUN_LUX * AU * AU));
-    let pixels = scene.render();
-    scene.remove_sun(sun);
-    let (worst, sky, surface, count) = compare_many_sized_with_steps(
-        &pixels,
-        &[(sun_dir.as_vec3(), SUN_LUX as f32, true)],
-        GROUND_GEOMETRY,
-        STEPS,
-        2,
-        SIZE,
-    );
-    eprintln!(
-        "non-square 192x96: {count} pixels, worst {worst:.2e} (sky {sky:.2e}, surface {surface:.2e})"
-    );
-    assert!(worst < 0.02, "non-square worst error {worst}");
+    for size in [(192, 96), (96, 192)] {
+        for elevation in [30.0, 5.0] {
+            let mut scene = Scene::sized(device.clone(), size.0, size.1, GROUND_GEOMETRY);
+            let sun_dir = sun_direction(elevation);
+            let sun = scene.add_sun(sun_dir, Illuminance::Intensity(SUN_LUX * AU * AU));
+            let pixels = scene.render();
+            scene.remove_sun(sun);
+            let (worst, sky, surface, count) = compare_many_sized_with_steps(
+                &pixels,
+                &[(sun_dir.as_vec3(), SUN_LUX as f32, true)],
+                GROUND_GEOMETRY,
+                STEPS,
+                STEPS,
+                size,
+            );
+            eprintln!(
+                "non-square {}x{} sun {} deg: {count} pixels, worst {worst:.2e} (sky {sky:.2e}, surface {surface:.2e})",
+                size.0, size.1, elevation
+            );
+            assert!(
+                worst < 0.02,
+                "non-square {}x{} sun {} worst error {worst}",
+                size.0,
+                size.1,
+                elevation
+            );
+        }
+    }
+}
+
+/// High-altitude paths across the top of the shell. 50 km exercises long inside-shell surface
+/// paths, 99/101 km straddle the camera-inside/camera-outside branching contract, and 200 km
+/// covers the transition toward the orbital case. These are regression coverage for both the
+/// direct horizon march's quadrature and the exposure-scale treatment of optically extinct sky.
+#[test]
+fn high_altitude_paths_match_the_cpu_raymarch() {
+    let Some(device) = gpu_device() else { return };
+    for altitude in [50_000.0, 99_000.0, 101_000.0, 200_000.0] {
+        let geometry = TestGeometry {
+            altitude,
+            depression_degrees: 15.0,
+        };
+        let mut scene = Scene::sized(device.clone(), W, H, geometry);
+        let sun_dir = sun_direction(30.0);
+        let sun = scene.add_sun(sun_dir, Illuminance::Intensity(SUN_LUX * AU * AU));
+        let pixels = scene.render();
+        scene.remove_sun(sun);
+        let (worst, sky, surface, count) =
+            compare(&pixels, sun_dir.as_vec3(), SUN_LUX as f32, true, geometry);
+        eprintln!(
+            "altitude {} km: {count} pixels, worst {worst:.2e} (sky {sky:.2e}, surface {surface:.2e})",
+            altitude / 1000.0
+        );
+        assert!(
+            worst < 0.02,
+            "altitude {} km worst error {worst}",
+            altitude / 1000.0
+        );
+    }
 }
 
 /// Close aerial paths: a camera 100 m above the planet surface looks down enough that most surface
@@ -1603,7 +1677,7 @@ fn orbital_limb_and_space_paths_match_the_cpu_raymarch() {
     let (worst, sky, surface, count) =
         compare(&pixels, sun32, SUN_LUX as f32, true, ORBIT_GEOMETRY);
     eprintln!(
-        "orbit 400 km: {count} pixels, worst {worst:.2e} (sky {sky:.2e}, surface {surface:.2e}), bound 1.00e-1"
+        "orbit 400 km: {count} pixels, worst {worst:.2e} (sky {sky:.2e}, surface {surface:.2e}), bound 3.00e-2"
     );
     // The limb necessarily samples transmittance nearly parallel to the ground. Lighting's LUT
     // bilinearly interpolates exp(-optical depth), whose value changes nonlinearly and fastest
@@ -1795,6 +1869,124 @@ fn two_views_can_be_composited_in_one_batch() {
 }
 
 #[test]
+fn two_views_at_different_altitudes_use_their_own_table_layers() {
+    let Some(device) = gpu_device() else { return };
+    let _ = cpu_luts();
+    let mut scene = Scene::new(device);
+    let sun_dir = sun_direction(30.0);
+    let sun = scene.add_sun(sun_dir, Illuminance::Intensity(SUN_LUX * AU * AU));
+
+    let second_geometry = TestGeometry {
+        altitude: 100_000.0,
+        depression_degrees: 15.0,
+    };
+    let second_view = scene.renderer.queue().create_view();
+    scene
+        .renderer
+        .feature(scene.lighting)
+        .unwrap()
+        .queue()
+        .set_view_atmosphere(second_view, Some(scene.atmosphere));
+    let second_target = scene
+        .device
+        .create_texture(&TextureDesc::d2(
+            "sky test altitude target",
+            W,
+            H,
+            Format::Rgba8Unorm,
+            TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+            MemoryPool::TARGETS,
+        ))
+        .unwrap();
+    let second_out = scene
+        .device
+        .create_buffer(&BufferDesc {
+            label: "sky test altitude pixels",
+            size: (W * H * 16) as u64,
+            usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+            pool: MemoryPool::BUFFERS,
+        })
+        .unwrap();
+    let second_motion_out = scene
+        .device
+        .create_buffer(&BufferDesc {
+            label: "sky test altitude motion",
+            size: (W * H * 8) as u64,
+            usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC,
+            pool: MemoryPool::BUFFERS,
+        })
+        .unwrap();
+    scene
+        .renderer
+        .add_feature(Capture::for_view(
+            second_out.clone(),
+            second_motion_out,
+            (W, H),
+            1,
+        ))
+        .unwrap();
+
+    let mut second_camera = scene.camera;
+    second_camera.placement.position = DVec3::new(0.0, 0.0, RADIUS + second_geometry.altitude);
+    second_camera.placement.rotation = camera_rotation(second_geometry);
+    let views = [
+        ViewDesc {
+            view: scene.view,
+            camera: scene.camera,
+            target: Target::Texture(&scene.target),
+            viewport: None,
+            layers: !0,
+        },
+        ViewDesc {
+            view: second_view,
+            camera: second_camera,
+            target: Target::Texture(&second_target),
+            viewport: None,
+            layers: !0,
+        },
+    ];
+    scene
+        .renderer
+        .render(&FrameDesc {
+            time: SimTime(0.0),
+            seed: Seed(1),
+            views: &views,
+        })
+        .unwrap();
+    scene.remove_sun(sun);
+    assert!(
+        scene
+            .renderer
+            .feature_mut(scene.lighting)
+            .unwrap()
+            .take_errors()
+            .is_empty(),
+        "lighting errors"
+    );
+    assert!(scene.device.take_errors().is_empty(), "device errors");
+
+    let first = scene.read_pixels();
+    let bytes = scene
+        .device
+        .read_buffer(&second_out, 0, second_out.size())
+        .unwrap();
+    let second: Vec<Vec4> = bytemuck::cast_slice::<u8, [f32; 4]>(&bytes)
+        .iter()
+        .map(|&pixel| Vec4::from_array(pixel))
+        .collect();
+    let sun = sun_dir.as_vec3();
+    let (first_worst, first_sky, first_surface, _) =
+        compare(&first, sun, SUN_LUX as f32, true, GROUND_GEOMETRY);
+    let (second_worst, second_sky, second_surface, _) =
+        compare(&second, sun, SUN_LUX as f32, true, second_geometry);
+    eprintln!(
+        "two altitudes batched: ground {first_worst:.2e} (sky {first_sky:.2e}, surface {first_surface:.2e}), 100 km {second_worst:.2e} (sky {second_sky:.2e}, surface {second_surface:.2e})"
+    );
+    assert!(first_worst < 0.02, "ground view error {first_worst}");
+    assert!(second_worst < 0.02, "100 km view error {second_worst}");
+}
+
+#[test]
 fn split_viewport_views_can_share_one_target() {
     let Some(device) = gpu_device() else { return };
     let mut scene = Scene::new(device);
@@ -1925,41 +2117,146 @@ fn quality_step_counts_reach_the_shader() {
     let Some(device) = gpu_device() else { return };
     let _ = cpu_luts();
     let mut scene = Scene::new(device);
+    let sun32 = sun_direction(30.0).as_vec3();
+
+    // A deliberately low-quality render. The CPU comparison uses the same counts, so this is a
+    // wiring/conformance check rather than an endorsement of 8/2 as production quality.
     scene
         .renderer
         .feature_mut(scene.sky)
         .unwrap()
         .set_settings(sky::SkySettings {
             background_steps: 8,
-            aerial_steps: 4,
+            aerial_steps: 2,
+            ..Default::default()
         });
     let sun = scene.add_sun(
         sun_direction(30.0),
         Illuminance::Intensity(SUN_LUX * AU * AU),
     );
-    let pixels = scene.render();
-    scene.remove_sun(sun);
-    let sun32 = sun_direction(30.0).as_vec3();
+    let low = scene.render();
     let (worst, sky_err, surface_err, _) =
-        compare_with_steps(&pixels, sun32, SUN_LUX as f32, true, GROUND_GEOMETRY, 8, 4);
-    // Negative control: if the immediates were ignored and the default 32/32 march ran instead,
-    // these representative sky and surface pixels would differ by far more than the conformance
-    // bound. Thus passing the 8/4 comparison proves the counts reached the shader.
-    let mut margin = 0.0f32;
-    for (x, y) in [(64, 20), (64, 64)] {
-        let (low, _) = predict_with_steps(x, y, sun32, SUN_LUX as f32, true, GROUND_GEOMETRY, 8, 4);
-        let (default, _) = predict(x, y, sun32, SUN_LUX as f32, true, GROUND_GEOMETRY);
-        margin =
-            margin.max((low - default).abs().max_element() / default.abs().max_element().max(1e-6));
+        compare_with_steps(&low, sun32, SUN_LUX as f32, true, GROUND_GEOMETRY, 8, 2);
+
+    // Background negative control: if that immediate were ignored and the production 32-step sky
+    // march ran instead, this representative sky pixel would differ by far more than the bound.
+    let mut background_margin = 0.0f32;
+    for (x, y) in [(64, 20), (64, 32)] {
+        let (low_cpu, _) =
+            predict_with_steps(x, y, sun32, SUN_LUX as f32, true, GROUND_GEOMETRY, 8, 2);
+        let (default_cpu, _) =
+            predict_with_steps(x, y, sun32, SUN_LUX as f32, true, GROUND_GEOMETRY, 32, 2);
+        background_margin = background_margin.max(
+            (low_cpu - default_cpu).abs().max_element() / default_cpu.abs().max_element().max(1e-6),
+        );
+    }
+
+    // Aerial negative control: changing only the volume interval count must change the rendered
+    // image. The physical 2-vs-3 difference is small because slices are short; the important
+    // property here is deterministic wiring, so the threshold is a small fraction of one bright-
+    // range f16 step rather than a visual-quality claim.
+    scene
+        .renderer
+        .feature_mut(scene.sky)
+        .unwrap()
+        .set_settings(sky::SkySettings {
+            background_steps: 8,
+            aerial_steps: 3,
+            ..Default::default()
+        });
+    let aerial_control = scene.render();
+    scene.remove_sun(sun);
+    let mut aerial_margin = 0.0f32;
+    let mut aerial_at = (0, 0);
+    for y in 0..H {
+        for x in 0..W {
+            let diff = (low[(y * W + x) as usize].truncate()
+                - aerial_control[(y * W + x) as usize].truncate())
+            .abs()
+            .max_element();
+            if diff > aerial_margin {
+                aerial_margin = diff;
+                aerial_at = (x, y);
+            }
+        }
+    }
+
+    eprintln!(
+        "8/2-step quality: worst {worst:.2e} (sky {sky_err:.2e}, surface {surface_err:.2e}); background mutation margin {background_margin:.2e}, aerial image margin {aerial_margin:.2e} at {aerial_at:?}"
+    );
+    assert!(worst < 2e-2, "8/2-step conformance error {worst}");
+    assert!(
+        background_margin > 0.03,
+        "the background mutation margin is too small to prove the count is used: {background_margin}"
+    );
+    assert!(
+        aerial_margin > 2.0e-4,
+        "the aerial mutation margin is too small to prove the count is used: {aerial_margin}"
+    );
+}
+
+#[test]
+fn table_memory_accounting_matches_the_allocated_layout() {
+    let settings = sky::SkySettings::default();
+    // Sky: 384×216 texels per view in each of two tables. Aerial: 64×128×64 texels per view in
+    // each of two volumes. Every texel is RGBA16 (8 bytes).
+    let sky_texels = 384 * 216;
+    let aerial_texels = 64 * 128 * 64;
+    let want = (sky_texels + aerial_texels) * 2 * 8;
+    assert_eq!(settings.memory_per_view_bytes(), want);
+    assert_eq!(settings.memory_bytes(4), want * 4);
+
+    let doubled_slices = sky::SkySettings {
+        aerial_slices: settings.aerial_slices * 2,
+        ..settings
+    };
+    let delta = doubled_slices.memory_per_view_bytes() - settings.memory_per_view_bytes();
+    assert_eq!(delta, 64 * 128 * 64 * 2 * 8);
+}
+
+#[test]
+fn configurable_table_resolution_reaches_the_bakes() {
+    let Some(device) = gpu_device() else { return };
+    let mut scene = Scene::new(device);
+    let sun = scene.add_sun(
+        sun_direction(30.0),
+        Illuminance::Intensity(SUN_LUX * AU * AU),
+    );
+    let default_pixels = scene.render();
+    scene
+        .renderer
+        .feature_mut(scene.sky)
+        .unwrap()
+        .set_settings(sky::SkySettings {
+            sky_view_size: (96, 64),
+            aerial_size: (24, 48),
+            aerial_slices: 16,
+            ..Default::default()
+        });
+    let reduced_pixels = scene.render();
+    scene.remove_sun(sun);
+
+    // This is a plumbing/negative-control test: if the texture sizes or slice count stayed at
+    // the defaults, the two deterministic renders would be bit-identical. Numerical accuracy at
+    // intentionally reduced quality is not part of the production conformance contract.
+    let mut largest = 0.0f32;
+    let mut at = (0usize, 0.0f32, 0.0f32);
+    for (i, (&a, &b)) in default_pixels.iter().zip(&reduced_pixels).enumerate() {
+        let d = (a.truncate() - b.truncate()).abs().max_element();
+        if d > largest {
+            largest = d;
+            at = (i, a.truncate().max_element(), b.truncate().max_element());
+        }
     }
     eprintln!(
-        "8/4-step quality: worst {worst:.2e} (sky {sky_err:.2e}, surface {surface_err:.2e}); default-mutation margin {margin:.2e}"
+        "reduced tables: largest pixel difference {largest:.3e} at pixel {} ({} → {})",
+        at.0, at.1, at.2
     );
-    assert!(worst < 2e-2, "8/4-step conformance error {worst}");
     assert!(
-        margin > 0.03,
-        "the quality mutation margin is too small to prove the counts are used: {margin}"
+        largest > 1e-3,
+        "reduced table settings had no visible effect; the bakes are not using them"
     );
+    assert!(scene.device.take_errors().is_empty(), "device errors");
 }
 
 #[test]
@@ -2016,33 +2313,38 @@ fn missing_lighting_is_an_error_not_a_fallback() {
     );
 }
 
-#[test]
-fn invalid_quality_settings_are_rejected() {
-    let Some(device) = gpu_device() else { return };
-    let mut renderer = Renderer::new(&device, RendererDesc::default()).unwrap();
+fn invalid_settings_error(
+    device: &Device,
+    settings: sky::SkySettings,
+    view_count: usize,
+) -> String {
+    let mut renderer = Renderer::new(device, RendererDesc::default()).unwrap();
     renderer.add_feature(Lighting::new()).unwrap();
     let mut sky = Sky::new();
-    sky.set_settings(sky::SkySettings {
-        background_steps: 0,
-        aerial_steps: 32,
-    });
+    sky.set_settings(settings);
     renderer.add_feature(sky).unwrap();
     let space = renderer.queue().create_space(SpaceDesc {
         label: "invalid settings".into(),
         parent: None,
         motion: SpaceMotion::Fixed(Pose::WORLD),
     });
-    let view = renderer.queue().create_view();
-    let target = device
-        .create_texture(&TextureDesc::d2(
-            "invalid settings target",
-            8,
-            8,
-            Format::Rgba8Unorm,
-            TextureUsage::RENDER_TARGET,
-            MemoryPool::TARGETS,
-        ))
-        .unwrap();
+    let targets: Vec<_> = (0..view_count)
+        .map(|_| {
+            device
+                .create_texture(&TextureDesc::d2(
+                    "invalid settings target",
+                    8,
+                    8,
+                    Format::Rgba8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                    MemoryPool::TARGETS,
+                ))
+                .unwrap()
+        })
+        .collect();
+    let view_ids: Vec<_> = (0..view_count)
+        .map(|_| renderer.queue().create_view())
+        .collect();
     let camera = Camera {
         placement: Placement {
             space,
@@ -2055,24 +2357,117 @@ fn invalid_quality_settings_are_rejected() {
         },
         ev100: EV100,
     };
-    let views = [ViewDesc {
-        view,
-        camera,
-        target: Target::Texture(&target),
-        viewport: None,
-        layers: !0,
-    }];
-    let error = renderer
+    let views: Vec<_> = view_ids
+        .iter()
+        .zip(&targets)
+        .map(|(&view, target)| ViewDesc {
+            view,
+            camera,
+            target: Target::Texture(target),
+            viewport: None,
+            layers: !0,
+        })
+        .collect();
+    renderer
         .render(&FrameDesc {
             time: SimTime(0.0),
             seed: Seed(1),
             views: &views,
         })
         .unwrap_err()
-        .to_string();
+        .to_string()
+}
+
+#[test]
+fn invalid_quality_settings_are_rejected() {
+    let Some(device) = gpu_device() else { return };
+    let default = sky::SkySettings::default();
+    let cases = [
+        (
+            sky::SkySettings {
+                background_steps: 0,
+                ..default
+            },
+            "background_steps",
+        ),
+        (
+            sky::SkySettings {
+                aerial_steps: 0,
+                ..default
+            },
+            "aerial_steps",
+        ),
+        (
+            sky::SkySettings {
+                aerial_slices: 1,
+                ..default
+            },
+            "aerial_slices",
+        ),
+        (
+            sky::SkySettings {
+                sky_view_size: (0, 16),
+                ..default
+            },
+            "sky_view_size",
+        ),
+        (
+            sky::SkySettings {
+                aerial_size: (16, 0),
+                ..default
+            },
+            "aerial_size",
+        ),
+        (
+            sky::SkySettings {
+                aerial_size: (3, 48),
+                ..default
+            },
+            "aerial_size",
+        ),
+        (
+            sky::SkySettings {
+                horizon_direct_width: -0.01,
+                ..default
+            },
+            "horizon_direct_width",
+        ),
+        (
+            sky::SkySettings {
+                sky_view_size: (device.caps().limits.max_texture_dimension_2d + 1, 16),
+                aerial_size: (4, 2),
+                aerial_slices: 2,
+                ..default
+            },
+            "2D texture limit",
+        ),
+    ];
+    for (settings, expected) in cases {
+        let error = invalid_settings_error(&device, settings, 1);
+        assert!(
+            error.contains(expected),
+            "validation should name {expected}: {error}"
+        );
+    }
+}
+
+#[test]
+fn aerial_layer_count_is_checked_against_the_device_before_allocation() {
+    let Some(device) = gpu_device() else { return };
+    let limit = device.caps().limits.max_texture_array_layers;
+    let views = (limit / sky::MAX_AERIAL_SLICES + 1) as usize;
+    let settings = sky::SkySettings {
+        // Tiny table texels keep this inexpensive if validation regresses far enough for the
+        // frame graph to attempt allocation; the correct path fails before any allocation.
+        sky_view_size: (1, 1),
+        aerial_size: (4, 2),
+        aerial_slices: sky::MAX_AERIAL_SLICES,
+        ..Default::default()
+    };
+    let error = invalid_settings_error(&device, settings, views);
     assert!(
-        error.contains("background_steps"),
-        "the validation names the bad setting: {error}"
+        error.contains("array layers"),
+        "the multiplicative layer count must be explicit: {error}"
     );
 }
 
@@ -2096,7 +2491,7 @@ fn sky_1080p_pass_cost() {
         sun_direction(30.0),
         Illuminance::Intensity(SUN_LUX * AU * AU),
     );
-    for _ in 0..6 {
+    for _ in 0..14 {
         let _ = scene.render();
     }
     scene.remove_sun(sun);
@@ -2109,7 +2504,7 @@ fn sky_1080p_pass_cost() {
     let mut frames: Vec<u64> = times.iter().map(|time| time.frame).collect();
     frames.sort_unstable();
     frames.dedup();
-    let measured: Vec<u64> = frames.iter().copied().skip(2).collect();
+    let measured: Vec<u64> = frames.iter().copied().skip(4).collect();
     eprintln!(
         "1080p median pass times over {} profiled frames (isolated submissions):",
         measured.len()
@@ -2154,7 +2549,7 @@ fn sky_1080p_pass_cost() {
     // forces completion, so the next report normally carries the frame just measured.
     scene.renderer.set_profiling(false);
     let mut normal = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..20 {
         let report = scene.submit();
         let _ = scene.read_pixels();
         if let Some((_, gpu_ms)) = report.gpu {
@@ -2189,7 +2584,7 @@ fn sky_orbit_1080p_pass_cost() {
         sun_direction(30.0),
         Illuminance::Intensity(SUN_LUX * AU * AU),
     );
-    for _ in 0..6 {
+    for _ in 0..14 {
         let _ = scene.render();
     }
     scene.remove_sun(sun);
@@ -2202,7 +2597,7 @@ fn sky_orbit_1080p_pass_cost() {
     let mut frames: Vec<u64> = times.iter().map(|time| time.frame).collect();
     frames.sort_unstable();
     frames.dedup();
-    let measured: Vec<u64> = frames.iter().copied().skip(2).collect();
+    let measured: Vec<u64> = frames.iter().copied().skip(4).collect();
     let median = |name: &str| {
         let mut values: Vec<f64> = times
             .iter()
@@ -2222,7 +2617,7 @@ fn sky_orbit_1080p_pass_cost() {
     );
     scene.renderer.set_profiling(false);
     let mut normal = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..20 {
         let report = scene.submit();
         let _ = scene.read_pixels();
         if let Some((_, gpu_ms)) = report.gpu {

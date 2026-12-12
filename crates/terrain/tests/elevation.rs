@@ -11,7 +11,7 @@ use lod::{
     Budget, CubeFace, Draw, DrawCost, Edge, Quality, Request, Residency, Selection, Selector,
     Source, TileKey,
 };
-use terrain::{ElevationAsset, Layout, Patch, StreamBudget, StreamingElevation, cook};
+use terrain::{ElevationAsset, Layout, Patch, SnowState, TerrainSurface, StreamBudget, StreamingElevation, cook};
 
 struct Temp(PathBuf);
 
@@ -46,6 +46,10 @@ fn cook_asset(out: &Path, levels: u8, refine: impl Fn(TileKey) -> bool) -> Arc<E
         refine,
     )
     .unwrap();
+    load_asset(out)
+}
+
+fn load_asset(out: &Path) -> Arc<ElevationAsset> {
     let (tx, rx) = mpsc::sync_channel(1);
     ElevationAsset::load(Arc::new(StdIo), out.to_owned(), move |result| {
         tx.send(result).unwrap()
@@ -96,6 +100,8 @@ fn select<'a>(
 
 fn enqueue(root: TileKey) -> Selection<TileKey> {
     Selection {
+        replacements: vec![root],
+        declined: 0,
         draws: vec![Draw {
             key: root,
             error_pixels: 50.0,
@@ -182,6 +188,9 @@ fn delayed_reads_publish_siblings_together_and_corrupt_pages_retry_from_the_pare
     assert!(children.iter().all(|&key| stream.patch(key).is_none()));
 
     assert!(stream.begin_frame().is_empty());
+    // The failed attempt and retry backoff must not count as successful read latency.
+    assert_eq!(stream.report().completed_reads, 1);
+    assert_eq!(stream.report().max_read_frames, Some(1));
     let fine = select(&mut selector, &stream, root.face());
     assert_eq!(fine.draws.len(), 4);
     assert!(children.iter().all(|&key| stream.patch(key).is_some()));
@@ -221,10 +230,12 @@ fn the_cache_budget_protects_the_drawn_page_and_evicts_it_after_a_view_change() 
 
     assert!(stream.begin_frame().is_empty());
     assert_eq!(stream.request(&enqueue(west)), 1);
+    assert_eq!(stream.report().page_evictions, 1);
     assert!(stream.patch(eastern_child).is_none());
     assert!(stream.patch(east).is_some());
     assert!(stream.patch(west).is_some());
     assert!(stream.begin_frame().is_empty());
+    assert_eq!(stream.report().page_evictions, 0);
     assert_eq!(stream.report().ready_pages, 1);
     assert!(stream.patch(west.children().unwrap()[0]).is_some());
     assert_eq!(stream.report().reserved_bytes, bytes);
@@ -234,6 +245,76 @@ fn the_cache_budget_protects_the_drawn_page_and_evicts_it_after_a_view_change() 
 fn page_bounds_and_deviation_cover_finest_mesh_and_shared_samples_agree() {
     let temp = Temp::new("bounds");
     let asset = cook_asset(&temp.0.join("asset"), 2, |_| true);
+    check_hierarchy(asset);
+}
+
+// Snow must enlarge the conservative error and bounds without splitting shared edge positions.
+#[test]
+fn displaced_edges_agree_and_bounds_cover_snow() {
+    let temp = Temp::new("surface");
+    let path = temp.0.join("surface");
+    let layout = Layout::new(100.0, 4).unwrap();
+    let sample = |d: DVec3| TerrainSurface {
+        ground_m: -2.0,
+        snow: SnowState {
+            depth_m: (2.0 + (d.x * 9.0 + d.y * 5.0).sin()) as f32,
+            density_kg_m3: 360.0,
+            grain_radius_m: 0.0008,
+            crust: 0.45,
+        },
+    };
+    let report = cook::bake_surface(&path, layout, 2, sample, |_| true).unwrap();
+    assert_eq!(report.height_bytes, 126 * 25 * 20);
+    let asset = load_asset(&path);
+    assert!(asset.layout().has_snow_state());
+    for &key in asset.roots() {
+        let root = asset.root(key.face());
+        assert_eq!(root.surface(5, 0), None);
+        assert_eq!(root.surface(0, u32::MAX), None);
+        for y in 0..=4 {
+            for x in 0..=4 {
+                let dir = key.sample(x, y, 4).unwrap();
+                let expected = sample(dir);
+                assert_eq!(root.surface(x, y), Some(expected));
+                assert_eq!(root.position(x, y), Some(dir * (100.0 + expected.height_m())));
+            }
+        }
+    }
+    let budget = |height_bytes| StreamBudget { height_bytes, in_flight: 1, retry_frames: 1 };
+    let roots = 6 * 25 * 20;
+    assert!(StreamingElevation::new(asset.clone(), HostServices::inline(), budget(roots - 1)).is_err());
+    let mut stream = StreamingElevation::new(asset.clone(), HostServices::inline(), budget(roots + 4 * 25 * 20)).unwrap();
+    let key = asset.roots()[0];
+    stream.begin_frame();
+    assert_eq!(stream.request(&enqueue(key)), 1);
+    assert_eq!(stream.report().reserved_bytes, roots + 4 * 25 * 20);
+    assert!(stream.begin_frame().is_empty());
+    let child = key.children().unwrap()[3];
+    assert_eq!(stream.patch(child).unwrap().surface(1, 3), Some(sample(child.sample(1, 3, 4).unwrap())));
+    check_hierarchy(asset);
+}
+
+// Invalid columns must never publish an asset that can poison geometry or lighting.
+#[test]
+fn invalid_snow_cannot_publish_a_catalog() {
+    let temp = Temp::new("bad-state");
+    let layout = Layout::new(100.0, 4).unwrap();
+    let valid = SnowState { depth_m: 0.5, density_kg_m3: 300.0, grain_radius_m: 0.0003, crust: 0.25 };
+    for (i, snow) in [
+        SnowState { depth_m: -1.0, ..valid },
+        SnowState { depth_m: 0.0, ..valid },
+        SnowState { density_kg_m3: f32::NAN, ..valid },
+        SnowState { grain_radius_m: 0.0, ..valid },
+        SnowState { crust: 1.01, ..valid },
+    ].into_iter().enumerate() {
+        let path = temp.0.join(i.to_string());
+        let result = cook::bake_surface(&path, layout, 0, |_| TerrainSurface { ground_m: 0.0, snow }, |_| false);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(!path.join("catalog.json").exists());
+    }
+}
+
+fn check_hierarchy(asset: Arc<ElevationAsset>) {
     assert_eq!(asset.tile_count(), 126);
     let mut stream = StreamingElevation::new(
         asset.clone(),

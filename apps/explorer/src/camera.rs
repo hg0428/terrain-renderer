@@ -49,6 +49,11 @@ impl Camera {
         self.position
     }
 
+    /// Absolute replay offsets are applied to a fresh preset every frame.
+    pub fn offset_heading(&mut self, radians: f32) {
+        self.yaw += radians;
+    }
+
     pub fn turn(&mut self, dx: f32, dy: f32) {
         const RADIANS_PER_PIXEL: f32 = 0.0025;
         self.yaw = (self.yaw + dx * RADIANS_PER_PIXEL).rem_euclid(std::f32::consts::TAU);

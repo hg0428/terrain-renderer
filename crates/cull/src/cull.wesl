@@ -1,4 +1,4 @@
-// One GPU culling path (decision 0012): every (item, cull view) pair is tested, and visible
+// One GPU culling path: every (item, cull view) pair is tested, and visible
 // items land in fixed-capacity per-(output row, batch) lists read by indirect draws. Rows
 // 0..view_count are phase-1 (or single-phase) output for the cull views in order; when
 // two-phase occlusion is active, rows view_count..+occlusion_count are phase-2 output, one per
@@ -107,7 +107,7 @@ fn reset(@builtin(global_invocation_id) id: vec3u) {
 
 const NONE: u32 = 0xffffffffu;
 // Four f32 ULPs (2⁻²³ each) of the larger of |c| and the plane offset: rounding in the test can
-// only keep an item, never drop it (decision 0012 §3). The same magnitude is the depth margin
+// only keep an item, never drop it. The same magnitude is the depth margin
 // of the occlusion comparison.
 const INFLATE: f32 = 4.76837158203125e-7;
 
@@ -158,7 +158,7 @@ fn test_item(i: u32, vi: u32) -> bool {
 }
 
 // Realtime single phase: a visible item takes the next slot of its (cull view, batch) list. The
-// order varies from frame to frame (decision 0012 §6).
+// order varies from frame to frame.
 @compute @workgroup_size(64, 1, 1)
 fn cull(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;

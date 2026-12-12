@@ -1,0 +1,240 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/snow-covered-alpine-ridge-panorama.png", "width": 2048, "height": 1010},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g1",
+  "regions": [
+    {
+      "id": "sky_main",
+      "label": "sky",
+      "question": "How do luminance and colour change from the blue upper sky toward the horizon?",
+      "polygon": [[0, 0], [2048, 0], [2048, 249], [1984, 242], [1920, 249], [1856, 236], [1792, 241], [1728, 242], [1664, 249], [1600, 243], [1536, 243], [1472, 242], [1408, 234], [1344, 238], [1280, 234], [1216, 230], [1152, 236], [1088, 241], [1024, 243], [960, 242], [896, 244], [832, 241], [768, 238], [704, 241], [640, 240], [576, 242], [512, 238], [448, 235], [384, 238], [320, 235], [256, 233], [192, 225], [128, 227], [64, 232], [0, 234]],
+      "exclusions": [{"polygon": [[780, 0], [950, 0], [950, 25], [780, 25]], "reason": "thin white aircraft contrail crosses otherwise clear sky"}],
+      "confidence": 0.72,
+      "attributes": {"cloud_cover": "essentially clear", "contamination": "a few distant bright peaks may touch the lower contour"}
+    },
+    {
+      "id": "ridge_depth1_foreground_slope",
+      "label": "ridge_line",
+      "question": "How bright and warm is the nearest foreground ridge surface compared with ridges behind it?",
+      "polygon": [[1330, 1010], [1500, 930], [1600, 850], [1700, 740], [1800, 630], [1900, 520], [2048, 410], [2048, 1010]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 1,
+      "attributes": {"surface": "snow with small human traces at the boundary", "lighting": "mostly sunlit", "selection": "conservative interior of the nearest right-hand foreground slope"}
+    },
+    {
+      "id": "ridge_depth2_rocky_massif",
+      "label": "ridge_line",
+      "question": "What luminance and colour does the near rocky snow-covered massif present as the second ridge layer?",
+      "polygon": [[0, 360], [120, 330], [280, 350], [430, 330], [600, 360], [780, 410], [800, 520], [650, 610], [430, 570], [200, 530], [0, 490]],
+      "exclusions": [],
+      "confidence": 0.58,
+      "depth_order": 2,
+      "attributes": {"surface": "mixed steep limestone rock and snow", "lighting": "mixed sun and shadow", "selection": "representative interior of the large left-centre massif"}
+    },
+    {
+      "id": "ridge_depth3_forested_lower",
+      "label": "ridge_line",
+      "question": "How dark and saturated is the forested lower ridge layer behind the rocky massif?",
+      "polygon": [[1220, 470], [1400, 445], [1620, 420], [1840, 390], [2048, 370], [2048, 500], [1900, 540], [1700, 610], [1500, 680], [1300, 630], [1180, 540]],
+      "exclusions": [],
+      "confidence": 0.52,
+      "depth_order": 3,
+      "attributes": {"surface": "dark conifer-covered lower mountains with snow clearings", "lighting": "mixed", "selection": "representative right-hand forested band"}
+    },
+    {
+      "id": "ridge_depth4_high_snow_range",
+      "label": "ridge_line",
+      "question": "How much contrast remains in the bright high snowy range behind the lower forested ridges?",
+      "polygon": [[1000, 300], [1200, 285], [1450, 290], [1700, 285], [2048, 290], [2048, 380], [1750, 385], [1450, 365], [1200, 385], [1000, 365]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 4,
+      "attributes": {"surface": "snow-covered high range with exposed rock and some forested lower slopes", "lighting": "mostly sunlit", "selection": "representative central and right high-range band"}
+    },
+    {
+      "id": "ridge_depth5_blue_range",
+      "label": "ridge_line",
+      "question": "How blue and low contrast is the distant blue range beneath the horizon sky?",
+      "polygon": [[0, 246], [100, 244], [200, 236], [300, 249], [400, 255], [500, 249], [600, 254], [700, 254], [800, 257], [800, 315], [700, 310], [600, 315], [500, 305], [400, 310], [300, 315], [200, 305], [100, 310], [0, 305]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 5,
+      "attributes": {"surface": "distant snow and shadowed forest or rock", "lighting": "aerial-perspective dominated", "selection": "blue range across the left and centre"}
+    },
+    {
+      "id": "ridge_depth6_horizon_peaks",
+      "label": "ridge_line",
+      "question": "How pale and blue are the farthest distinguishable horizon peaks?",
+      "polygon": [[1450, 242], [1550, 244], [1650, 247], [1750, 243], [1850, 238], [1950, 248], [2048, 249], [2048, 268], [1950, 266], [1850, 255], [1750, 260], [1650, 265], [1550, 260], [1450, 260]],
+      "exclusions": [],
+      "confidence": 0.42,
+      "depth_order": 6,
+      "attributes": {"surface": "farthest distinguishable snow peaks", "lighting": "strongly veiled", "selection": "central horizon-peak band; exact separation from nearer ranges is ambiguous"}
+    },
+    {
+      "id": "sunlit_snow_foreground_right",
+      "label": "snow_sunlit",
+      "question": "How close to encoded white is sunlit snow while still retaining tracks and surface detail?",
+      "polygon": [[1700, 800], [2048, 800], [2048, 1010], [1700, 1010]],
+      "exclusions": [{"polygon": [[1755, 830], [1772, 830], [1772, 845], [1755, 845]], "reason": "small dark rock or debris fragment, not snow surface"}],
+      "confidence": 0.82,
+      "depth_order": 1,
+      "attributes": {"surface": "snow", "lighting": "sunlit", "texture": "ski tracks, footprints and wind roughening"}
+    },
+    {
+      "id": "sunlit_snow_foreground_bowl",
+      "label": "snow_sunlit",
+      "question": "How bright is a second independent sunlit snow patch in the foreground bowl?",
+      "polygon": [[650, 930], [900, 930], [900, 1010], [650, 1010]],
+      "exclusions": [{"polygon": [[790, 975], [805, 975], [805, 990], [790, 990]], "reason": "small dark rock or debris fragment, not snow surface"}],
+      "confidence": 0.76,
+      "depth_order": 1,
+      "attributes": {"surface": "snow", "lighting": "sunlit", "texture": "dense intersecting tracks"}
+    },
+    {
+      "id": "sunlit_snow_mid_slope",
+      "label": "snow_sunlit",
+      "question": "How luminous is sunlit snow on the rounded middle-distance slope?",
+      "polygon": [[620, 630], [700, 630], [700, 690], [620, 690]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 1,
+      "attributes": {"surface": "snow", "lighting": "sunlit", "texture": "wind surface and tracks"}
+    },
+    {
+      "id": "shadowed_snow_cast_foreground",
+      "label": "snow_shadowed",
+      "question": "How luminous and blue is the large cast shadow across foreground snow?",
+      "polygon": [[680, 770], [900, 760], [900, 900], [680, 900]],
+      "exclusions": [],
+      "confidence": 0.74,
+      "depth_order": 1,
+      "attributes": {"surface": "snow", "lighting": "shadowed by terrain", "texture": "tracks remain visible"}
+    },
+    {
+      "id": "shadowed_snow_mid_blue_slope",
+      "label": "snow_shadowed",
+      "question": "How blue is shadowed snow on the middle mountain slope?",
+      "polygon": [[400, 620], [500, 620], [500, 690], [400, 690]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 2,
+      "attributes": {"surface": "snow", "lighting": "shadowed", "texture": "smooth snow with small undulations"}
+    },
+    {
+      "id": "shadowed_snow_left_foreground",
+      "label": "snow_shadowed",
+      "question": "Does snow in a second shadowed area remain well above black?",
+      "polygon": [[310, 890], [460, 890], [460, 950], [310, 950]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 1,
+      "attributes": {"surface": "textured snow", "lighting": "shadowed", "selection": "cleaner lower-left foreground patch away from exposed debris"}
+    },
+    {
+      "id": "valley_fog_left",
+      "label": "valley_fog",
+      "question": "How luminous is the flat-topped valley fog bank against the ridge rising through it?",
+      "polygon": [[275, 330], [475, 328], [500, 345], [280, 345]],
+      "exclusions": [],
+      "confidence": 0.76,
+      "attributes": {"surface": "valley fog or low cloud", "lighting": "bright diffusing layer", "shape": "nearly horizontal upper boundary", "selection": "left side of the protruding peak"}
+    },
+    {
+      "id": "valley_fog_right",
+      "label": "valley_fog",
+      "question": "How luminous is the same valley fog layer on the right side of the protruding ridge?",
+      "polygon": [[620, 310], [690, 310], [690, 322], [620, 322]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "attributes": {"surface": "valley fog or low cloud", "lighting": "bright diffusing layer", "shape": "nearly horizontal upper boundary", "selection": "right side of the protruding peak"}
+    },
+    {
+      "id": "fog_emergent_ridge",
+      "label": "fog_emergent_ridge",
+      "question": "How dark is the rocky ridge that rises out of the valley fog bank?",
+      "polygon": [[525, 318], [565, 335], [610, 365], [575, 385], [505, 370], [475, 345]],
+      "exclusions": [],
+      "confidence": 0.69,
+      "depth_order": 2,
+      "attributes": {"surface": "rock and snow peak protruding through fog", "lighting": "mixed sun and shadow"}
+    },
+    {
+      "id": "nearest_mountainside_parent",
+      "label": "mountainside",
+      "question": "Within one near mountainside, what fraction reads as exposed rock versus snow cover?",
+      "polygon": [[230, 390], [300, 365], [400, 350], [500, 330], [600, 345], [700, 370], [760, 400], [760, 585], [700, 590], [600, 575], [500, 525], [400, 515], [300, 500], [230, 475]],
+      "exclusions": [],
+      "confidence": 0.56,
+      "depth_order": 2,
+      "attributes": {"surface": "mixed rock and snow mountainside", "lighting": "mixed", "selection": "kept away from the forested lower valleys"}
+    },
+    {
+      "id": "rock_band_left_reference",
+      "label": "rock_exposed",
+      "question": "What is the luminance and colour of steep exposed rock bands on the near mountainside?",
+      "polygon": [[340, 455], [390, 455], [390, 475], [340, 475]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 2,
+      "attributes": {"surface": "exposed grey-brown rock", "lighting": "mixed sun and shadow", "role": "classifier reference"}
+    },
+    {
+      "id": "rock_band_centre_reference",
+      "label": "rock_exposed",
+      "question": "What is the luminance and colour of a second steep rock band following the strata?",
+      "polygon": [[645, 480], [690, 480], [690, 520], [645, 520]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 2,
+      "attributes": {"surface": "exposed rock strata", "lighting": "mostly shadowed", "role": "classifier reference"}
+    },
+    {
+      "id": "snow_mountainside_reference_left",
+      "label": "snow_on_mountainside",
+      "question": "What is the luminance and colour of snow lying on the same near mountainside?",
+      "polygon": [[330, 395], [400, 395], [400, 425], [330, 425]],
+      "exclusions": [],
+      "confidence": 0.64,
+      "depth_order": 2,
+      "attributes": {"surface": "snow lying on rock buttresses and ledges", "lighting": "mixed but predominantly sky-lit", "role": "classifier reference"}
+    },
+    {
+      "id": "snow_mountainside_reference_centre",
+      "label": "snow_on_mountainside",
+      "question": "What is the luminance and colour of a second snow-covered ledge on the same near mountainside?",
+      "polygon": [[535, 380], [610, 380], [610, 420], [535, 420]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 2,
+      "attributes": {"surface": "snow lying on rock buttresses and ledges", "lighting": "mixed sun and shadow", "role": "classifier reference"}
+    },
+    {
+      "id": "far_edge_sky_strip",
+      "label": "edge_sky_strip",
+      "question": "How luminous is the thin sky strip immediately above a far ridge silhouette?",
+      "polygon": [[120, 239], [160, 234], [200, 230], [240, 240], [280, 241], [320, 245], [360, 241], [360, 235], [320, 239], [280, 235], [240, 234], [200, 224], [160, 228], [120, 233]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "attributes": {"role": "sky side of silhouette boundary", "nominal_strip_width_px": 6}
+    },
+    {
+      "id": "far_edge_ridge_strip",
+      "label": "edge_ridge_strip",
+      "question": "How luminous is the thin ridge strip immediately below the same far silhouette?",
+      "polygon": [[120, 241], [160, 236], [200, 232], [240, 242], [280, 243], [320, 247], [360, 243], [360, 249], [320, 253], [280, 249], [240, 248], [200, 238], [160, 242], [120, 247]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 5,
+      "attributes": {"role": "ridge side of silhouette boundary", "nominal_strip_width_px": 6, "surface": "distant blue ridge"}
+    }
+  ]
+}

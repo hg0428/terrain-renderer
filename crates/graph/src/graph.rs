@@ -161,6 +161,8 @@ struct PersistentTex {
     current: usize,
     valid: bool,
     last_frame: u64,
+    // Lifetime is extended by a declaration. Only a successful write advances history.
+    last_write: u64,
     history: bool,
     written: bool,
 }
@@ -608,7 +610,7 @@ impl<'g> FrameGraph<'g> {
     pub fn history_texture(&mut self, key: PersistentKey, scope: Scope, info: TextureInfo) -> History<TextureRes> {
         let slot = self.g.persistent_tex_slot(key, scope, info, true);
         let e = &self.g.persistent_tex[slot as usize];
-        let valid = e.valid && e.textures[e.current].is_some();
+        let valid = e.valid && e.last_write == self.g.frame - 1 && e.textures[e.current].is_some();
         let prev = self.push_texture(TexEntry { origin: Origin::HistoryPrev(slot), info: Some(info), import: None, usage: info.usage });
         let next = self.push_texture(TexEntry { origin: Origin::HistoryNext(slot), info: Some(info), import: None, usage: info.usage });
         History { prev, next, prev_valid: valid }
@@ -858,6 +860,7 @@ impl Graph {
                     current: 0,
                     valid: false,
                     last_frame: self.frame,
+                    last_write: 0,
                     history,
                     written: false,
                 });
@@ -1514,6 +1517,7 @@ impl Graph {
                 // `next` becomes `prev`; if nobody wrote it, `prev` would be two frames old.
                 if p.written {
                     p.current = 1 - p.current;
+                    p.last_write = self.frame;
                 }
                 p.valid = p.written;
             } else if p.written {

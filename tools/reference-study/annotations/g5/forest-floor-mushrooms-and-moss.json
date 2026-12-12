@@ -1,0 +1,124 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/forest-floor-mushrooms-and-moss.png", "width": 1024, "height": 1024},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g5",
+  "regions": [
+    {
+      "id": "deep_shadow_cavity_center",
+      "label": "deep_shadow_cavity",
+      "question": "What colour direction and luminance distribution does the deepest occluded forest-floor shade carry?",
+      "polygon": [[300, 680], [410, 670], [450, 705], [430, 755], [300, 755]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 2,
+      "attributes": {"roles": ["deep_shadow"], "surface": "soil_and_shadowed_litter", "shade_type": "deep_occluded"}
+    },
+    {
+      "id": "deep_shadow_crevice_left",
+      "label": "deep_shadow_crevice",
+      "question": "How dark and coloured is the deep crevice shade within the moss and roots?",
+      "polygon": [[145, 625], [300, 610], [350, 690], [300, 770], [160, 780], [110, 700]],
+      "exclusions": [],
+      "confidence": 0.58,
+      "depth_order": 1,
+      "attributes": {"roles": ["deep_shadow"], "surface": "moss_soil_crevice", "shade_type": "deep_occluded"}
+    },
+    {
+      "id": "mid_shadow_moss_left",
+      "label": "open_shade_moss",
+      "question": "What colour direction does open shade on the moss carry compared with the deepest shade?",
+      "polygon": [[5, 540], [180, 520], [220, 620], [180, 760], [10, 770]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 1,
+      "attributes": {"roles": ["mid_shadow", "macro_colour_detail"], "surface": "moss", "shade_type": "open_shade"}
+    },
+    {
+      "id": "mid_shadow_background_ferns",
+      "label": "open_shade_understory",
+      "question": "How does the colour of open shade in background foliage differ from deep floor cavities?",
+      "polygon": [[20, 120], [270, 100], [390, 270], [300, 390], [40, 370]],
+      "exclusions": [],
+      "confidence": 0.56,
+      "depth_order": 4,
+      "attributes": {"roles": ["mid_shadow"], "surface": "shaded_understory_foliage", "shade_type": "open_shade"}
+    },
+    {
+      "id": "lit_mushroom_cap_main",
+      "label": "lit_mushroom_cap",
+      "question": "How bright and how clipped are the lit planes of the main mushroom cap?",
+      "polygon": [[475, 420], [510, 385], [575, 375], [630, 405], [645, 445], [610, 478], [535, 485], [485, 465]],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 2,
+      "attributes": {"roles": ["lit_region", "highlight", "macro_colour_detail"], "surface": "mushroom_cap", "lighting": "lit"}
+    },
+    {
+      "id": "lit_mushroom_cap_right",
+      "label": "lit_mushroom_cap_cluster",
+      "question": "What is the highlight percentile structure on the smaller lit mushroom caps?",
+      "polygon": [[620, 455], [660, 435], [720, 445], [760, 480], [750, 520], [680, 535], [625, 505]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 2,
+      "attributes": {"roles": ["lit_region", "highlight", "macro_colour_detail"], "surface": "mushroom_cap", "lighting": "lit"}
+    },
+    {
+      "id": "lit_leaf_litter_right",
+      "label": "lit_leaf_litter",
+      "question": "What colour direction and luminance does the lit brown leaf litter carry beside the mushroom cluster?",
+      "polygon": [[790, 390], [930, 370], [1000, 430], [960, 520], [820, 510], [760, 450]],
+      "exclusions": [],
+      "confidence": 0.56,
+      "depth_order": 3,
+      "attributes": {"roles": ["lit_region"], "surface": "brown_leaf_litter", "lighting": "lit"}
+    },
+    {
+      "id": "detail_moss_foreground",
+      "label": "forest_floor_moss_detail",
+      "question": "How much fine-scale luminance energy does the mossy forest floor carry at octaves 2, 4, 8 and 16?",
+      "polygon": [[0, 560], [330, 540], [500, 650], [500, 1023], [0, 1023]],
+      "exclusions": [],
+      "confidence": 0.86,
+      "depth_order": 1,
+      "attributes": {"roles": ["detail_region", "macro_colour_detail"], "surface": "moss_roots_litter"}
+    },
+    {
+      "id": "detail_forest_floor_right",
+      "label": "forest_floor_detail",
+      "question": "How much fine occluding structure covers the right-hand forest floor?",
+      "polygon": [[500, 620], [1023, 560], [1023, 1023], [500, 1023]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 1,
+      "attributes": {"roles": ["detail_region"], "surface": "moss_soil_roots_litter"}
+    },
+    {
+      "id": "smooth_background_bokeh",
+      "label": "smooth_background_control",
+      "question": "How much less octave-band detail does the blurred background carry than the mossy floor?",
+      "polygon": [[820, 70], [1000, 60], [1010, 210], [880, 260], [790, 180]],
+      "exclusions": [],
+      "confidence": 0.52,
+      "depth_order": 5,
+      "attributes": {"roles": ["smooth_control"], "surface": "defocused_background_foliage"}
+    },
+    {
+      "id": "bark_log_detail",
+      "label": "bark_log_detail",
+      "question": "How much macro colour and luminance texture does the decaying log carry?",
+      "polygon": [[245, 420], [515, 390], [570, 500], [540, 620], [285, 630], [230, 530]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 2,
+      "attributes": {"roles": ["detail_region", "macro_colour_detail"], "surface": "decaying_log_bark"}
+    }
+  ]
+}

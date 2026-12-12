@@ -1,0 +1,740 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {
+    "file": "reference-images/sunbeams-over-green-mountain-valley.png",
+    "width": 2048,
+    "height": 1365
+  },
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": [
+      "display-referred 8-bit; not scene luminance; no physical units inferable"
+    ]
+  },
+  "annotator": "g2",
+  "regions": [
+    {
+      "id": "detail_near_meadow_left",
+      "label": "near_meadow_grass_detail",
+      "question": "How much octave-band structure is present in the nearest meadow grass?",
+      "polygon": [
+        [
+          40,
+          1110
+        ],
+        [
+          380,
+          1100
+        ],
+        [
+          410,
+          1345
+        ],
+        [
+          30,
+          1345
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.86,
+      "depth_order": 1,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "meadow_grass",
+        "detail_series": "meadow_depth",
+        "lighting": "foreground sunlit/shadow mixed"
+      }
+    },
+    {
+      "id": "detail_near_meadow_right",
+      "label": "near_meadow_grass_detail",
+      "question": "How much octave-band structure is present in the nearest right-hand meadow grass?",
+      "polygon": [
+        [
+          1580,
+          1100
+        ],
+        [
+          1990,
+          1080
+        ],
+        [
+          2020,
+          1345
+        ],
+        [
+          1560,
+          1345
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.84,
+      "depth_order": 1,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "meadow_grass",
+        "detail_series": "meadow_depth",
+        "lighting": "foreground sunlit/shadow mixed"
+      }
+    },
+    {
+      "id": "detail_mid_meadow_slope_right",
+      "label": "mid_slope_meadow_detail",
+      "question": "How much octave-band structure persists in the mid-depth meadow slope?",
+      "polygon": [
+        [
+          1420,
+          900
+        ],
+        [
+          1760,
+          850
+        ],
+        [
+          1880,
+          1040
+        ],
+        [
+          1480,
+          1100
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 2,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "meadow_and_shrub",
+        "detail_series": "meadow_depth",
+        "lighting": "patchy sun"
+      }
+    },
+    {
+      "id": "detail_mid_rock_slope_left",
+      "label": "mid_slope_rock_detail",
+      "question": "How much octave-band structure is visible in the mid-depth rocky slope?",
+      "polygon": [
+        [
+          170,
+          690
+        ],
+        [
+          470,
+          650
+        ],
+        [
+          570,
+          880
+        ],
+        [
+          220,
+          930
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 2,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "bare_rock_and_scree",
+        "detail_series": "rock_depth",
+        "lighting": "directional sun"
+      }
+    },
+    {
+      "id": "detail_distant_valley_floor",
+      "label": "distant_valley_meadow_detail",
+      "question": "How much octave-band structure remains visible in the hazy distant valley floor?",
+      "polygon": [
+        [
+          920,
+          790
+        ],
+        [
+          1260,
+          770
+        ],
+        [
+          1330,
+          900
+        ],
+        [
+          950,
+          920
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 3,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "distant_meadow_valley",
+        "detail_series": "meadow_depth",
+        "lighting": "shafts and haze"
+      }
+    },
+    {
+      "id": "detail_distant_ridge",
+      "label": "distant_vegetated_ridge_detail",
+      "question": "How much octave-band structure remains visible on the distant vegetated ridge?",
+      "polygon": [
+        [
+          1300,
+          720
+        ],
+        [
+          1700,
+          650
+        ],
+        [
+          2048,
+          650
+        ],
+        [
+          2048,
+          820
+        ],
+        [
+          1350,
+          820
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 4,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "distant_vegetated_slope",
+        "detail_series": "meadow_depth",
+        "lighting": "hazy sun"
+      }
+    },
+    {
+      "id": "terrain_left_mid_slope_coverage",
+      "label": "mixed_grass_and_rock_slope_terrain",
+      "question": "What fraction of this mixed mid-depth slope is occupied by grass/shrub vegetation and exposed rock?",
+      "polygon": [
+        [
+          70,
+          610
+        ],
+        [
+          480,
+          520
+        ],
+        [
+          650,
+          720
+        ],
+        [
+          570,
+          950
+        ],
+        [
+          130,
+          950
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.63,
+      "depth_order": 2,
+      "attributes": {
+        "role": "terrain_region",
+        "coverage_mode": "dominant_cover_approximation",
+        "surface": "mixed_slope"
+      }
+    },
+    {
+      "id": "cover_left_slope_bare_rock",
+      "label": "bare_rock_cover",
+      "question": "What fraction of the left mid-slope terrain region is covered by exposed rock bands?",
+      "polygon": [
+        [
+          300,
+          555
+        ],
+        [
+          650,
+          590
+        ],
+        [
+          650,
+          760
+        ],
+        [
+          350,
+          760
+        ],
+        [
+          300,
+          680
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_left_mid_slope_coverage",
+        "cover_class": "bare_rock",
+        "surface": "bare_rock"
+      }
+    },
+    {
+      "id": "cover_left_slope_bare_rock_lower",
+      "label": "bare_rock_cover_lower_band",
+      "question": "What fraction of the left mid-slope terrain region is covered by exposed rock bands?",
+      "polygon": [
+        [
+          480,
+          650
+        ],
+        [
+          650,
+          680
+        ],
+        [
+          650,
+          840
+        ],
+        [
+          520,
+          870
+        ],
+        [
+          420,
+          770
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_left_mid_slope_coverage",
+        "cover_class": "bare_rock",
+        "surface": "bare_rock"
+      }
+    },
+    {
+      "id": "cover_left_slope_grass_shrub",
+      "label": "grass_shrub_cover",
+      "question": "What fraction of the left mid-slope terrain region is covered by grass and low shrubs?",
+      "polygon": [
+        [
+          50,
+          760
+        ],
+        [
+          360,
+          730
+        ],
+        [
+          560,
+          880
+        ],
+        [
+          480,
+          950
+        ],
+        [
+          100,
+          950
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.65,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_left_mid_slope_coverage",
+        "cover_class": "grass_shrub",
+        "surface": "grass_shrub"
+      }
+    },
+    {
+      "id": "cover_left_slope_grass_shrub_right",
+      "label": "grass_shrub_cover_right",
+      "question": "What fraction of the left mid-slope terrain region is covered by grass and low shrubs?",
+      "polygon": [
+        [
+          430,
+          760
+        ],
+        [
+          650,
+          800
+        ],
+        [
+          600,
+          950
+        ],
+        [
+          400,
+          900
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_left_mid_slope_coverage",
+        "cover_class": "grass_shrub",
+        "surface": "grass_shrub"
+      }
+    },
+    {
+      "id": "boundary_rockveg_left_rock",
+      "label": "rock_side_of_rock_vegetation_boundary",
+      "question": "How large and sharp is the luminance and colour step where the left-slope rock meets vegetation?",
+      "polygon": [
+        [
+          380,
+          720
+        ],
+        [
+          600,
+          745
+        ],
+        [
+          600,
+          762
+        ],
+        [
+          380,
+          737
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "rockveg_left_mid",
+        "boundary_side": "rock",
+        "surface": "bare_rock"
+      }
+    },
+    {
+      "id": "boundary_rockveg_left_vegetation",
+      "label": "vegetation_side_of_rock_boundary",
+      "question": "How large and sharp is the luminance and colour step where the left-slope rock meets vegetation?",
+      "polygon": [
+        [
+          380,
+          753
+        ],
+        [
+          600,
+          778
+        ],
+        [
+          600,
+          795
+        ],
+        [
+          380,
+          770
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "rockveg_left_mid",
+        "boundary_side": "vegetation",
+        "surface": "grass_shrub"
+      }
+    },
+    {
+      "id": "boundary_rockveg_left_lane",
+      "label": "rock_vegetation_boundary_lane",
+      "question": "How large and sharp is the luminance and colour step where the left-slope rock meets vegetation?",
+      "polygon": [
+        [
+          380,
+          712
+        ],
+        [
+          600,
+          737
+        ],
+        [
+          600,
+          803
+        ],
+        [
+          380,
+          778
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_lane",
+        "boundary_group": "rockveg_left_mid"
+      }
+    },
+    {
+      "id": "shaft_mid_valley_core",
+      "label": "light_shaft_volume",
+      "question": "How much brighter and in what colour direction is the visible shaft compared with adjacent non-shaft air at similar depth?",
+      "polygon": [
+        [
+          1020,
+          800
+        ],
+        [
+          1100,
+          800
+        ],
+        [
+          1170,
+          850
+        ],
+        [
+          1090,
+          850
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 3,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "shaft_mid_valley",
+        "compare_side": "shaft",
+        "measurement_question": "How much brighter and in what colour direction is the visible shaft compared with adjacent non-shaft air at similar depth?",
+        "same_cover": false,
+        "surface": "shaftlit_haze_over_mixed_valley_cover"
+      }
+    },
+    {
+      "id": "shaft_mid_valley_adjacent",
+      "label": "adjacent_nonshaft_volume",
+      "question": "How much brighter and in what colour direction is the visible shaft compared with adjacent non-shaft air at similar depth?",
+      "polygon": [
+        [
+          1200,
+          800
+        ],
+        [
+          1270,
+          800
+        ],
+        [
+          1320,
+          850
+        ],
+        [
+          1250,
+          850
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 3,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "shaft_mid_valley",
+        "compare_side": "adjacent_nonshaft",
+        "measurement_question": "How much brighter and in what colour direction is the visible shaft compared with adjacent non-shaft air at similar depth?",
+        "same_cover": false,
+        "surface": "nonshaft_haze_over_mixed_valley_cover"
+      }
+    },
+    {
+      "id": "boundary_shaft_edge_shaft",
+      "label": "shaft_side_of_soft_edge",
+      "question": "Over what image-plane width does luminance soften across the edge of a visible light shaft?",
+      "polygon": [
+        [
+          1070,
+          800
+        ],
+        [
+          1100,
+          800
+        ],
+        [
+          1160,
+          850
+        ],
+        [
+          1130,
+          850
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 3,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "shaft_edge_mid",
+        "boundary_side": "shaft",
+        "surface": "shaft_volume"
+      }
+    },
+    {
+      "id": "boundary_shaft_edge_nonshaft",
+      "label": "nonshaft_side_of_soft_edge",
+      "question": "Over what image-plane width does luminance soften across the edge of a visible light shaft?",
+      "polygon": [
+        [
+          1210,
+          800
+        ],
+        [
+          1260,
+          800
+        ],
+        [
+          1320,
+          850
+        ],
+        [
+          1270,
+          850
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 3,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "shaft_edge_mid",
+        "boundary_side": "nonshaft",
+        "surface": "nonshaft_haze"
+      }
+    },
+    {
+      "id": "boundary_shaft_edge_lane",
+      "label": "shaft_edge_transition_lane",
+      "question": "Over what image-plane width does luminance soften across the edge of a visible light shaft?",
+      "polygon": [
+        [
+          1060,
+          800
+        ],
+        [
+          1280,
+          800
+        ],
+        [
+          1340,
+          850
+        ],
+        [
+          1120,
+          850
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 3,
+      "attributes": {
+        "role": "boundary_lane",
+        "boundary_group": "shaft_edge_mid"
+      }
+    },
+    {
+      "id": "shaft_origin_sunlit_cloud",
+      "label": "sunlit_cloud_gap_at_shaft_origin",
+      "question": "How luminous is the sunlit cloud gap at the shaft origin compared with adjacent shaded cloud?",
+      "polygon": [
+        [
+          970,
+          565
+        ],
+        [
+          1110,
+          560
+        ],
+        [
+          1120,
+          675
+        ],
+        [
+          980,
+          680
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.68,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "shaft_origin_cloud",
+        "compare_side": "sunlit_cloud",
+        "measurement_question": "How luminous is the sunlit cloud gap at the shaft origin compared with adjacent shaded cloud?",
+        "surface": "sunlit_cloud_gap"
+      }
+    },
+    {
+      "id": "shaft_origin_shaded_cloud",
+      "label": "shaded_cloud_at_shaft_origin",
+      "question": "How luminous is the sunlit cloud gap at the shaft origin compared with adjacent shaded cloud?",
+      "polygon": [
+        [
+          1125,
+          590
+        ],
+        [
+          1390,
+          575
+        ],
+        [
+          1410,
+          710
+        ],
+        [
+          1140,
+          715
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.62,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "shaft_origin_cloud",
+        "compare_side": "shaded_cloud",
+        "measurement_question": "How luminous is the sunlit cloud gap at the shaft origin compared with adjacent shaded cloud?",
+        "surface": "shaded_cloud"
+      }
+    },
+    {
+      "id": "sky_blue_gap",
+      "label": "clear_blue_sky_gap",
+      "question": "What vertical luminance gradient does the clear sky gap carry?",
+      "polygon": [
+        [
+          1810,
+          35
+        ],
+        [
+          1975,
+          35
+        ],
+        [
+          1970,
+          170
+        ],
+        [
+          1815,
+          170
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.82,
+      "attributes": {
+        "role": "sky_patch",
+        "surface": "clear_sky"
+      }
+    }
+  ]
+}

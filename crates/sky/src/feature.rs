@@ -4,7 +4,7 @@ use bytemuck::{Pod, Zeroable, bytes_of};
 use lighting::{AtmosphereAmbient, GROUP2_ENTRIES, LightingFrame};
 use render_core::gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, Blend, ColorTarget, ComputePipeline,
-    ComputePipelineDesc, Format, Primitive, RenderPipeline, RenderPipelineDesc, SampleKind,
+    ComputePipelineDesc, Format, Limits, Primitive, RenderPipeline, RenderPipelineDesc, SampleKind,
     StorageAccess, TextureDimension,
 };
 use render_core::graph::{
@@ -17,12 +17,14 @@ use render_core::{BuildContext, FeatureError, Phase, RegisterContext, RenderFeat
 /// Sky-view table size: azimuth × nonlinear shell-zenith rows. This is higher than Hillaire's
 /// ground-only 192×108 because the same table must also resolve the thin orbital limb; the
 /// adaptive zenith map and fourth-root luminance encoding make that affordable.
-const SKY_VIEW_SIZE: (u32, u32) = (384, 216);
+const DEFAULT_SKY_VIEW_SIZE: (u32, u32) = (384, 216);
 /// Screen-space aerial volume in pixels across the view, independent of output resolution.
 /// Horizontal variation is smoother than vertical/horizon variation, so the volume is anisotropic.
-/// 96 expm1-spaced slices resolve both close ground-clamped paths and long grazing paths.
-const AERIAL_SIZE: (u32, u32) = (48, 128);
-const AERIAL_SLICES: u32 = 96;
+/// 64 columns are the production balance: 48 left 3.4% horizontal-reconstruction error on long
+/// orbital surface paths, while 96 costs another half again as much memory for only a small gain.
+/// 64 expm1-spaced slices resolve both close ground-clamped paths and long grazing paths.
+const DEFAULT_AERIAL_SIZE: (u32, u32) = (64, 128);
+const DEFAULT_AERIAL_SLICES: u32 = 64;
 /// Fibonacci directions for the atmosphere's band-2 SH. Order 2 does not need more.
 const SH_DIRECTIONS: u32 = 128;
 
@@ -30,19 +32,41 @@ const SH_DIRECTIONS: u32 = 128;
 /// frame-time explosions, not a quality target: production defaults are far below it.
 pub const MAX_RAYMARCH_STEPS: u32 = 1024;
 
+/// The largest aerial slice count the feature accepts. Device array-layer and memory limits
+/// usually bind first; this guards against accidental pathological allocations.
+pub const MAX_AERIAL_SLICES: u32 = 1024;
+
 /// Quality settings of [`Sky`].
 ///
-/// The counts are midpoint samples of `lighting::atmosphere::atmosphere_raymarch` inside the
-/// sky-view table and the aerial volume, per transmitted directional light. They are baked once
-/// per frame, not per pixel. Changing them never recompiles a pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Step counts are midpoint samples of `lighting::atmosphere::atmosphere_raymarch`, per
+/// transmitted directional light. Table resolutions control both accuracy and the per-frame
+/// memory footprint. They are baked once per frame, not per pixel. Changing any setting never
+/// recompiles a pipeline; device limits and impossible values are reported as feature errors.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkySettings {
     /// Samples along each sky-view texel. 32 is the production baseline the conformance suite
-    /// measures; fewer steps are a debugging lever.
+    /// measures. The small screen-space band where the ground horizon is integrated directly
+    /// uses the same count: reduced counts were accurate near the ground but not on the long,
+    /// sparse grazing paths of a 50–100 km camera.
     pub background_steps: u32,
     /// Midpoint samples in one aerial-volume slice interval. Intervals are short by design,
     /// so 2 is the production baseline; far larger counts mostly waste time.
     pub aerial_steps: u32,
+    /// Sky-view table size: azimuth × nonlinear shell-zenith rows. The default is higher than
+    /// Hillaire's ground-only 192×108 because the same table must also resolve the orbital limb.
+    pub sky_view_size: (u32, u32),
+    /// Screen-space aerial volume size in pixels across the view, independent of output
+    /// resolution. Horizontal variation is smoother than vertical/horizon variation, so the
+    /// default is anisotropic.
+    pub aerial_size: (u32, u32),
+    /// Depth slices in the aerial volume. The default uses 64 expm1-spaced slices to cover both
+    /// close ground-clamped paths and long grazing paths.
+    pub aerial_slices: u32,
+    /// Angular width, in radians, of the surface/horizon band integrated directly instead of
+    /// reconstructed from the aerial volume. The default 0.10 rad (about 5.7°) covers the limb
+    /// transition and the strongest low-Sun forward-scattering gradient. Zero disables the band;
+    /// larger values cost composite time but use the accurate march for more grazing surfaces.
+    pub horizon_direct_width: f32,
 }
 
 impl Default for SkySettings {
@@ -50,11 +74,35 @@ impl Default for SkySettings {
         SkySettings {
             background_steps: 32,
             aerial_steps: 2,
+            sky_view_size: DEFAULT_SKY_VIEW_SIZE,
+            aerial_size: DEFAULT_AERIAL_SIZE,
+            aerial_slices: DEFAULT_AERIAL_SLICES,
+            horizon_direct_width: 0.10,
         }
     }
 }
 
 impl SkySettings {
+    /// Bytes of `Rgba16Float` sky and aerial tables for one view at these settings. Both the
+    /// luminance and transmittance tables are counted; frame-graph transient allocation reuse is
+    /// intentionally not subtracted.
+    pub fn memory_per_view_bytes(&self) -> u64 {
+        let sky = u64::from(self.sky_view_size.0).saturating_mul(u64::from(self.sky_view_size.1));
+        let aerial = u64::from(self.aerial_size.0)
+            .saturating_mul(u64::from(self.aerial_size.1))
+            .saturating_mul(u64::from(self.aerial_slices));
+        sky.saturating_add(aerial)
+            .saturating_mul(2)
+            .saturating_mul(8)
+    }
+
+    /// Total table bytes for `views` views. Use this when choosing settings for multi-view
+    /// frames; allocation is linear in both view count and slice count.
+    pub fn memory_bytes(&self, views: u32) -> u64 {
+        self.memory_per_view_bytes()
+            .saturating_mul(u64::from(views))
+    }
+
     fn validate(self) -> Result<(), FeatureError> {
         for (name, steps) in [
             ("background_steps", self.background_steps),
@@ -67,6 +115,70 @@ impl SkySettings {
                 .into());
             }
         }
+        for (name, size) in [
+            ("sky_view_size", self.sky_view_size),
+            ("aerial_size", self.aerial_size),
+        ] {
+            if size.0 == 0 || size.1 == 0 {
+                return Err(format!("sky: {name} dimensions must be nonzero, got {size:?}").into());
+            }
+        }
+        if self.aerial_size.0 < 4 || self.aerial_size.1 < 2 {
+            return Err(format!(
+                "sky: aerial_size must be at least 4×2 for the reconstruction stencils, got {:?}",
+                self.aerial_size
+            )
+            .into());
+        }
+        if self.aerial_slices < 2 || self.aerial_slices > MAX_AERIAL_SLICES {
+            return Err(format!(
+                "sky: aerial_slices must be in 2..={MAX_AERIAL_SLICES}, got {}",
+                self.aerial_slices
+            )
+            .into());
+        }
+        if !self.horizon_direct_width.is_finite()
+            || !(0.0..=0.5).contains(&self.horizon_direct_width)
+        {
+            return Err(format!(
+                "sky: horizon_direct_width must be finite and in 0.0..=0.5 radians, got {}",
+                self.horizon_direct_width
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn validate_device_dimensions(self, limits: Limits) -> Result<(), FeatureError> {
+        let max_dim = limits.max_texture_dimension_2d;
+        for (name, size) in [
+            ("sky_view_size", self.sky_view_size),
+            ("aerial_size", self.aerial_size),
+        ] {
+            if size.0 > max_dim || size.1 > max_dim {
+                return Err(format!(
+                    "sky: {name} {size:?} exceeds the device's 2D texture limit {max_dim}"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_layer_count(self, limits: Limits, views: u32) -> Result<(), FeatureError> {
+        let layers = views.checked_mul(self.aerial_slices).ok_or_else(|| {
+            FeatureError::from(format!(
+                "sky: view count {views} times {} aerial slices overflows u32",
+                self.aerial_slices
+            ))
+        })?;
+        if layers > limits.max_texture_array_layers {
+            return Err(format!(
+                "sky: {views} views × {} aerial slices need {layers} array layers, device limit {}",
+                self.aerial_slices, limits.max_texture_array_layers
+            )
+            .into());
+        }
         Ok(())
     }
 }
@@ -76,6 +188,8 @@ impl SkySettings {
 struct SkyDraw {
     view: u32,
     slices: u32,
+    steps: u32,
+    horizon_direct_width: f32,
 }
 
 #[repr(C)]
@@ -95,12 +209,13 @@ struct ShParams {
     dirs: u32,
 }
 
-const _: () = assert!(size_of::<SkyDraw>() == 8);
+const _: () = assert!(size_of::<SkyDraw>() == 16);
 const _: () = assert!(size_of::<SkyBakeParams>() == 12);
 const _: () = assert!(size_of::<ShParams>() == 16);
 
 #[derive(Debug)]
 struct Gpu {
+    limits: Limits,
     copy_layout: BindingLayout,
     input_layout: BindingLayout,
     lighting_layout: BindingLayout,
@@ -228,11 +343,14 @@ impl Sky {
             self.tables = None;
             return Ok(());
         }
+        if let Some(gpu) = &self.gpu {
+            self.settings.validate_layer_count(gpu.limits, views)?;
+        }
         let sky_light = graph.create_texture(
             TextureInfo::d2(
                 "sky view",
-                SKY_VIEW_SIZE.0,
-                SKY_VIEW_SIZE.1,
+                self.settings.sky_view_size.0,
+                self.settings.sky_view_size.1,
                 Format::Rgba16Float,
             )
             .array(views),
@@ -240,18 +358,18 @@ impl Sky {
         let sky_trans = graph.create_texture(
             TextureInfo::d2(
                 "sky view transmittance",
-                SKY_VIEW_SIZE.0,
-                SKY_VIEW_SIZE.1,
+                self.settings.sky_view_size.0,
+                self.settings.sky_view_size.1,
                 Format::Rgba16Float,
             )
             .array(views),
         );
-        let aerial_layers = views * AERIAL_SLICES;
+        let aerial_layers = views * self.settings.aerial_slices;
         let aerial_light = graph.create_texture(
             TextureInfo::d2(
                 "sky aerial",
-                AERIAL_SIZE.0,
-                AERIAL_SIZE.1,
+                self.settings.aerial_size.0,
+                self.settings.aerial_size.1,
                 Format::Rgba16Float,
             )
             .array(aerial_layers),
@@ -259,8 +377,8 @@ impl Sky {
         let aerial_trans = graph.create_texture(
             TextureInfo::d2(
                 "sky aerial transmittance",
-                AERIAL_SIZE.0,
-                AERIAL_SIZE.1,
+                self.settings.aerial_size.0,
+                self.settings.aerial_size.1,
                 Format::Rgba16Float,
             )
             .array(aerial_layers),
@@ -352,7 +470,7 @@ impl Sky {
         let params = SkyBakeParams {
             view_count: views,
             steps,
-            slices: AERIAL_SLICES,
+            slices: self.settings.aerial_slices,
         };
         let set = ctx.binding_set(
             layout,
@@ -523,6 +641,7 @@ impl RenderFeature for Sky {
             immediate_size: size_of::<ShParams>() as u32,
         })?;
         self.gpu = Some(Gpu {
+            limits: device.caps().limits,
             copy_layout,
             input_layout,
             lighting_layout,
@@ -541,7 +660,11 @@ impl RenderFeature for Sky {
     }
 
     fn prepare(&mut self, _: &mut render_core::PrepareContext) -> Result<(), FeatureError> {
-        self.settings.validate()
+        self.settings.validate()?;
+        if let Some(gpu) = &self.gpu {
+            self.settings.validate_device_dimensions(gpu.limits)?;
+        }
+        Ok(())
     }
 
     fn build(&mut self, graph: &mut FrameGraph, ctx: &BuildContext) -> Result<(), FeatureError> {
@@ -644,7 +767,7 @@ impl RenderFeature for Sky {
                     light,
                     trans,
                     self.settings.background_steps,
-                    SKY_VIEW_SIZE,
+                    self.settings.sky_view_size,
                     false,
                 )?;
             }
@@ -659,7 +782,7 @@ impl RenderFeature for Sky {
                     light,
                     trans,
                     self.settings.aerial_steps,
-                    AERIAL_SIZE,
+                    self.settings.aerial_size,
                     true,
                 )?;
             }
@@ -728,7 +851,9 @@ impl RenderFeature for Sky {
                 )?;
                 let draw = SkyDraw {
                     view,
-                    slices: AERIAL_SLICES,
+                    slices: self.settings.aerial_slices,
+                    steps: self.settings.background_steps,
+                    horizon_direct_width: self.settings.horizon_direct_width,
                 };
                 let rp = ctx.render()?;
                 rp.set_pipeline(&gpu.composite);

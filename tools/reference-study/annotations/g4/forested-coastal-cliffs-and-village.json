@@ -1,0 +1,175 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/forested-coastal-cliffs-and-village.png", "width": 4032, "height": 3024},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "icc",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": [
+      "display-referred 8-bit; not scene luminance; no physical units inferable",
+      "PNG carries an ICC profile (kCGColorSpaceDisplayP3), not an sRGB tag: channels are treated as sRGB display-referred regardless, so encoded primaries are wider than assumed and both luminance and chroma ratios carry a small systematic error",
+      "foreground foliage is motion-blurred (camera moving during exposure); fine-scale detail there is attenuated and streaked, not intrinsic texture"
+    ]
+  },
+  "annotator": "g4",
+  "regions": [
+    {
+      "id": "sea_water_body",
+      "label": "water_sea_body",
+      "question": "What fraction of the sea surface carries foam or whitewater?",
+      "polygon": [[1220, 1615], [1665, 1610], [1745, 1680], [1560, 1905], [1275, 1905]],
+      "exclusions": [
+        {"polygon": [[1255, 1793], [1295, 1793], [1295, 1818], [1255, 1818]], "reason": "white boat hull is not water"},
+        {"polygon": [[1458, 1840], [1514, 1840], [1514, 1866], [1458, 1866]], "reason": "boat hull is not water"},
+        {"polygon": [[1498, 1870], [1567, 1870], [1567, 1899], [1498, 1899]], "reason": "boat hull is not water"}
+      ],
+      "confidence": 0.66,
+      "depth_order": 4,
+      "attributes": {"surface": "open sea, light ripple texture", "lighting": "bright overcast", "note": "nests the foam wake regions for coverage measurement"}
+    },
+    {
+      "id": "sea_open_water",
+      "label": "water_sea",
+      "question": "How luminous and how fine-scaled is clean open sea surface?",
+      "polygon": [[1300, 1680], [1480, 1675], [1480, 1830], [1300, 1835]],
+      "exclusions": [],
+      "confidence": 0.7,
+      "depth_order": 4,
+      "attributes": {"surface": "open sea, no vessels", "lighting": "bright overcast"}
+    },
+    {
+      "id": "foam_wake_long",
+      "label": "foam_wake",
+      "question": "How bright is a boat wake foam trail against the surrounding sea?",
+      "polygon": [[1672, 1677], [1758, 1682], [1758, 1687], [1672, 1683]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 4,
+      "attributes": {"surface": "boat wake: twin foam lines with aerated water between", "note": "thin diagonal feature descending ~5px over its length; polygon follows the descent measured by row luminance probes (bright rows 1678-1680 at x1672-1690, 1680-1684 at x1690-1740, 1683-1685 at x1740-1758); includes the diffuse aerated band around the bright core; the boat itself (x1662-1670) is excluded"}
+    },
+    {
+      "id": "foam_wake_core",
+      "label": "foam_wake",
+      "question": "How bright is the densest core of the wake foam line?",
+      "polygon": [[1695, 1680], [1735, 1682], [1735, 1685], [1695, 1683]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 4,
+      "attributes": {"surface": "whitewater core of the wake line", "note": "tight 3px diagonal strip on the densest rows of the wake mid-section, placed by row luminance probes (peak rows 1681-1683 at x1690-1740); away from the boat near-field; still thin and anti-aliased"}
+    },
+    {
+      "id": "foam_wake_boats",
+      "label": "foam_wake",
+      "question": "How bright is the foam trailing directly behind the small motorboats?",
+      "polygon": [[1455, 1838], [1565, 1842], [1565, 1900], [1455, 1896]],
+      "exclusions": [
+        {"polygon": [[1458, 1840], [1514, 1840], [1514, 1866], [1458, 1866]], "reason": "boat hull is not foam"},
+        {"polygon": [[1498, 1870], [1565, 1870], [1565, 1900], [1498, 1900]], "reason": "boat hull is not foam"}
+      ],
+      "confidence": 0.4,
+      "depth_order": 4,
+      "attributes": {"surface": "whitewater trailing moving boats", "note": "low purity: thin wakes in mostly plain sea; confidence honest"}
+    },
+    {
+      "id": "cliff_face_bare",
+      "label": "rock_cliff_limestone",
+      "question": "How luminous is the bare limestone cliff face against the vegetated slope?",
+      "polygon": [[3450, 650], [3780, 640], [3790, 950], [3460, 960]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 2,
+      "attributes": {"surface": "bare limestone, mottled", "lighting": "bright overcast", "note": "vegetation patches interleave"}
+    },
+    {
+      "id": "cliff_roadcut_bedded",
+      "label": "rock_cliff_bedded",
+      "question": "How strong and at what scale is the horizontal bedding texture of the road-cut cliff?",
+      "polygon": [[3500, 1360], [4000, 1350], [4000, 1690], [3500, 1700]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 1,
+      "attributes": {"surface": "horizontally bedded limestone with shadowed undercuts", "note": "vegetation on ledges interleaves at the top"}
+    },
+    {
+      "id": "forest_slope_mid",
+      "label": "forest_canopy",
+      "question": "How luminous is the dense forest canopy covering the mid-distance slope?",
+      "polygon": [[2120, 1720], [2700, 1710], [2710, 1980], [2130, 1990]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 2,
+      "attributes": {"surface": "dense broadleaf canopy", "lighting": "bright overcast"}
+    },
+    {
+      "id": "forest_foreground_motion",
+      "label": "forest_canopy",
+      "question": "How does motion blur streak the nearest foreground canopy?",
+      "polygon": [[250, 2150], [1050, 2140], [1060, 2650], [260, 2660]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 1,
+      "attributes": {"surface": "dense broadleaf canopy, motion blurred", "blur_direction_deg": 5, "note": "blur smear near-horizontal at 1:1 inspection; the directional-scan measurement tests this rather than trusting it"}
+    },
+    {
+      "id": "villa_white_right",
+      "label": "village_buildings",
+      "question": "How bright are the white village walls against the surrounding vegetation?",
+      "polygon": [[2600, 1515], [2725, 1510], [2740, 1615], [2610, 1625]],
+      "exclusions": [],
+      "confidence": 0.58,
+      "depth_order": 2,
+      "attributes": {"surface": "white painted masonry with grey stone terraces", "note": "trees and shadows interleave at this scale"}
+    },
+    {
+      "id": "village_left",
+      "label": "village_buildings",
+      "question": "How do the scattered village houses separate from the terraced hillside?",
+      "polygon": [[2180, 1545], [2460, 1538], [2470, 1655], [2190, 1665]],
+      "exclusions": [],
+      "confidence": 0.45,
+      "depth_order": 2,
+      "attributes": {"surface": "houses mixed with garden trees and terrace walls", "note": "low purity: buildings interleave with vegetation"}
+    },
+    {
+      "id": "sky_cirrus",
+      "label": "sky_clouded",
+      "question": "How bright is the cirrus-covered sky above the ridges?",
+      "polygon": [[1550, 700], [2450, 690], [2460, 1150], [1560, 1160]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 6,
+      "attributes": {"surface": "sky with cirrus texture", "lighting": "bright overcast"}
+    },
+    {
+      "id": "ridge_far",
+      "label": "headland_hazed",
+      "question": "How much does the farthest headland lighten and blue into the haze?",
+      "polygon": [[1160, 1558], [1280, 1555], [1283, 1584], [1163, 1587]],
+      "exclusions": [],
+      "confidence": 0.45,
+      "depth_order": 5,
+      "attributes": {"surface": "vegetated limestone ridge seen through haze", "note": "small patch on the farthest silhouette"}
+    },
+    {
+      "id": "ridge_mid",
+      "label": "headland_hazed",
+      "question": "How luminous is the middle headland in the recession?",
+      "polygon": [[1450, 1550], [1570, 1545], [1573, 1586], [1453, 1590]],
+      "exclusions": [],
+      "confidence": 0.45,
+      "depth_order": 4,
+      "attributes": {"surface": "vegetated limestone ridge seen through lighter haze"}
+    },
+    {
+      "id": "ridge_near",
+      "label": "headland",
+      "question": "How luminous is the nearest headland of the recession?",
+      "polygon": [[1590, 1500], [1730, 1495], [1740, 1565], [1600, 1570]],
+      "exclusions": [],
+      "confidence": 0.45,
+      "depth_order": 3,
+      "attributes": {"surface": "vegetated limestone ridge, least hazed of the series"}
+    }
+  ]
+}

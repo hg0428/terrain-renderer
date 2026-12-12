@@ -9,3 +9,9 @@ description = "Lab experiment (F2): how precise are split positions on the GPU, 
 [dependencies]
 gpu.workspace = true
 bytemuck.workspace = true
+glam.workspace = true
+precision.workspace = true
+lod.workspace = true
+terrain.workspace = true
+image.workspace = true
+mesh.workspace = true

@@ -69,9 +69,26 @@ cargo run --release -p explorer --bin explorer -- \
 
 The image and `rosengarten-study.capture.json` are still written before the validation error is reported, so a failed run keeps the evidence needed for diagnosis. A zero threshold is valid. Without a threshold, unresolved refinement, page failures, and a deepest drawn level below the deepest selected resident level are still printed and recorded; page failure events remain fatal to headless terrain replays. Those facts identify coarse or incomplete terrain input; they do not by themselves prove whether residency, balancing, or selection caused it.
 
-`--pass-times` (terrain captures only) renders 120 more settled frames with render-core profiling on and prints median and worst GPU milliseconds per pass; `EXPLORER_SETTLED_FRAMES=N` sets that settled frame count and, alone, adds the settled frames without profiling.
+For a repeatable summit run, use the cooked Rosengarten dataset.
+
+```sh
+cargo run --release -p explorer --bin explorer -- \
+  --terrain target/regional-elevation/rosengarten-terrain \
+  --terrain-view apps/explorer/scenes/summit-panorama.json \
+  --width 1920 --height 1080 --terrain-replay --pass-times --shot target/summit.png
+```
+
+After startup, the camera turns 180° in 120 frames, holds 180, reverses over 120, holds 240, pans 6° and back over 240, then holds 120. Steps use 1/60 s. Use `--mesh-mib 12` or `6` for pressure runs. Leave `summit-holdout.json` unchanged as an independent camera and lighting check.
+
+The JSON sidecar has one row per terrain frame in `timing.evidence.frames`, including phase, CPU and completed GPU times, streaming counters and allocations. Frame IDs start at one. The replay index starts at zero. `retained` locates the slowest CPU and GPU images, the return with fewest patches and their available neighbours. Readback happens after timing. A timed replay fails on missing samples.
+
+For each terrain row, `completed_reads` counts successful CPU page completions. `max_read_frames` measures the longest dispatch-to-decode interval observed by the selector in that row, or null when none completed. This excludes waiting for a mesh slot or submission. `page_evictions` and `mesh_evictions` distinguish CPU and GPU pressure. Quiet allocation samples exclude pending work, completions, failures, evictions and refinement.
+
+Headless shots on timed devices repeat the last pose separately for pass times. `--pass-times` adds 120 ordinary settled terrain frames before motion and 120 diagnostic frames after it. `EXPLORER_SETTLED_FRAMES=N` overrides the settled count and, with profiling, the diagnostic count (minimum one). Each entry in `diagnostic_passes` identifies the diagnostic frame and submission ordinal. These timings include split submission overhead and are excluded from whole-frame statistics.
 
 ## Compare PNG references and renders
+
+For different scenes use `compare-captures --photo PHOTO.png RENDER.png apps/explorer/scenes/summit-regions.json SHEET.png`. Each panel is resized to 1920 pixels wide before padding. Rectangles are [left, top, width, height] in that unpadded panel. Re-annotate when the scene changes. The JSON output uses linearized sRGB relative luminance for standard deviation in manually chosen ridge regions, mean shadow over sun in labelled snow and whole-image horizontal RMS differences at four pixel spacings. These are image statistics. The ridge bins are ordinal, the snow ratio is display-referred and detail includes aliasing. Use null for absent snow.
 
 `compare-captures` compares two same-sized PNGs after decoding them to RGBA8. It writes an amplified visual difference image, optionally writes a contact sheet, and prints machine-readable metrics as JSON on stdout. The metrics are exact encoded-channel errors, not a perceptual metric such as FLIP. `rgb_psnr_db` is `null` for exactly matching images.
 

@@ -1,0 +1,277 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/wet-stone-alley-at-night.png", "width": 2048, "height": 1365},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g5",
+  "regions": [
+    {
+      "id": "deep_shadow_door_right",
+      "label": "deep_shadowed_door",
+      "question": "What colour direction and luminance distribution does the deep shade on the right door recess carry?",
+      "polygon": [[1840, 430], [2047, 400], [2047, 830], [1830, 820]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 2,
+      "attributes": {"roles": ["deep_shadow"], "surface": "shadowed_wooden_door", "shade_type": "deep_occluded"}
+    },
+    {
+      "id": "deep_shadow_left_recess",
+      "label": "deep_shadow_recess",
+      "question": "How dark and coloured is the deep left-hand recess behind the plants?",
+      "polygon": [[0, 390], [160, 420], [280, 560], [240, 700], [0, 700]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 2,
+      "attributes": {"roles": ["deep_shadow"], "surface": "recessed_wall_and_plants", "shade_type": "deep_occluded"}
+    },
+    {
+      "id": "mid_shadow_cobbles_right",
+      "label": "open_shade_cobbles",
+      "question": "What colour direction does open shade on the right foreground cobbles carry?",
+      "polygon": [[1250, 900], [1800, 850], [2047, 1050], [2047, 1364], [1200, 1364]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 1,
+      "attributes": {"roles": ["mid_shadow"], "surface": "stone_cobbles", "shade_type": "open_shade"}
+    },
+    {
+      "id": "mid_shadow_wall_left_edge",
+      "label": "open_shade_wall",
+      "question": "How does the colour of the shadowed left wall edge differ from the deep recesses?",
+      "polygon": [[0, 80], [90, 100], [110, 620], [0, 650]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 2,
+      "attributes": {"roles": ["mid_shadow"], "surface": "plastered_stone_wall", "shade_type": "open_shade"}
+    },
+    {
+      "id": "lit_wall_left",
+      "label": "lamp_lit_plaster_wall",
+      "question": "What luminance distribution does the lamp-lit left plaster wall carry?",
+      "polygon": [[190, 20], [480, 0], [500, 270], [350, 330], [190, 300]],
+      "exclusions": [],
+      "confidence": 0.74,
+      "depth_order": 3,
+      "attributes": {"roles": ["lit_region"], "surface": "plaster_wall", "lighting": "lamp_lit"}
+    },
+    {
+      "id": "lit_wall_right_pier",
+      "label": "lamp_lit_stone_pier",
+      "question": "How bright is the directly lamp-lit right-hand stone pier?",
+      "polygon": [[1600, 40], [1690, 20], [1700, 750], [1610, 800]],
+      "exclusions": [],
+      "confidence": 0.7,
+      "depth_order": 2,
+      "attributes": {"roles": ["lit_region"], "surface": "plastered_stone_pier", "lighting": "lamp_lit"}
+    },
+    {
+      "id": "highlight_lamp_top_core",
+      "label": "top_lamp_core",
+      "question": "How clipped is the core of the brightest overhead lamp?",
+      "polygon": [[655, 23], [680, 33], [690, 58], [680, 83], [655, 93], [630, 83], [620, 58], [630, 33]],
+      "exclusions": [],
+      "confidence": 0.8,
+      "depth_order": 4,
+      "attributes": {"roles": ["highlight", "lamp_core"], "surface": "lamp_core", "lighting": "direct_source"}
+    },
+    {
+      "id": "highlight_lamp_mid_core",
+      "label": "middle_lamp_core",
+      "question": "How clipped is the middle lamp core used for the bloom measurement?",
+      "polygon": [[745, 440], [759, 446], [765, 460], [759, 474], [745, 480], [731, 474], [725, 460], [731, 446]],
+      "exclusions": [],
+      "confidence": 0.84,
+      "depth_order": 4,
+      "attributes": {"roles": ["highlight", "lamp_core", "bloom_ring"], "surface": "lamp_core", "lighting": "direct_source", "bloom_index": 0}
+    },
+    {
+      "id": "highlight_lamp_far_core",
+      "label": "far_lamp_core",
+      "question": "How does the smaller far lamp core sit at the top of the luminance distribution?",
+      "polygon": [[815, 578], [829, 584], [835, 598], [829, 612], [815, 618], [801, 612], [795, 598], [801, 584]],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 5,
+      "attributes": {"roles": ["highlight", "lamp_core"], "surface": "lamp_core", "lighting": "direct_source"}
+    },
+    {
+      "id": "highlight_window_slit_right",
+      "label": "bright_window_slit",
+      "question": "What luminance and clipping fraction does the bright right-hand window or doorway slit carry?",
+      "polygon": [[1052, 515], [1060, 518], [1058, 598], [1050, 595]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 3,
+      "attributes": {"roles": ["highlight"], "surface": "window_or_doorway_emission", "lighting": "direct_or_transmitted_source"}
+    },
+    {
+      "id": "bloom_inner_ring_mid_lamp",
+      "label": "lamp_bloom_inner_ring",
+      "question": "How luminous is the thin ring immediately outside the middle lamp core?",
+      "polygon": [[745, 418], [775, 430], [787, 460], [775, 490], [745, 502], [715, 490], [703, 460], [715, 430]],
+      "exclusions": [{"polygon": [[745, 440], [759, 446], [765, 460], [759, 474], [745, 480], [731, 474], [725, 460], [731, 446]], "reason": "exclude the saturated lamp core so this is an annular bloom sample"}],
+      "confidence": 0.72,
+      "depth_order": 4,
+      "attributes": {"roles": ["bloom_ring"], "surface": "lamp_bloom_and_halo", "bloom_index": 1}
+    },
+    {
+      "id": "bloom_outer_ring_mid_lamp",
+      "label": "lamp_bloom_outer_ring",
+      "question": "How much lower is the luminance farther outside the middle lamp bloom?",
+      "polygon": [[745, 380], [802, 403], [825, 460], [802, 517], [745, 540], [688, 517], [665, 460], [688, 403]],
+      "exclusions": [
+        {"polygon": [[745, 418], [775, 430], [787, 460], [775, 490], [745, 502], [715, 490], [703, 460], [715, 430]], "reason": "exclude the core and inner bloom annulus so this is the farther comparison ring"},
+        {"polygon": [[660, 495], [830, 495], [830, 545], [660, 545]], "reason": "exclude the lower neighbouring lamp and the part of its halo that overlaps this annulus"}
+      ],
+      "confidence": 0.66,
+      "depth_order": 4,
+      "attributes": {"roles": ["bloom_ring"], "surface": "lamp_bloom_and_local_background", "bloom_index": 2}
+    },
+    {
+      "id": "wet_reflection_main",
+      "label": "wet_cobble_reflection",
+      "question": "How luminous and warm is the main wet-cobble lamp reflection compared with the dry wall?",
+      "polygon": [[670, 660], [820, 680], [830, 950], [730, 1120], [570, 1090], [610, 850]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 1,
+      "attributes": {"roles": ["wet_reflection"], "surface": "wet_cobblestones", "lighting": "reflected_lamps"}
+    },
+    {
+      "id": "wet_puddle_foreground",
+      "label": "foreground_puddle_reflection",
+      "question": "What luminance and colour direction does the foreground puddle reflection carry?",
+      "polygon": [[710, 1165], [780, 1140], [920, 1125], [1080, 1125], [1115, 1150], [1090, 1190], [980, 1215], [830, 1235], [730, 1215]],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 1,
+      "attributes": {"roles": ["wet_reflection", "puddle"], "surface": "standing_water_on_cobbles", "lighting": "reflected_buildings_and_lamps"}
+    },
+    {
+      "id": "dry_wall_right",
+      "label": "dry_stone_wall_control",
+      "question": "How does the dry stone wall luminance compare with wet ground reflections?",
+      "polygon": [[1350, 300], [1580, 250], [1600, 720], [1370, 760]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 2,
+      "attributes": {"roles": ["dry_wall"], "surface": "dry_rough_stone_wall", "lighting": "lamp_lit"}
+    },
+    {
+      "id": "detail_cobbles_foreground",
+      "label": "cobblestone_microdetail",
+      "question": "How much fine-scale luminance energy do the foreground cobblestones and wet glints carry?",
+      "polygon": [[1050, 850], [2047, 800], [2047, 1364], [1000, 1364]],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 1,
+      "attributes": {"roles": ["detail_region"], "surface": "wet_cobblestones"}
+    },
+    {
+      "id": "smooth_sky_control",
+      "label": "night_sky_control",
+      "question": "How much less fine-scale energy does the smooth night sky carry than the cobblestones?",
+      "polygon": [[770, 0], [900, 0], [860, 300], [780, 330]],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 6,
+      "attributes": {"roles": ["smooth_control"], "surface": "clear_night_sky"}
+    },
+    {
+      "id": "streak_strip_minus4",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset minus four across the wet streak?",
+      "polygon": [[615.0, 713.9], [642.8, 717.5], [602.8, 1027.5], [575.0, 1023.9]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": -4}
+    },
+    {
+      "id": "streak_strip_minus3",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset minus three across the wet streak?",
+      "polygon": [[642.8, 717.5], [670.6, 721.0], [630.6, 1031.0], [602.8, 1027.5]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": -3}
+    },
+    {
+      "id": "streak_strip_minus2",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset minus two across the wet streak?",
+      "polygon": [[670.6, 721.0], [698.3, 724.6], [658.3, 1034.6], [630.6, 1031.0]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": -2}
+    },
+    {
+      "id": "streak_strip_minus1",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset minus one across the wet streak?",
+      "polygon": [[698.3, 724.6], [726.1, 728.2], [686.1, 1038.2], [658.3, 1034.6]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": -1}
+    },
+    {
+      "id": "streak_strip_center",
+      "label": "specular_streak_core",
+      "question": "What is the luminance of the central ordinal strip of the wet reflection streak?",
+      "polygon": [[726.1, 728.2], [753.9, 731.8], [713.9, 1041.8], [686.1, 1038.2]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": 0}
+    },
+    {
+      "id": "streak_strip_plus1",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset plus one across the wet streak?",
+      "polygon": [[753.9, 731.8], [781.7, 735.4], [741.7, 1045.4], [713.9, 1041.8]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": 1}
+    },
+    {
+      "id": "streak_strip_plus2",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset plus two across the wet streak?",
+      "polygon": [[781.7, 735.4], [809.4, 739.0], [769.4, 1049.0], [741.7, 1045.4]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": 2}
+    },
+    {
+      "id": "streak_strip_plus3",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset plus three across the wet streak?",
+      "polygon": [[809.4, 739.0], [837.2, 742.5], [797.2, 1052.5], [769.4, 1049.0]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": 3}
+    },
+    {
+      "id": "streak_strip_plus4",
+      "label": "specular_streak_strip",
+      "question": "How does reflection luminance fall at ordinal offset plus four across the wet streak?",
+      "polygon": [[837.2, 742.5], [865.0, 746.1], [825.0, 1056.1], [797.2, 1052.5]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 1,
+      "attributes": {"roles": ["streak_strip"], "surface": "wet_cobblestones", "strip_index": 4}
+    }
+  ]
+}

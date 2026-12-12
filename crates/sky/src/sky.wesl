@@ -18,19 +18,22 @@
 
 import gpu::pass_tex2d_array_sample_level;
 import render_core::view::{VIEW_HISTORY_VALID, VIEW_PREVIOUS_EQUALS_CURRENT, views};
+import lighting::atmosphere::atmosphere_raymarch;
 import shaders::atmosphere::{ATM_FRAC_1_PI, Atmosphere, ray_intersects_ground, ray_segment};
 import lighting::lights::{
     LIGHT_TRANSMITTED, NO_ATMOSPHERE, AtmosphereView, atmospheres, light_range, light_ranges,
-    light_records, sun_transmittance,
+    light_records, multiscattering_luts, sun_transmittance, transmittance_luts,
 };
 import sky::map::{
-    AERIAL_HORIZON_BOOST, AERIAL_HORIZON_WIDTH, aerial_path_max, aerial_range, aerial_slice_coord,
-    decode_sky_light, direction_to_lut_uv, horizon_screen_y, warp_volume_y,
+    aerial_path_max, aerial_path_start, aerial_range, aerial_slice_coord_path,
+    decode_sky_light, direction_to_lut_uv,
 };
 
 struct SkyDraw {
     view: u32,
     slices: u32,
+    steps: u32,
+    horizon_direct_width: f32,
 }
 var<immediate> sky_draw: SkyDraw;
 
@@ -67,6 +70,13 @@ fn pixel_position(view: u32, ndc: vec2f, depth: f32) -> vec3f {
     return p.xyz / p.w;
 }
 
+// Angle between unit directions. `acos(dot)` loses several bits at pixel scale because the
+// dot product rounds very close to one; atan2 of the perpendicular and parallel components is
+// accurate for the small angles that control sun-disc antialiasing.
+fn unit_angle(a: vec3f, b: vec3f) -> f32 {
+    return atan2(length(cross(a, b)), clamp(dot(a, b), -1.0, 1.0));
+}
+
 // Angular radius of roughly one pixel around the ray, measured exactly from the same inverse
 // projection rather than guessed from the vertical field of view. The disc edge is smoothed over
 // ± this radius so a correctly exposed sun does not shimmer as camera resolution or pose changes.
@@ -74,8 +84,8 @@ fn pixel_angular_radius(view: u32, ndc: vec2f, direction: vec3f) -> f32 {
     let size = views[view].render_size.xy;
     let dx = pixel_direction(view, ndc + vec2f(2.0 / size.x, 0.0));
     let dy = pixel_direction(view, ndc + vec2f(0.0, 2.0 / size.y));
-    let ax = acos(clamp(dot(direction, dx), -1.0, 1.0));
-    let ay = acos(clamp(dot(direction, dy), -1.0, 1.0));
+    let ax = unit_angle(direction, dx);
+    let ay = unit_angle(direction, dy);
     return 0.25 * (ax + ay);
 }
 
@@ -86,7 +96,7 @@ fn sun_disc_radiance(toward: vec3f, angular_radius: f32, illuminance: vec3f, dir
     if angular_radius <= 0.0 {
         return vec3f(0.0);
     }
-    let angle = acos(clamp(dot(direction, toward), -1.0, 1.0));
+    let angle = unit_angle(direction, toward);
     let coverage = 1.0 - smoothstep(angular_radius - pixel_radius, angular_radius + pixel_radius, angle);
     if coverage <= 0.0 {
         return vec3f(0.0);
@@ -121,6 +131,45 @@ fn background_motion(view: u32, direction: vec3f) -> vec2f {
         return vec2f(0.0);
     }
     return motion_pixel(previous, views[view].render_size.xy) - motion_pixel(current, views[view].render_size.xy);
+}
+
+// Direct cumulative aerial march for the narrow grazing band where the ground horizon makes the
+// volume's angular interpolation a poor reconstruction filter. Outside this band the volume is
+// accurate and much cheaper; inside it correctness is more important than the extra march. The
+// step count is the sky/background quality count because these are long atmospheric paths.
+fn march_aerial_direct(view: u32, layer: u32, atm: Atmosphere, pos: vec3f, dir: vec3f, distance: f32, include_ground: bool) -> AerialSample {
+    var luminance = vec3f(0.0);
+    var transmittance = vec3f(1.0);
+    var have_transmitted = false;
+    // These pixels are exactly the ones the volume reconstructs worst: long, sparse, grazing
+    // chords near the shell top as well as short dense ground paths. Reduced midpoint counts were
+    // accurate near the ground but produced double-digit errors at 50–100 km, so the direct band
+    // deliberately uses the full sky/background quadrature everywhere.
+    let direct_steps = max(sky_draw.steps, 1u);
+    let range = light_range(view);
+    for (var i = range.x; i < range.x + range.y; i += 1u) {
+        let record = light_records[i];
+        if (record.flags & LIGHT_TRANSMITTED) == 0u {
+            continue;
+        }
+        let march = atmosphere_raymarch(
+            transmittance_luts, multiscattering_luts, light_ranges.header.filter_sampler, layer, atm,
+            pos, dir, distance, record.toward, record.illuminance, direct_steps, include_ground,
+        );
+        luminance += march.luminance;
+        if !have_transmitted {
+            transmittance = march.transmittance;
+            have_transmitted = true;
+        }
+    }
+    if !have_transmitted {
+        let march = atmosphere_raymarch(
+            transmittance_luts, multiscattering_luts, light_ranges.header.filter_sampler, layer, atm,
+            pos, dir, distance, vec3f(0.0, 1.0, 0.0), vec3f(0.0), direct_steps, false,
+        );
+        transmittance = march.transmittance;
+    }
+    return AerialSample(luminance, transmittance);
 }
 
 fn sample_sky(view: u32, dir: vec3f, av: AtmosphereView, atm: Atmosphere) -> vec3f {
@@ -166,8 +215,10 @@ fn aerial_texel_at_distance(
     let uv = (vec2f(xy) + 0.5) / vec2f(dims);
     let direction = texel_direction(view, uv);
     var range = aerial_range(r, atm.bottom_radius, atm.top_radius);
-    range.max_distance = aerial_path_max(atm, r, dot(direction, up), range.max_distance);
-    let coord = aerial_slice_coord(distance, slices, range);
+    let mu = dot(direction, up);
+    range.max_distance = aerial_path_max(atm, r, mu, range.max_distance);
+    let start = aerial_path_start(atm, r, mu);
+    let coord = aerial_slice_coord_path(distance, slices, range, start);
     let i0 = u32(clamp(floor(coord), 0.0, f32(slices - 1u)));
     let i1 = min(i0 + 1u, slices - 1u);
     let t = saturate(coord - f32(i0));
@@ -189,18 +240,44 @@ fn sample_aerial(view: u32, uv: vec2f, distance: f32, up: vec3f, r: f32, atm: At
     let fy = saturate(p.y - f32(y0));
     var luminance = vec3f(0.0);
     var transmittance = vec3f(0.0);
-    for (var yy = 0; yy < 2; yy += 1) {
-        for (var xx = 0; xx < 2; xx += 1) {
-            let corner = vec2i(x0 + xx, y0 + yy);
-            let sample = aerial_texel_at_distance(view, corner, distance, slices, r, up, atm);
-            let wx = select(1.0 - fx, fx, xx == 1);
-            let wy = select(1.0 - fy, fy, yy == 1);
-            let weight = wx * wy;
-            luminance += sample.luminance * weight;
-            transmittance += sample.transmittance * weight;
+    // Cubic Lagrange horizontally with the stencil shifted inward at the edges. The orbital
+    // ground distance and scattering weight are smooth but strongly curved across the width;
+    // linear interpolation was the dominant long-path error. Vertical variation is sharper and
+    // already uses the volume's dense rows, so it stays linear.
+    let dims_x = textureDimensions(aerial_light).x;
+    let stencil = clamp(x0 - 1, 0, i32(dims_x) - 4);
+    let u = p.x - f32(stencil);
+    let wx = array<f32, 4>(
+        -((u - 1.0) * (u - 2.0) * (u - 3.0)) / 6.0,
+        (u * (u - 2.0) * (u - 3.0)) / 2.0,
+        -(u * (u - 1.0) * (u - 3.0)) / 2.0,
+        (u * (u - 1.0) * (u - 2.0)) / 6.0,
+    );
+    if r > atm.top_radius + 1.0 {
+        for (var yy = 0; yy < 2; yy += 1) {
+            for (var xx = 0; xx < 4; xx += 1) {
+                let corner = vec2i(stencil + xx, y0 + yy);
+                let sample = aerial_texel_at_distance(view, corner, distance, slices, r, up, atm);
+                let wy = select(1.0 - fy, fy, yy == 1);
+                let weight = wx[xx] * wy;
+                luminance += sample.luminance * weight;
+                transmittance += sample.transmittance * weight;
+            }
+        }
+    } else {
+        for (var yy = 0; yy < 2; yy += 1) {
+            for (var xx = 0; xx < 2; xx += 1) {
+                let corner = vec2i(x0 + xx, y0 + yy);
+                let sample = aerial_texel_at_distance(view, corner, distance, slices, r, up, atm);
+                let wx_linear = select(1.0 - fx, fx, xx == 1);
+                let wy = select(1.0 - fy, fy, yy == 1);
+                let weight = wx_linear * wy;
+                luminance += sample.luminance * weight;
+                transmittance += sample.transmittance * weight;
+            }
         }
     }
-    return AerialSample(luminance, transmittance);
+    return AerialSample(max(luminance, vec3f(0.0)), clamp(transmittance, vec3f(0.0), vec3f(1.0)));
 }
 
 @fragment
@@ -232,6 +309,7 @@ fn sky_fs(in: SkyVertex) -> SkyOut {
     var transmittance = vec3f(1.0);
     if has_atmosphere {
         let atm = atmospheres.params[av.atmosphere];
+        let mu = dot(direction, av.up);
         if depth == 0.0 {
             // A ray that misses the shell is exactly black. Sampling the table would bleed the
             // limb into that pixel through bilinear filtering.
@@ -240,19 +318,38 @@ fn sky_fs(in: SkyVertex) -> SkyOut {
                 inscatter = vec3f(0.0);
                 transmittance = vec3f(1.0);
             } else {
-                inscatter = sample_sky(view, direction, av, atm);
-                transmittance = sample_sky_transmittance(view, direction, av, atm);
+                let ratio = min(atm.bottom_radius / max(av.r, atm.bottom_radius), 1.0);
+                let horizon_mu = -sqrt(max(1.0 - ratio * ratio, 0.0));
+                let horizon_sine = sqrt(max(1.0 - horizon_mu * horizon_mu, 0.0));
+                let direct_mu = sky_draw.horizon_direct_width * horizon_sine;
+                if av.r > atm.top_radius + 1.0 && abs(mu - horizon_mu) < direct_mu {
+                    let direct = march_aerial_direct(view, av.atmosphere, atm, av.up * av.r, direction, 1e30, true);
+                    inscatter = direct.luminance;
+                    transmittance = direct.transmittance;
+                } else {
+                    inscatter = sample_sky(view, direction, av, atm);
+                    transmittance = sample_sky_transmittance(view, direction, av, atm);
+                }
             }
         } else {
             let distance = min(length(pixel_position(view, ndc, depth)), 1e30);
-            let horizon = horizon_screen_y(view, av.r, av.up, atm.bottom_radius);
-            let volume_uv = vec2f(
-                uv.x,
-                warp_volume_y(uv.y, horizon, AERIAL_HORIZON_WIDTH, AERIAL_HORIZON_BOOST),
-            );
-            let aerial = sample_aerial(view, volume_uv, distance, av.up, av.r, atm);
-            inscatter = aerial.luminance;
-            transmittance = aerial.transmittance;
+            let ratio = min(atm.bottom_radius / max(av.r, atm.bottom_radius), 1.0);
+            let horizon_mu = -sqrt(max(1.0 - ratio * ratio, 0.0));
+            // `mu` is cosine zenith. Near the horizon its angular sensitivity is the horizontal
+            // sine factor `sqrt(1 - mu_h²)`, so convert the configured small-angle width rather
+            // than tying correctness to volume resolution, output resolution or field of view.
+            let horizon_sine = sqrt(max(1.0 - horizon_mu * horizon_mu, 0.0));
+            let direct_mu = sky_draw.horizon_direct_width * horizon_sine;
+            let grazing = ray_intersects_ground(atm, av.r, mu) && mu > horizon_mu - direct_mu;
+            if grazing {
+                let aerial = march_aerial_direct(view, av.atmosphere, atm, av.up * av.r, direction, distance, false);
+                inscatter = aerial.luminance;
+                transmittance = aerial.transmittance;
+            } else {
+                let aerial = sample_aerial(view, uv, distance, av.up, av.r, atm);
+                inscatter = aerial.luminance;
+                transmittance = aerial.transmittance;
+            }
         }
     }
     let range = light_range(view);

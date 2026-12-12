@@ -1,0 +1,124 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/forest-sunbeams-and-fern-understory.png", "width": 1800, "height": 1145},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g5",
+  "regions": [
+    {
+      "id": "deep_shadow_foreground_left",
+      "label": "deep_shadow_understory",
+      "question": "What colour direction and luminance distribution does the deep foreground understory shade carry?",
+      "polygon": [[0, 900], [300, 850], [620, 970], [800, 1144], [0, 1144]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 1,
+      "attributes": {"roles": ["deep_shadow"], "surface": "dense_fern_understory", "shade_type": "deep_occluded"}
+    },
+    {
+      "id": "deep_shadow_background_slope",
+      "label": "deep_shadow_background_slope",
+      "question": "How dark and coloured is the occluded background slope behind the ferns?",
+      "polygon": [[1350, 450], [1800, 430], [1800, 650], [1420, 670]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 4,
+      "attributes": {"roles": ["deep_shadow"], "surface": "shaded_slope_and_understory", "shade_type": "deep_occluded"}
+    },
+    {
+      "id": "mid_shadow_fern_right",
+      "label": "open_shade_fern",
+      "question": "What colour direction does open shade on the right-hand ferns carry compared with deep shade?",
+      "polygon": [[1200, 850], [1550, 800], [1700, 940], [1600, 1120], [1180, 1120]],
+      "exclusions": [],
+      "confidence": 0.69,
+      "depth_order": 1,
+      "attributes": {"roles": ["mid_shadow", "shaded_foliage"], "surface": "fern_fronds", "shade_type": "open_shade"}
+    },
+    {
+      "id": "mid_shadow_understory_left",
+      "label": "open_shade_understory",
+      "question": "How luminous and green-biased is open shade in the left understory?",
+      "polygon": [[0, 650], [400, 600], [700, 750], [600, 950], [0, 1000]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 2,
+      "attributes": {"roles": ["mid_shadow"], "surface": "mixed_understory_foliage", "shade_type": "open_shade"}
+    },
+    {
+      "id": "highlight_sun_core",
+      "label": "sun_core_through_canopy",
+      "question": "How clipped is the visible sun core where it burns through the canopy?",
+      "polygon": [[970, 320], [990, 330], [1000, 350], [990, 370], [970, 380], [950, 370], [940, 350], [950, 330]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 5,
+      "attributes": {"roles": ["highlight"], "surface": "sun_and_canopy_aperture", "lighting": "direct_source"}
+    },
+    {
+      "id": "highlight_sunbeam_shaft",
+      "label": "sunbeam_shaft",
+      "question": "What percentile structure and clipping fraction does a visible sunbeam shaft carry?",
+      "polygon": [[940, 340], [990, 360], [900, 560], [840, 540]],
+      "exclusions": [],
+      "confidence": 0.52,
+      "depth_order": 4,
+      "attributes": {"roles": ["highlight"], "surface": "illuminated_atmosphere", "lighting": "sunbeam"}
+    },
+    {
+      "id": "highlight_sunlit_fern_right",
+      "label": "sunlit_fern_fronds",
+      "question": "How bright and compressed are the sunlit right-hand fern fronds?",
+      "polygon": [[1070, 590], [1200, 520], [1370, 570], [1440, 700], [1340, 800], [1120, 770]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 1,
+      "attributes": {"roles": ["lit_region", "highlight", "backlit_foliage"], "surface": "fern_fronds", "lighting": "sunlit_translucent"}
+    },
+    {
+      "id": "highlight_sunlit_leaves_left",
+      "label": "sunlit_broadleaf_understory",
+      "question": "What luminance distribution do the sunlit leaves in the left understory show?",
+      "polygon": [[0, 480], [180, 430], [430, 480], [520, 620], [380, 720], [80, 700], [0, 620]],
+      "exclusions": [],
+      "confidence": 0.75,
+      "depth_order": 2,
+      "attributes": {"roles": ["lit_region", "highlight"], "surface": "broadleaf_understory", "lighting": "sunlit"}
+    },
+    {
+      "id": "detail_understory_right",
+      "label": "dense_fern_silhouettes",
+      "question": "How much octave-band fine silhouette energy does the dense right understory carry?",
+      "polygon": [[850, 600], [1800, 520], [1800, 1144], [850, 1144]],
+      "exclusions": [],
+      "confidence": 0.84,
+      "depth_order": 1,
+      "attributes": {"roles": ["detail_region"], "surface": "fern_and_understory_silhouettes"}
+    },
+    {
+      "id": "detail_understory_left",
+      "label": "dense_understory_silhouettes",
+      "question": "How much fine-scale structure does the left forest interior carry?",
+      "polygon": [[0, 450], [800, 450], [850, 1144], [0, 1144]],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 1,
+      "attributes": {"roles": ["detail_region"], "surface": "mixed_understory_silhouettes"}
+    },
+    {
+      "id": "smooth_sky_gap_control",
+      "label": "sky_gap_control",
+      "question": "How much less fine-scale energy does a smooth sky gap carry than dense understory?",
+      "polygon": [[620, 90], [680, 90], [670, 250], [610, 250]],
+      "exclusions": [],
+      "confidence": 0.48,
+      "depth_order": 6,
+      "attributes": {"roles": ["smooth_control"], "surface": "sky_seen_through_canopy", "limitation": "thin branches cross parts of the gap"}
+    }
+  ]
+}

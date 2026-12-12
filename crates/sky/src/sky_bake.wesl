@@ -24,8 +24,8 @@ import lighting::lights::{
     multiscattering_luts, transmittance_luts,
 };
 import sky::map::{
-    AERIAL_HORIZON_BOOST, AERIAL_HORIZON_WIDTH, aerial_distance, aerial_path_max, aerial_range,
-    encode_sky_light, horizon_screen_y, lut_direction, lut_zenith_azimuth, unwarp_volume_y,
+    aerial_distance_path, aerial_path_max, aerial_path_start, aerial_range,
+    encode_sky_light, lut_direction, lut_zenith_azimuth, un
 };
 
 struct BakeParams {
@@ -135,11 +135,7 @@ fn aerial(@builtin(global_invocation_id) id: vec3u) {
     }
     let atm = atmospheres.params[av.atmosphere];
     let texel_uv = (vec2f(id.xy) + 0.5) / vec2f(size);
-    let horizon = horizon_screen_y(view, av.r, av.up, atm.bottom_radius);
-    let uv = vec2f(
-        texel_uv.x,
-        unwarp_volume_y(texel_uv.y, horizon, AERIAL_HORIZON_WIDTH, AERIAL_HORIZON_BOOST),
-    );
+    let uv = texel_uv;
     let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let dir = pixel_direction(view, ndc);
     let range = aerial_range(av.r, atm.bottom_radius, atm.top_radius);
@@ -160,9 +156,10 @@ fn aerial(@builtin(global_invocation_id) id: vec3u) {
     let ground_end = select(1e30, whole.end, ray_intersects_ground(atm, av.r, mu));
     var ray_range = range;
     ray_range.max_distance = aerial_path_max(atm, av.r, mu, range.max_distance);
+    let path_start = aerial_path_start(atm, av.r, mu);
     var previous = 0.0;
     for (var slice = 1u; slice < slices; slice += 1u) {
-        let slice_end = aerial_distance(slice, slices, ray_range);
+        let slice_end = aerial_distance_path(slice, slices, ray_range, path_start);
         let end = min(slice_end, ground_end);
         let length = end - previous;
         if length > 0.0 {

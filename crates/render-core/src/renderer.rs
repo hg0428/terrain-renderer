@@ -491,13 +491,18 @@ impl Renderer {
         report.culled = stats.culled;
         report.submissions = stats.submissions;
         if let Some(sub) = submission {
-            self.frame_submissions.push_back((self.frame, sub.number));
+            // In profiling mode the last submission times just one pass.
+            if !self.graph.desc().profiling {
+                self.frame_submissions.push_back((self.frame, sub.number));
+            }
             if self.frame_submissions.len() > 16 {
                 self.frame_submissions.pop_front();
             }
             self.in_flight.push_back(sub);
         }
-        report.gpu = self.frame_submissions.iter().rev().find_map(|&(f, n)| self.device.submission_time(n).map(|t| (f, t.gpu_ms)));
+        if !self.graph.desc().profiling {
+            report.gpu = self.frame_submissions.iter().rev().find_map(|&(f, n)| self.device.submission_time(n).map(|t| (f, t.gpu_ms)));
+        }
 
         // History: what this frame drew becomes the previous frame.
         for (i, v) in frame.views.iter().enumerate() {

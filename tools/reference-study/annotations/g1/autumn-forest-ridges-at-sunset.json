@@ -1,0 +1,73 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/autumn-forest-ridges-at-sunset.png", "width": 612, "height": 408},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g1",
+  "regions": [
+    {
+      "id": "sky_visible_cloudscape",
+      "label": "sky",
+      "question": "How does the visible sunset sky and cloud layer change in luminance and colour from top to horizon?",
+      "polygon": [[0, 0], [612, 0], [612, 145], [560, 143], [510, 140], [460, 143], [410, 140], [350, 137], [300, 130], [250, 122], [200, 110], [150, 102], [100, 86], [50, 78], [0, 88]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "attributes": {"cloud_cover": "heavy but thin in places", "contamination": "no large cloud-free sky region exists; the measurement is of the visible sky/cloud layer"}
+    },
+    {
+      "id": "ridge_depth1_foreground_trees",
+      "label": "ridge_line",
+      "question": "How bright and colour saturated is the nearest foreground tree-covered ridge?",
+      "polygon": [[0, 315], [120, 315], [250, 350], [380, 330], [500, 285], [612, 285], [612, 408], [0, 408]],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 1,
+      "attributes": {"surface": "autumn tree canopy", "lighting": "warm grazing sunlight with deep shade", "selection": "conservative lower foreground canopy"}
+    },
+    {
+      "id": "ridge_depth2_near_mountainside",
+      "label": "ridge_line",
+      "question": "What luminance and colour does the large near forested mountainside present?",
+      "polygon": [[0, 110], [60, 85], [120, 95], [190, 125], [270, 155], [340, 190], [300, 240], [160, 235], [0, 210]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 2,
+      "attributes": {"surface": "dense forested mountainside with autumn colour", "lighting": "low sun on upper slopes", "selection": "large left-hand slope"}
+    },
+    {
+      "id": "ridge_depth3_central_diagonal",
+      "label": "ridge_line",
+      "question": "How much contrast remains in the central diagonal forested ridge behind the near mountainside?",
+      "polygon": [[240, 190], [360, 200], [520, 225], [612, 215], [612, 270], [450, 280], [300, 245], [220, 215]],
+      "exclusions": [],
+      "confidence": 0.47,
+      "depth_order": 3,
+      "attributes": {"surface": "forested ridge", "lighting": "partly rimmed by sunset", "selection": "central diagonal band; exact lateral separation is ambiguous"}
+    },
+    {
+      "id": "ridge_depth4_rear_dark",
+      "label": "ridge_line",
+      "question": "How dark and compressed is the rear dark ridge beneath the sunset sky?",
+      "polygon": [[340, 158], [450, 155], [550, 165], [612, 158], [612, 182], [500, 188], [400, 178], [340, 168]],
+      "exclusions": [],
+      "confidence": 0.48,
+      "depth_order": 4,
+      "attributes": {"surface": "distant forested ridge", "lighting": "mostly shadowed silhouette", "selection": "right-centre rear ridge mass"}
+    },
+    {
+      "id": "ridge_depth5_far_haze",
+      "label": "ridge_line",
+      "question": "How pale and low contrast is the farthest faint ridge layer in the sunset haze?",
+      "polygon": [[430, 146], [500, 144], [570, 148], [570, 152], [500, 151], [430, 151]],
+      "exclusions": [],
+      "confidence": 0.3,
+      "depth_order": 5,
+      "attributes": {"surface": "faint far ridge layer mixed with horizon haze", "lighting": "strongly veiled", "selection": "thin horizontal strip where the farthest layer is visible; some sky/haze mixing is unavoidable"}
+    }
+  ]
+}

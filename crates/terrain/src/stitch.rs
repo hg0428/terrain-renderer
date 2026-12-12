@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-
+use foldhash::{HashSet, HashSetExt};
 use lod::{Draw, Edge, TileKey};
 
 use crate::Layout;
@@ -116,7 +115,11 @@ impl BalancedCut {
 
         loop {
             self.replacements.clear();
+            // The last balance pass already has the exact neighbours needed for
+            // stitching. Discard tentative masks only when the cut actually changes.
+            self.output.clear();
             for &tile in &self.tiles {
+                let mut stitches = EdgeMask::default();
                 for edge in Edge::ALL {
                     let adjacent = tile.neighbor(edge).0;
                     let Some(neighbor) = covering(&self.tiles, adjacent) else {
@@ -127,6 +130,7 @@ impl BalancedCut {
                     }
                     let difference = tile.level() - neighbor.level();
                     if difference <= self.max_difference {
+                        stitches = stitches.with_difference(edge, difference);
                         continue;
                     }
                     let wanted = neighbor.level() + self.max_difference;
@@ -136,6 +140,7 @@ impl BalancedCut {
                         .expect("shifting a valid tile preserves its ancestor address");
                     self.replacements.insert(parent);
                 }
+                self.output.push(StitchedTile { key: tile, stitches });
             }
             if self.replacements.is_empty() {
                 break;
@@ -151,24 +156,6 @@ impl BalancedCut {
                 }));
         }
 
-        self.output.clear();
-        self.output.extend(self.tiles.iter().map(|&tile| {
-            let mut stitches = EdgeMask::default();
-            for edge in Edge::ALL {
-                let adjacent = tile.neighbor(edge).0;
-                if let Some(neighbor) = covering(&self.tiles, adjacent)
-                    && neighbor.level() < tile.level()
-                {
-                    let difference = tile.level() - neighbor.level();
-                    debug_assert!(difference <= self.max_difference);
-                    stitches = stitches.with_difference(edge, difference);
-                }
-            }
-            StitchedTile {
-                key: tile,
-                stitches,
-            }
-        }));
         self.output.sort_unstable_by_key(|tile| tile.key);
         &self.output
     }
@@ -193,6 +180,12 @@ fn covering(tiles: &HashSet<TileKey>, mut key: TileKey) -> Option<TileKey> {
 /// no exact representation in this patch's static vertex grid and must be prevented by
 /// [`BalancedCut::for_layout`].
 pub fn patch_indices(layout: Layout, stitches: EdgeMask) -> Vec<u32> {
+    let mut indices = Vec::with_capacity((layout.quads() * layout.quads() * 6) as usize);
+    emit_triangles(layout, stitches, |triangle| indices.extend_from_slice(&triangle));
+    indices
+}
+
+pub(crate) fn emit_triangles(layout: Layout, stitches: EdgeMask, mut emit: impl FnMut([u32; 3])) {
     let quads = layout.quads();
     let max_difference = quads.trailing_zeros() as u8;
     for edge in Edge::ALL {
@@ -215,7 +208,6 @@ pub fn patch_indices(layout: Layout, stitches: EdgeMask) -> Vec<u32> {
         }
         y * (quads + 1) + x
     };
-    let mut indices = Vec::with_capacity((quads * quads * 6) as usize);
     for y in 0..quads {
         for x in 0..quads {
             let a = index(x, y);
@@ -224,10 +216,9 @@ pub fn patch_indices(layout: Layout, stitches: EdgeMask) -> Vec<u32> {
             let d = index(x + 1, y + 1);
             for [a, b, c] in [[a, b, d], [a, d, c]] {
                 if a != b && b != c && a != c {
-                    indices.extend_from_slice(&[a, b, c]);
+                    emit([a, b, c]);
                 }
             }
         }
     }
-    indices
 }

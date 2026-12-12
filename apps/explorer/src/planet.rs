@@ -131,11 +131,12 @@ pub struct PlanetScene {
     pub host: HostServices,
     pub view: TerrainView,
     pub diagnostic_levels: bool,
+    pub settings: terrain::TerrainSettings,
     basis: DQuat,
 }
 
 impl PlanetScene {
-    pub fn load(path: PathBuf, view: TerrainView, diagnostic_levels: bool) -> Result<Self, String> {
+    pub fn load(path: PathBuf, view: TerrainView, diagnostic_levels: bool, mesh_mib: Option<u32>) -> Result<Self, String> {
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -156,7 +157,12 @@ impl PlanetScene {
         let radial = DVec3::new(clat * clon, clat * slon, slat);
         let east = DVec3::new(-slon, clon, 0.0);
         let basis = DQuat::from_mat3(&DMat3::from_cols(east, radial, east.cross(radial)));
+        let mut settings = terrain::TerrainSettings::default();
+        if let Some(mib) = mesh_mib {
+            settings.mesh_bytes = u64::from(mib) << 20;
+        }
         Ok(Self {
+            settings,
             name,
             source_path,
             asset,

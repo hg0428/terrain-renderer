@@ -1,0 +1,166 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/alpine-waterfall-and-wildflower-stream.png", "width": 2121, "height": 1414},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable", "long exposure: moving water is temporally integrated, so whitewater luminance and texture are time-averaged, not instantaneous"]
+  },
+  "annotator": "g4",
+  "regions": [
+    {
+      "id": "waterfall_column",
+      "label": "waterfall_whitewater",
+      "question": "Is the waterfall column uniformly luminous down its drop or structured?",
+      "polygon": [[296, 118], [336, 121], [367, 205], [348, 228], [300, 212]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 3,
+      "attributes": {"surface": "falling whitewater, long-exposure", "lighting": "diffuse skylight, valley in shade", "note": "fan-shaped main drop of the upper fall"}
+    },
+    {
+      "id": "waterfall_cascade_lower",
+      "label": "waterfall_whitewater",
+      "question": "How does the stepped cascade below the main fall compare in luminance with the column?",
+      "polygon": [[330, 245], [395, 248], [470, 300], [445, 328], [350, 300]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 3,
+      "attributes": {"surface": "cascading whitewater over rock steps", "note": "rock steps and water interleave; purity moderate"}
+    },
+    {
+      "id": "waterfall_impact_spray",
+      "label": "spray_and_foam",
+      "question": "How luminous is the impact zone where the fall column strikes the step?",
+      "polygon": [[298, 212], [368, 205], [385, 252], [310, 262]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 3,
+      "attributes": {"surface": "splash, foam and possibly airborne spray, long-exposure integrated", "note": "airborne spray cannot be separated from foamy water in this exposure"}
+    },
+    {
+      "id": "cascade_stream_head",
+      "label": "waterfall_whitewater",
+      "question": "How bright is the small cascade that feeds the stream in the midground?",
+      "polygon": [[715, 335], [835, 328], [845, 378], [718, 385]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 4,
+      "attributes": {"surface": "whitewater pouring over dark rocks", "note": "dark rock steps interleave with the white water"}
+    },
+    {
+      "id": "foam_cascade_impact",
+      "label": "foam_whitewater",
+      "question": "How bright and how fine-scaled is the foam where the ledge cascade lands in the pool?",
+      "polygon": [[1185, 745], [1330, 738], [1355, 800], [1205, 818]],
+      "exclusions": [],
+      "confidence": 0.7,
+      "depth_order": 1,
+      "attributes": {"surface": "aerated whitewater, long-exposure", "lighting": "diffuse skylight"}
+    },
+    {
+      "id": "foam_rapids_upper",
+      "label": "foam_whitewater",
+      "question": "How bright is the whitewater foam streaking through the upper rapids?",
+      "polygon": [[512, 485], [590, 482], [595, 538], [516, 545]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 1,
+      "attributes": {"surface": "streaky whitewater over submerged stones", "note": "small dark stone tops interleave; foam purity moderate"}
+    },
+    {
+      "id": "rapids_water_body",
+      "label": "water_stream_body",
+      "question": "What fraction of the rapids water surface is foam-covered versus dark glassy?",
+      "polygon": [[478, 462], [600, 468], [750, 488], [950, 505], [1065, 558], [1122, 638], [1105, 712], [900, 668], [700, 632], [562, 597], [478, 568]],
+      "exclusions": [
+        {"polygon": [[580, 505], [840, 500], [860, 605], [590, 612]], "reason": "midstream boulder cluster breaking the surface"}
+      ],
+      "confidence": 0.5,
+      "depth_order": 1,
+      "attributes": {"surface": "stream water surface including foam streaks and glassy patches", "note": "banks traced approximately; verify on overlay"}
+    },
+    {
+      "id": "midstream_boulders",
+      "label": "rock_wet",
+      "question": "How dark are the wet midstream boulders against the surrounding foam?",
+      "polygon": [[700, 512], [842, 505], [864, 592], [712, 600]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 1,
+      "attributes": {"surface": "wet dark boulders", "note": "foam threads in the gaps are included, diluting darkness"}
+    },
+    {
+      "id": "stream_glassy_inflow",
+      "label": "water_glassy",
+      "question": "How dark is the smooth glassy water entering the rapids at the bend?",
+      "polygon": [[485, 458], [618, 455], [628, 492], [488, 496]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 1,
+      "attributes": {"surface": "smooth flowing water, long streaks", "flow_direction_deg": 15}
+    },
+    {
+      "id": "pool_dark_glassy",
+      "label": "water_glassy",
+      "question": "How dark and how smooth is the deep glassy pool downstream of the ledge cascade?",
+      "polygon": [[1465, 725], [1695, 708], [1755, 845], [1495, 875]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 1,
+      "attributes": {"surface": "deep slow water, semi-transparent over bed", "flow_direction_deg": 8}
+    },
+    {
+      "id": "stream_tail_outflow",
+      "label": "water_glassy",
+      "question": "How does the outflow tail of the stream look as it exits the frame right?",
+      "polygon": [[1780, 800], [2105, 792], [2110, 862], [1780, 848]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 1,
+      "attributes": {"surface": "slow water with faint elongated streaks", "flow_direction_deg": 5}
+    },
+    {
+      "id": "rapids_flow_patch",
+      "label": "water_streaked",
+      "question": "Is the long-exposure streak texture stronger along the flow direction than across it?",
+      "polygon": [[845, 580], [1045, 572], [1052, 638], [850, 648]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 1,
+      "attributes": {"surface": "streaked moving water", "flow_direction_deg": 20, "note": "flow direction estimated visually from streak alignment; degrees clockwise from image +x axis"}
+    },
+    {
+      "id": "cliff_rock_falls",
+      "label": "rock_cliff",
+      "question": "How dark is the cliff rock face immediately beside the white waterfall?",
+      "polygon": [[380, 105], [475, 100], [480, 220], [385, 200]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 3,
+      "attributes": {"surface": "cracked grey rock face with grass patches", "note": "grass ledges interleave; purity moderate"}
+    },
+    {
+      "id": "grass_meadow_slope",
+      "label": "grass_alpine",
+      "question": "How luminous is the alpine grass slope beside the falls?",
+      "polygon": [[555, 105], [695, 100], [710, 270], [560, 280]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 3,
+      "attributes": {"surface": "alpine turf", "lighting": "diffuse skylight"}
+    },
+    {
+      "id": "flowers_foreground",
+      "label": "flowers_in_grass",
+      "question": "How do the yellow marsh marigolds separate in colour and luminance from their grass?",
+      "polygon": [[1560, 1000], [2095, 990], [2105, 1250], [1570, 1260]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 1,
+      "attributes": {"surface": "marsh marigold clumps in grass and moss"}
+    }
+  ]
+}

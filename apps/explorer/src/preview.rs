@@ -732,7 +732,7 @@ impl PreviewRenderer {
         let mut terrain = terrain::PlanetTerrain::new(
             space,
             scene.asset.clone(),
-            terrain::TerrainSettings::default(),
+            scene.settings,
         );
         terrain.diagnostic_levels = scene.diagnostic_levels;
         let terrain = core.add_feature(terrain)?;
@@ -784,6 +784,10 @@ impl PreviewRenderer {
             window_view,
             capture_view,
         })
+    }
+
+    pub fn gpu_time(&self, frame: u64) -> Option<f64> {
+        self.core.gpu_time(frame)
     }
 
     pub fn set_profiling(&mut self, on: bool) {

@@ -83,8 +83,8 @@ impl From<HiZPyramid> for CullPyramid {
 
 /// The pyramids for two-phase occlusion. `CullView::hiz` values of the frame's camera views are
 /// dense indices into `pyramids` and also select the visibility-bit rows. Every camera view must
-/// participate when this input is supplied; shadow views always have `hiz == -1` and never
-/// occlude.
+/// participate when this input is supplied, with a distinct pyramid texture per view; shadow
+/// views always have `hiz == -1` and never occlude.
 #[derive(Clone, Copy, Debug)]
 pub struct CullOcclusion<'a> {
     /// One pyramid per occlusion-enabled camera view.
@@ -426,6 +426,15 @@ impl Culler {
             }
             self.occlusion_seen[hiz as usize] = true;
             let pyramid = occlusion.pyramids[hiz as usize];
+            if self
+                .occlusion_views
+                .iter()
+                .any(|(_, _, texture)| *texture == pyramid.texture)
+            {
+                return Err(
+                    "cull: one occlusion pyramid texture is used by two camera views".into(),
+                );
+            }
             self.occlusion_views.push((hiz, vi as u32, pyramid.texture));
         }
         let used = self.occlusion_seen.iter().filter(|used| **used).count();

@@ -333,6 +333,41 @@ fn randomized_odd_pyramid_matches_bit_for_bit() {
 }
 
 #[test]
+fn mismatched_depth_size_is_rejected_when_recording() {
+    let device = Device::new(&DeviceDesc {
+        label: "cull hiz mismatch test".into(),
+        ..Default::default()
+    })
+    .expect("a GPU");
+    let depth = depth_texture(&device, 32, 32, &vec![0.5; 32 * 32]);
+    let mut shaders = ShaderLibrary::new();
+    let mut hiz = HiZ::new(&device, &mut shaders).unwrap();
+    let mut graph = Graph::new(&device, GraphDesc::default());
+    let mut fg = graph.begin();
+    let depth_res = fg.import_texture(&depth, Import::READ);
+    let pyramid = HiZ::pyramid(&mut fg, 0, 64, 64).unwrap();
+    hiz.declare_build(&mut fg, |p| PassOwner(0, p), depth_res, &pyramid)
+        .unwrap();
+    let copies = Copies {
+        pyramid,
+        buffers: Vec::new(),
+        physical: Vec::new(),
+    };
+    let err = fg
+        .execute(&Runner {
+            hiz: &hiz,
+            copies: &copies,
+        })
+        .err()
+        .expect("a depth/pyramid size mismatch must fail recording");
+    assert!(
+        err.to_string()
+            .contains("depth input is 32×32 but pyramid mip 0 is 64×64"),
+        "{err}"
+    );
+}
+
+#[test]
 fn persistent_pyramid_validity_tracks_writes_and_resize() {
     let device = Device::new(&DeviceDesc {
         label: "cull hiz persistent test".into(),

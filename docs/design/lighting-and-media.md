@@ -1,6 +1,6 @@
 # Sketch: lighting and media
 
-**This is a sketch. None of it is built.** It restores the numbers, rejected alternatives and kill criteria from deleted proposals so the slices do not rediscover them. [plan.md §5](../plan.md#5-slices) builds it: G2 in slice 1; G3 in slices 2, 3 and 5; G4 in slices 2 and 3; G1 in slice 6 (bake-off before it); the ozone check has no slice in the plan (register G15). Every number is a starting estimate from research (the old proposals, written 2026-12-11 from papers and talks). None was measured on this machine. Where [plan.md §8](../plan.md#8-starting-frame-budget) gives a different budget it wins, and the old number is in brackets.
+**This is a sketch. The larger lighting/media systems below are not built.** The spherically symmetric clear atmosphere, sky tables, aerial perspective and atmosphere ambient SH described in [crates/sky/README.md](../../crates/sky/README.md) are built; this page is about GI, horizon visibility, volumetrics and clouds. It restores the numbers, rejected alternatives and kill criteria from deleted proposals so the slices do not rediscover them. [plan.md §5](../plan.md#5-slices) builds it: G2 in slice 1; G3 in slices 2, 3 and 5; G4 in slices 2 and 3; G1 in slice 6 (bake-off before it); the ozone check has no slice in the plan (register G15). Every number is a starting estimate from research (the old proposals, written 2026-12-11 from papers and talks). None was measured on this machine. Where [plan.md §8](../plan.md#8-starting-frame-budget) gives a different budget it wins, and the old number is in brackets.
 
 ## G1 Global illumination
 
@@ -117,9 +117,9 @@ Gate: one regression image of twilight sky colour at sun elevations from -2 to +
 | Old text | Now |
 |---|---|
 | All probes updated in one frame in deterministic mode | Lifted. Amortised probes with history are the default candidate |
-| Froxel and cloud history off in the golden image | Lifted. Temporal accumulation is the default candidate. A fixed-seed, history-reset mode (plan 4.3) gives repeatable stills |
+| Froxel and cloud history off in the golden image | Lifted. Temporal accumulation is the default candidate. A fixed-seed, history-reset mode (plan 4.4) gives repeatable stills |
 | Quarter-resolution spatial cloud march | Dropped as a default. Kept as a cheap fallback |
-| No hardware ray tracing, since wgpu ray query was experimental with open Metal bugs | Ray query may serve through the one tracing interface (plan 4.4), pending the ray-query lab result. Probes use whichever backend the interface offers |
+| No hardware ray tracing, since wgpu ray query was experimental with open Metal bugs | Ray query may serve through the one tracing interface (plan 4.5), pending the ray-query lab result. Probes use whichever backend the interface offers |
 | Per-tier numbers (low, mid, high grids and budgets; low-tier horizon only; low-iGPU proxy gates) | High-tier number kept, lower numbers noted as fallbacks. No low tier is chosen |
 | Bit-exact repeats, 20 of 20 gates, mutation checks, float-atomic rejection as a stand-alone reason | Gone. Gates are pictures and measured numbers in the explorer |
 | Old budgets: horizon 0.3 ms, volumetrics 3.5 ms | Plan §8 wins: 0.5 ms heightfield tracing, 2.5 ms volumetrics. GI 3.0 and clouds 2.5 agree |

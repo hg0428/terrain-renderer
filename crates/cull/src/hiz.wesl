@@ -1,4 +1,4 @@
-// The Hi-Z depth pyramid builder (decision 0012 §5). Depth is reversed-Z: 1 is near, 0 is
+// The Hi-Z depth pyramid builder. Depth is reversed-Z: 1 is near, 0 is
 // far. Every mip texel is the MIN of the finer texels it covers, so it holds the farthest
 // occluder depth of its footprint. An item may be culled only when even its nearest possible
 // depth is farther (smaller) than that minimum; a missing input texel would leave a mip too

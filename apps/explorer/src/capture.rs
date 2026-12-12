@@ -4,6 +4,8 @@
 //! provenance, and deterministic headless replay capture so `main.rs` can focus
 //! on application and window orchestration.
 
+mod replay;
+
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,6 +30,7 @@ pub(crate) enum CaptureMode {
     Fixed,
     Interactive,
     TerrainFlight,
+    TerrainReplay,
 }
 
 impl CaptureMode {
@@ -35,6 +38,7 @@ impl CaptureMode {
         match self {
             Self::Fixed => "fixed",
             Self::Interactive => "interactive",
+            Self::TerrainReplay => "terrain_replay",
             Self::TerrainFlight => "terrain_flight",
         }
     }
@@ -49,6 +53,7 @@ struct TerrainReportMetadata {
     cost_draws: u64,
     cost_triangles: u64,
     selected_error_pixels: f64,
+    declined_splits: usize,
     drawn_error_pixels: f64,
     balance_coarsened: usize,
     balance_loss_levels: u8,
@@ -59,9 +64,14 @@ struct TerrainReportMetadata {
     staged_meshes: usize,
     reads: usize,
     failures: usize,
+    completed_reads: usize,
+    max_read_frames: Option<u64>,
+    page_evictions: usize,
+    mesh_evictions: usize,
     ready_pages: usize,
     pending_pages: usize,
     failed_pages: usize,
+    boundary_upload_bytes: u64,
     upload_bytes: u64,
     refining: bool,
     mesh_bytes: u64,
@@ -79,6 +89,7 @@ impl From<terrain::TerrainReport> for TerrainReportMetadata {
             cost_draws: report.cost_draws,
             cost_triangles: report.cost_triangles,
             selected_error_pixels: report.selected_error_pixels,
+            declined_splits: report.declined_splits,
             drawn_error_pixels: report.drawn_error_pixels,
             balance_coarsened: report.balance_coarsened,
             balance_loss_levels: report.balance_loss_levels,
@@ -89,9 +100,14 @@ impl From<terrain::TerrainReport> for TerrainReportMetadata {
             staged_meshes: report.staged_meshes,
             reads: report.reads,
             failures: report.failures,
+            completed_reads: report.completed_reads,
+            max_read_frames: report.max_read_frames,
+            page_evictions: report.page_evictions,
+            mesh_evictions: report.mesh_evictions,
             ready_pages: report.ready_pages,
             pending_pages: report.pending_pages,
             failed_pages: report.failed_pages,
+            boundary_upload_bytes: report.boundary_upload_bytes,
             upload_bytes: report.upload_bytes,
             refining: report.refining,
             mesh_bytes: report.mesh_bytes,
@@ -198,8 +214,14 @@ fn assess_terrain(
                     .into(),
         });
     }
-    // Explorer currently constructs terrain with TerrainSettings::default(). The same coupling is
-    // explicit in the recorded settings provenance.
+    if report.declined_splits > 0 {
+        issues.push(TerrainIssue {
+            severity: "warning",
+            code: "mesh_capacity",
+            detail: format!("{} splits declined to preserve complete terrain coverage", report.declined_splits),
+        });
+    }
+    // Only the mesh byte budget is adjustable in Explorer.
     let settings = terrain::TerrainSettings::default();
     let draw_budget_hit = report.cost_draws >= settings.selection.draw.draws;
     let triangle_budget_hit = report.cost_triangles >= settings.selection.draw.triangles;
@@ -436,6 +458,7 @@ struct TimingMetadata {
     cpu: CpuTimingMetadata,
     gpu: Option<GpuTimingMetadata>,
     final_frame: FrameReportMetadata,
+    evidence: replay::Evidence,
 }
 
 impl TimingMetadata {
@@ -489,6 +512,7 @@ impl TimingMetadata {
             },
             gpu,
             final_frame: final_frame.into(),
+            evidence: replay::Evidence::default(),
         })
     }
 }
@@ -1067,12 +1091,9 @@ fn fixture_metadata(scene: &Scene, frame: Frame) -> Result<FixtureCaptureMetadat
     })
 }
 
-fn terrain_settings_metadata() -> Result<TerrainSettingsMetadata, String> {
-    // PreviewRenderer::for_planet passes TerrainSettings::default() to PlanetTerrain. Read that
-    // value rather than copying its numbers, while making the coupling explicit in provenance.
-    let settings = terrain::TerrainSettings::default();
+fn terrain_settings_metadata(settings: terrain::TerrainSettings) -> Result<TerrainSettingsMetadata, String> {
     Ok(TerrainSettingsMetadata {
-        source: "terrain::TerrainSettings::default() used by PreviewRenderer::for_planet",
+        source: "PlanetScene settings used by PreviewRenderer::for_planet",
         quality_target_error_pixels: finite_f64(
             settings.quality.target_pixels,
             "terrain quality target error",
@@ -1196,6 +1217,7 @@ struct RenderedCapture {
     cpu_times: Vec<CpuTimes>,
     gpu_samples: Vec<(u64, f64)>,
     terrain_report: Option<terrain::TerrainReport>,
+    evidence: replay::Evidence,
 }
 
 fn build_capture_metadata(
@@ -1277,7 +1299,7 @@ fn build_capture_metadata(
                     )?,
                 },
                 view: planet.view,
-                settings: terrain_settings_metadata()?,
+                settings: terrain_settings_metadata(planet.settings)?,
                 atmosphere: atmosphere_metadata(planet.atmosphere_medium())?,
                 lighting: terrain_lighting_metadata(planet, request.frame)?,
                 report: report.into(),
@@ -1286,11 +1308,12 @@ fn build_capture_metadata(
             })
         }
     };
-    let timing = TimingMetadata::new(
+    let mut timing = TimingMetadata::new(
         &rendered.cpu_times,
         &rendered.gpu_samples,
         rendered.final_frame_report,
     )?;
+    timing.evidence = rendered.evidence.clone();
     let time_policy = if request.terrain_run.is_some() {
         "fixed 1/60 s terrain replay steps"
     } else if matches!(request.mode, CaptureMode::Interactive) {
@@ -1397,6 +1420,7 @@ fn render_offscreen_capture(
     size: (u32, u32),
     time: SimTime,
     frame: Frame,
+    profile: bool,
 ) -> Result<RenderedCapture, String> {
     let target = device
         .create_texture(&TextureDesc::d2(
@@ -1414,12 +1438,21 @@ fn render_offscreen_capture(
     let pixels = device
         .read_texture_rgba8(&target)
         .map_err(|err| err.to_string())?;
+    let terrain_report = renderer.terrain_report();
+    device.wait_idle().map_err(|e| e.to_string())?;
+    let gpu_samples = renderer.gpu_time(final_frame_report.frame)
+        .map(|ms| (final_frame_report.frame, ms)).into_iter().collect();
+    let mut evidence = replay::Evidence::default();
+    if profile && device.timer_status().submissions {
+        evidence.diagnostic_passes = replay::profile(renderer, device, &target, frame, time, 1)?;
+    }
     Ok(RenderedCapture {
         pixels,
         final_frame_report,
         cpu_times: vec![final_frame_report.cpu],
-        gpu_samples: final_frame_report.gpu.into_iter().collect(),
-        terrain_report: renderer.terrain_report(),
+        gpu_samples,
+        terrain_report,
+        evidence,
     })
 }
 
@@ -1438,7 +1471,9 @@ pub(crate) fn capture_frame(
         mode,
         interactive_terrain_failure_events,
     } = context;
-    let rendered = render_offscreen_capture(device, renderer, size, time, frame)?;
+    let rendered = render_offscreen_capture(
+        device, renderer, size, time, frame, matches!(mode, CaptureMode::Fixed),
+    )?;
     let capture_failures = rendered.terrain_report.map_or(0, |report| report.failures);
     let mut interactive_terrain_failure_events = interactive_terrain_failure_events;
     if let Some(total) = interactive_terrain_failure_events.as_mut() {
@@ -1497,23 +1532,19 @@ pub(crate) fn terrain_capture(
         PreviewRenderer::for_planet(device, planet, &[CAPTURE_FORMAT], options.shadows)
             .map_err(|err| err.to_string())?;
     let (width, height) = options.size;
-    let target = device
-        .create_texture(&TextureDesc::d2(
-            "Explorer terrain replay",
-            width,
-            height,
-            CAPTURE_FORMAT,
-            TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
-            MemoryPool::TARGETS,
-        ))
-        .map_err(|err| err.to_string())?;
+    let desc = TextureDesc::d2(
+        "Explorer terrain replay", width, height, CAPTURE_FORMAT,
+        TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC, MemoryPool::TARGETS,
+    );
+    let mut recorder = replay::Recorder::default();
+    let timed = device.timer_status().submissions;
     let mut frame = planet.frame(options.shadows);
-    let frames = options.terrain_flight.unwrap_or(180);
-    let mut cpu_times = Vec::with_capacity(frames as usize);
-    let mut gpu_samples = Vec::with_capacity(frames as usize);
-    let mut last_timing = None;
-    let mut final_frame_report = None;
-    let mut final_frame_index = 0;
+    let settled = std::env::var("EXPLORER_SETTLED_FRAMES").ok()
+        .map(|v| v.parse::<u32>().map_err(|_| "Invalid EXPLORER_SETTLED_FRAMES"))
+        .transpose()?.unwrap_or(if options.pass_times { 120 } else { 0 });
+    let extra = if options.terrain_replay { replay::PATH_LEN } else { 0 };
+    let mut settled_frames = None;
+    let mut cpu_times = Vec::new();
     let mut peak_stitched = 0usize;
     let mut total_reads = 0usize;
     let mut failures = 0usize;
@@ -1523,7 +1554,7 @@ pub(crate) fn terrain_capture(
     let mut peak_awaiting_mesh_upload = 0usize;
     let mut peak_pending_pages = 0usize;
     let mut peak_drawn_error_pixels = 0.0f64;
-    let mut quiet_allocations = Vec::with_capacity(frames as usize);
+    let mut quiet_allocations = Vec::new();
     let mut observe_terrain = |terrain: terrain::TerrainReport, frame_allocations: u64| {
         peak_stitched = peak_stitched.max(terrain.stitched);
         total_reads = total_reads.saturating_add(terrain.reads);
@@ -1534,185 +1565,93 @@ pub(crate) fn terrain_capture(
         peak_awaiting_mesh_upload = peak_awaiting_mesh_upload.max(terrain.awaiting_mesh_upload);
         peak_pending_pages = peak_pending_pages.max(terrain.pending_pages);
         peak_drawn_error_pixels = peak_drawn_error_pixels.max(terrain.drawn_error_pixels);
-        if terrain.reads == 0 && terrain.upload_bytes == 0 {
+        if !terrain.refining && terrain.reads == 0 && terrain.completed_reads == 0
+            && terrain.failures == 0 && terrain.mesh_evictions == 0 && terrain.page_evictions == 0
+        {
             quiet_allocations.push(frame_allocations);
         }
     };
-    for i in 0..frames {
-        if options.terrain_flight.is_some() {
+    let mut warmup_end = None;
+    let mut i = 0u32;
+    let (target, final_frame_report, report) = loop {
+        let (phase, yaw) = if let Some(frames) = options.terrain_flight {
             let t = (f64::from(i) / (f64::from(frames.max(2) - 1) * 0.8)).min(1.0);
             let altitude = 12_000_000.0 * (planet.view.altitude_m / 12_000_000.0).powf(t);
             let pitch = -90.0 + (planet.view.pitch_degrees + 90.0) * t as f32;
             frame.camera = planet.camera(altitude, pitch);
-        }
-        let allocations_before = alloc::count();
-        let frame_report = renderer
-            .render(
-                Target::Texture(&target),
-                SimTime(f64::from(i) * TERRAIN_REPLAY_TIMESTEP_SECONDS),
-                frame,
-            )
-            .map_err(|err| err.to_string())?;
-        let frame_allocations = alloc::count() - allocations_before;
-        final_frame_index = i;
-        final_frame_report = Some(frame_report);
-        cpu_times.push(frame_report.cpu);
-        if let Some((source_frame, elapsed)) = frame_report.gpu
-            && last_timing != Some(source_frame)
-        {
-            last_timing = Some(source_frame);
-            gpu_samples.push((source_frame, elapsed));
-        }
-        let terrain = renderer
-            .terrain_report()
-            .ok_or("terrain observations missing")?;
-        observe_terrain(terrain, frame_allocations);
-        if options.terrain_flight.is_none() && !terrain.refining {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    // Settled-frame measurement: fixed camera, extra frames after streaming. `--pass-times`
-    // adds per-pass GPU times; EXPLORER_SETTLED_FRAMES alone only lengthens the settled phase.
-    let settled_override = std::env::var("EXPLORER_SETTLED_FRAMES")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok());
-    let settled_frames = (options.terrain_flight.is_none()
-        && (options.pass_times || settled_override.is_some()))
-    .then(|| settled_override.unwrap_or(120).max(1));
-    if let Some(settled) = settled_frames {
-        if options.pass_times {
-            renderer.set_profiling(true);
-        }
-        let mut times = Vec::new();
-        let mut records = Vec::new();
-        let mut prepares = Vec::new();
-        let mut totals = Vec::new();
-        let mut settled_gpu: Vec<(u64, f64)> = Vec::new();
-        let warmup_final_frame_index = final_frame_index;
-        for i in 0..settled {
-            // These measurement frames are real captures of the same target. Count them in the
-            // replay metadata so the saved pixels, final frame report, timestamp, and counters
-            // all describe the same frame rather than silently referring to pre-measurement state.
-            let frame_index = warmup_final_frame_index + 1 + i;
-            let allocations_before = alloc::count();
-            let report = renderer
-                .render(
-                    Target::Texture(&target),
-                    SimTime(f64::from(frame_index) * TERRAIN_REPLAY_TIMESTEP_SECONDS),
-                    frame,
-                )
-                .map_err(|err| err.to_string())?;
-            let frame_allocations = alloc::count() - allocations_before;
-            final_frame_index = frame_index;
-            final_frame_report = Some(report);
-            cpu_times.push(report.cpu);
-            if let Some((source_frame, elapsed)) = report.gpu
-                && last_timing != Some(source_frame)
-            {
-                last_timing = Some(source_frame);
-                gpu_samples.push((source_frame, elapsed));
-            }
-            let terrain = renderer
-                .terrain_report()
-                .ok_or("terrain observations missing")?;
-            observe_terrain(terrain, frame_allocations);
-            if i >= 10 {
-                records.push(report.cpu.record);
-                prepares.push(report.cpu.prepare);
-                totals.push(report.cpu.total);
-            }
-            if i >= 10
-                && let Some((source, ms)) = report.gpu
-                && settled_gpu.last().map(|x| x.0) != Some(source)
-            {
-                settled_gpu.push((source, ms));
-            }
-            renderer.pass_times(&mut times);
-        }
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            renderer.pass_times(&mut times);
-        }
-        if options.pass_times {
-            renderer.set_profiling(false);
-        }
-        let median = |v: &[f64]| {
-            let mut s = v.to_vec();
-            s.sort_unstable_by(f64::total_cmp);
-            s.get(s.len() / 2).copied().unwrap_or(f64::NAN)
-        };
-        let terrain = renderer
-            .terrain_report()
-            .ok_or("terrain observations missing")?;
-        if !settled_gpu.is_empty() {
-            let v = settled_gpu.iter().map(|x| x.1).collect::<Vec<_>>();
-            println!(
-                "Settled whole-frame GPU ms: median {:.3} worst {:.3} over {} frames",
-                median(&v),
-                v.iter().copied().fold(0.0, f64::max),
-                v.len()
-            );
-        }
-        if let Some(last) = final_frame_report {
-            let cpu_medians = if totals.is_empty() {
-                "CPU medians unavailable: fewer than 11 settled frames".to_string()
+            ("flight", 0.0)
+        } else if let Some(end) = warmup_end {
+            let step = i - end;
+            if step < settled {
+                ("settled", 0.0)
             } else {
-                format!(
-                    "CPU ms medians after 10 warm-up frames: prepare {:.3} record {:.3} total {:.3}",
-                    median(&prepares),
-                    median(&records),
-                    median(&totals),
-                )
-            };
-            println!(
-                "Settled frames: {settled} at {width}×{height}; passes={} culled={} submissions={} terrain drawn={} cost_draws={} cost_triangles={} ({cpu_medians})",
-                last.passes,
-                last.culled,
-                last.submissions,
-                terrain.drawn,
-                terrain.cost_draws,
-                terrain.cost_triangles,
-            );
+                let pose = replay::pose(step - settled);
+                frame = planet.frame(options.shadows);
+                frame.camera.offset_heading(pose.1.to_radians());
+                pose
+            }
+        } else {
+            ("startup", 0.0)
+        };
+        let target = recorder.target(device, &desc)?;
+        let allocations_before = alloc::count();
+        let report = renderer.render(
+            Target::Texture(&target), SimTime(f64::from(i) * TERRAIN_REPLAY_TIMESTEP_SECONDS), frame,
+        ).map_err(|err| err.to_string())?;
+        let allocations = alloc::count() - allocations_before;
+        if report.submissions != 1 || report.gpu_errors != 0 || report.update_errors != 0 {
+            return Err(format!("Invalid replay submission at frame {}: {report:?}", report.frame));
         }
-        if options.pass_times {
-            let mut by_name: Vec<(&'static str, Vec<f64>)> = Vec::new();
-            for t in &times {
-                match by_name.iter_mut().find(|(n, _)| *n == t.name) {
-                    Some((_, v)) => v.push(t.gpu_ms),
-                    None => by_name.push((t.name, vec![t.gpu_ms])),
+        let terrain = renderer.terrain_report().ok_or("terrain observations missing")?;
+        observe_terrain(terrain, allocations);
+        cpu_times.push(report.cpu);
+        recorder.record(replay::Sample {
+            frame: report.frame, phase, yaw_offset_deg: yaw, cpu_ms: report.cpu.into(),
+            gpu_ms: None, terrain: terrain.into(), allocations,
+        }, &renderer, timed);
+        i = i.checked_add(1).ok_or("Replay frame overflow")?;
+        if let Some(frames) = options.terrain_flight {
+            if i == frames { break (target, report, terrain); }
+        } else {
+            if warmup_end.is_none() && !terrain.refining {
+                warmup_end = Some(i);
+                settled_frames = (settled != 0).then_some(settled);
+            }
+            if let Some(end) = warmup_end {
+                if i - end >= settled.checked_add(extra).ok_or("Replay length overflow")? {
+                    break (target, report, terrain);
                 }
+            } else if i >= 360 {
+                if options.terrain_replay || settled != 0 {
+                    return Err("Terrain did not settle in 360 frames".into());
+                }
+                break (target, report, terrain);
             }
-            let mut rows = by_name
-                .iter()
-                .map(|(n, v)| {
-                    (
-                        *n,
-                        median(v),
-                        v.iter().copied().fold(0.0, f64::max),
-                        v.len(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
-            println!("Per-pass GPU times (profiling mode, one submission per pass):");
-            println!(
-                "{:<40} {:>10} {:>10} {:>8}",
-                "pass", "median ms", "worst ms", "samples"
-            );
-            for (n, m, w, c) in &rows {
-                println!("{n:<40} {m:>10.3} {w:>10.3} {c:>8}");
-            }
-            println!(
-                "Sum of medians: {:.3} ms",
-                rows.iter().map(|r| r.1).sum::<f64>()
-            );
+        }
+        if warmup_end.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    recorder.finish(&renderer, device, options)?;
+    let final_frame_index = i - 1;
+    let mut evidence = recorder.evidence;
+    let gpu_samples: Vec<_> = evidence.frames.iter()
+        .filter_map(|row| row.gpu_ms.map(|ms| (row.frame, ms))).collect();
+    if settled_frames.is_some() {
+        let rows = evidence.frames.iter().filter(|row| row.phase == "settled");
+        let cpu = summarize_ms(&rows.clone().map(|row| row.cpu_ms.total).collect::<Vec<_>>(), "settled CPU")?;
+        println!("Settled CPU p50 {:.3} p99 {:.3} ms over {} frames", cpu.p50_ms, cpu.p99_ms, cpu.samples);
+        if timed {
+            let gpu = summarize_ms(&rows.filter_map(|row| row.gpu_ms).collect::<Vec<_>>(), "settled GPU")?;
+            println!("Settled whole-frame GPU p50 {:.3} p99 {:.3} ms over {} frames", gpu.p50_ms, gpu.p99_ms, gpu.samples);
         }
     }
-    let report = renderer
-        .terrain_report()
-        .ok_or("terrain observations missing")?;
-    let final_frame_report = final_frame_report.ok_or("terrain replay rendered no frames")?;
+    let time = SimTime(f64::from(final_frame_index) * TERRAIN_REPLAY_TIMESTEP_SECONDS);
+    if options.pass_times || (timed && options.shot.is_some()) {
+        let diagnostic = device.create_texture(&desc).map_err(|e| e.to_string())?;
+        let count = if options.pass_times { settled.max(1) } else { 1 };
+        evidence.diagnostic_passes = replay::profile(&mut renderer, device, &diagnostic, frame, time, count)?;
+    }
     let run_totals = TerrainRunTotals {
         final_frame_index,
         settled_frames,
@@ -1812,6 +1751,7 @@ pub(crate) fn terrain_capture(
             cpu_times,
             gpu_samples,
             terrain_report: Some(report),
+            evidence,
         };
         let request = CaptureRequest {
             device,
@@ -1821,7 +1761,9 @@ pub(crate) fn terrain_capture(
             size: options.size,
             time: SimTime(f64::from(final_frame_index) * TERRAIN_REPLAY_TIMESTEP_SECONDS),
             frame,
-            mode: if options.terrain_flight.is_some() {
+            mode: if options.terrain_replay {
+                CaptureMode::TerrainReplay
+            } else if options.terrain_flight.is_some() {
                 CaptureMode::TerrainFlight
             } else {
                 CaptureMode::Fixed
@@ -1920,6 +1862,7 @@ mod tests {
     #[test]
     fn terrain_validation_reports_thresholds_failures_and_coarser_draw_depth() {
         let report = terrain::TerrainReport {
+            declined_splits: 0,
             deepest: 3,
             selected_deepest: 5,
             selected: 4,
@@ -1955,6 +1898,7 @@ mod tests {
     fn saturated_selection_budget_is_reported_when_error_exceeds_quality_target() {
         let settings = terrain::TerrainSettings::default();
         let report = terrain::TerrainReport {
+            declined_splits: 0,
             cost_draws: settings.selection.draw.draws,
             drawn_error_pixels: settings.quality.target_pixels + 0.5,
             ..Default::default()
@@ -1984,6 +1928,7 @@ mod tests {
     #[test]
     fn terrain_pages_in_retry_backoff_are_failures_without_new_events() {
         let report = terrain::TerrainReport {
+            declined_splits: 0,
             failed_pages: 1,
             ..Default::default()
         };
@@ -2003,6 +1948,7 @@ mod tests {
     fn non_finite_selected_or_drawn_error_is_a_validation_failure() {
         for (selected, drawn) in [(f64::NAN, 0.0), (0.0, f64::INFINITY)] {
             let report = terrain::TerrainReport {
+            declined_splits: 0,
                 selected_error_pixels: selected,
                 drawn_error_pixels: drawn,
                 ..Default::default()
@@ -2017,6 +1963,7 @@ mod tests {
     fn negative_selected_or_drawn_error_is_a_validation_failure() {
         for (selected, drawn) in [(-0.1, 0.0), (0.0, -0.1)] {
             let report = terrain::TerrainReport {
+            declined_splits: 0,
                 selected_error_pixels: selected,
                 drawn_error_pixels: drawn,
                 ..Default::default()
@@ -2030,6 +1977,7 @@ mod tests {
     #[test]
     fn drawn_error_equal_to_threshold_does_not_exceed_it() {
         let report = terrain::TerrainReport {
+            declined_splits: 0,
             deepest: 5,
             selected_deepest: 5,
             drawn_error_pixels: 2.5,
@@ -2057,6 +2005,7 @@ mod tests {
 
     fn sample_capture_metadata() -> CaptureMetadata {
         let report = terrain::TerrainReport {
+            declined_splits: 0,
             drawn: 12,
             deepest: 5,
             selected_deepest: 5,
@@ -2074,9 +2023,14 @@ mod tests {
             staged_meshes: 0,
             reads: 1,
             failures: 0,
+            completed_reads: 1,
+            max_read_frames: Some(2),
+            page_evictions: 0,
+            mesh_evictions: 0,
             ready_pages: 4,
             pending_pages: 0,
             failed_pages: 0,
+            boundary_upload_bytes: 0,
             upload_bytes: 4096,
             refining: false,
             mesh_bytes: 1 << 20,
@@ -2148,7 +2102,7 @@ mod tests {
                     catalog_fingerprint_fnv1a64: "fnv1a64:0123456789abcdef:1024".into(),
                 },
                 view: TerrainView::default(),
-                settings: terrain_settings_metadata().unwrap(),
+                settings: terrain_settings_metadata(terrain::TerrainSettings::default()).unwrap(),
                 atmosphere: atmosphere_metadata(
                     render_core::shaders::atmosphere::Atmosphere::earth(),
                 )

@@ -1,0 +1,101 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/misty-autumn-ridges-under-orange-sky.png", "width": 1280, "height": 720},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g1",
+  "regions": [
+    {
+      "id": "sky_visible_cloudscape",
+      "label": "sky",
+      "question": "How does the visible orange sky and cloud layer change in luminance and colour toward the ridge horizon?",
+      "polygon": [[0, 0], [1280, 0], [1280, 222], [1100, 218], [950, 208], [800, 204], [650, 210], [500, 218], [350, 225], [200, 240], [0, 255]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "attributes": {"cloud_cover": "heavy", "contamination": "almost no cloud-free sky exists; the measurement is of the visible sky/cloud layer"}
+    },
+    {
+      "id": "ridge_depth1_foreground_canopy",
+      "label": "ridge_line",
+      "question": "How luminous and colour saturated is the nearest autumn forest canopy ridge?",
+      "polygon": [[0, 470], [180, 450], [360, 480], [560, 450], [800, 465], [1040, 440], [1280, 430], [1280, 720], [0, 720]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 1,
+      "attributes": {"surface": "autumn tree canopy", "lighting": "warm sun with deep local shade", "selection": "conservative lower foreground canopy"}
+    },
+    {
+      "id": "ridge_depth2_dark_near_hill",
+      "label": "ridge_line",
+      "question": "How dark is the near tree-covered hill ridge immediately behind the foreground canopy?",
+      "polygon": [[470, 375], [650, 355], [900, 365], [1150, 350], [1280, 360], [1280, 425], [1000, 430], [750, 420], [520, 430]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 2,
+      "attributes": {"surface": "tree-covered ridge", "lighting": "dark slope with sunlit crown edges", "selection": "broad upper interior of the large dark near hill across the centre and right, kept above the foreground canopy occlusion"}
+    },
+    {
+      "id": "ridge_depth3_mist_emergent",
+      "label": "ridge_line",
+      "question": "How much contrast remains in the ridge band rising through the valley mist?",
+      "polygon": [[0, 320], [160, 310], [330, 320], [500, 305], [620, 315], [620, 355], [400, 370], [180, 360], [0, 370]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 3,
+      "attributes": {"surface": "forested ridge band interrupted by fog", "lighting": "shadowed with haze", "selection": "first pronounced ridge layer behind the near hill"}
+    },
+    {
+      "id": "ridge_depth4_blue_mid",
+      "label": "ridge_line",
+      "question": "How blue and compressed is the middle-distance ridge layer?",
+      "polygon": [[0, 275], [180, 260], [380, 270], [640, 250], [640, 300], [400, 315], [150, 305], [0, 315]],
+      "exclusions": [],
+      "confidence": 0.48,
+      "depth_order": 4,
+      "attributes": {"surface": "blue-green forested ridges", "lighting": "strongly veiled", "selection": "broad middle-distance layer"}
+    },
+    {
+      "id": "ridge_depth5_horizon_dark",
+      "label": "ridge_line",
+      "question": "How dark or bright is the pronounced horizon ridge silhouette compared with nearer layers?",
+      "polygon": [[700, 225], [800, 212], [900, 207], [1000, 222], [1000, 238], [900, 225], [800, 228], [700, 240]],
+      "exclusions": [],
+      "confidence": 0.58,
+      "depth_order": 5,
+      "attributes": {"surface": "large horizon ridge silhouette", "lighting": "blue shadowed silhouette", "selection": "solid upper interior of the central horizon ridge, placed below the skyline to avoid sky contamination"}
+    },
+    {
+      "id": "ridge_depth6_pale_farthest",
+      "label": "ridge_line",
+      "question": "How pale and low contrast is the farthest faint ridge layer visible through the haze?",
+      "polygon": [[0, 245], [100, 242], [200, 245], [250, 248], [250, 260], [150, 262], [50, 260], [0, 258]],
+      "exclusions": [],
+      "confidence": 0.36,
+      "depth_order": 6,
+      "attributes": {"surface": "faint far ridge layer mixed with haze", "lighting": "most strongly veiled", "selection": "homogeneous far-left pale layer where the farthest ridge is visible; separation remains uncertain"}
+    },
+    {
+      "id": "mist_left_ribbon",
+      "label": "valley_mist",
+      "question": "How luminous is the bright valley mist ribbon compared with the ridge silhouettes rising through it?",
+      "polygon": [[0, 402], [120, 400], [160, 420], [120, 435], [0, 430]],
+      "exclusions": [],
+      "confidence": 0.52,
+      "attributes": {"surface": "valley mist", "lighting": "bright diffuse ribbon", "shape": "horizontal valley-filling layer"}
+    },
+    {
+      "id": "mist_centre_ribbon",
+      "label": "valley_mist",
+      "question": "How luminous is a second valley mist ribbon in the centre of the image?",
+      "polygon": [[320, 355], [425, 350], [460, 370], [430, 390], [330, 380]],
+      "exclusions": [],
+      "confidence": 0.43,
+      "attributes": {"surface": "valley mist with tree islands", "lighting": "bright diffuse ribbon", "shape": "horizontal valley-filling layer"}
+    }
+  ]
+}

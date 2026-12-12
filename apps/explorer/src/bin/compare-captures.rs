@@ -13,6 +13,7 @@ use image::{Rgba, RgbaImage};
 use serde::Serialize;
 
 const USAGE: &str = concat!(
+    "compare-captures --photo REFERENCE.png RENDER.png REGIONS.json SHEET.png\n",
     "compare-captures REFERENCE.png RENDER.png DIFF.png [--contact-sheet FILE] [--amplify FACTOR]\n",
     "Compares same-sized PNGs as decoded RGBA8 pixels and prints metrics as JSON on stdout.\n",
     "DIFF.png is black where pixels match. RGB absolute error is amplified by FACTOR (default 8);\n",
@@ -340,8 +341,116 @@ fn image_metadata(path: &Path, image: &RgbaImage) -> ImageMetadata {
     }
 }
 
+// Manually annotated rectangles in the common-width images, before letterboxing.
+// Depth here is ordinal. A photo does not supply camera-space metres.
+type Rect = [u32; 4];
+
+#[derive(serde::Deserialize)]
+struct Snow {
+    shadow: Rect,
+    sun: Rect,
+}
+
+#[derive(serde::Deserialize)]
+struct Regions {
+    near: Rect,
+    middle: Rect,
+    far: Rect,
+    snow: Option<Snow>,
+}
+
+#[derive(serde::Deserialize)]
+struct Pair {
+    reference: Regions,
+    render: Regions,
+}
+
+fn measure(image: &RgbaImage, regions: Regions) -> Result<serde_json::Value, String> {
+    let linear = |byte: u8| {
+        let x = f64::from(byte) / 255.0;
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    };
+    let y: Vec<_> = image.pixels().map(|p| {
+        0.2126 * linear(p[0]) + 0.7152 * linear(p[1]) + 0.0722 * linear(p[2])
+    }).collect();
+    let width = image.width() as usize;
+    let stats = |[x, top, w, h]: Rect| {
+        if w == 0 || h == 0 || x.checked_add(w).is_none_or(|r| r > image.width())
+            || top.checked_add(h).is_none_or(|b| b > image.height())
+        {
+            return Err(format!("Invalid region {x},{top} {w}x{h}"));
+        }
+        let mut sum = 0.0;
+        let mut squares = 0.0;
+        for row in top..top + h {
+            let start = row as usize * width + x as usize;
+            for &v in &y[start..start + w as usize] {
+                sum += v;
+                squares += v * v;
+            }
+        }
+        let count = f64::from(w) * f64::from(h);
+        let mean = sum / count;
+        Ok((mean, (squares / count - mean * mean).max(0.0).sqrt()))
+    };
+    let ratio = if let Some(snow) = regions.snow {
+        let sun = stats(snow.sun)?.0;
+        if sun == 0.0 { return Err("Sunlit snow region is black".into()); }
+        Some(stats(snow.shadow)?.0 / sun)
+    } else {
+        None
+    };
+    let mut detail = std::collections::BTreeMap::new();
+    for stride in [1, 4, 16, 64] {
+        let mut sum = 0.0;
+        let mut n = 0usize;
+        for row in y.chunks_exact(width) {
+            for (a, b) in row.iter().zip(row.iter().skip(stride)) {
+                sum += (a - b).powi(2);
+                n += 1;
+            }
+        }
+        detail.insert(stride, (sum / n as f64).sqrt());
+    }
+    Ok(serde_json::json!({
+        "ridge_luma_stddev": {
+            "near": stats(regions.near)?.1, "middle": stats(regions.middle)?.1,
+            "far": stats(regions.far)?.1
+        },
+        "snow_shadow_over_sun": ratio,
+        "horizontal_rms_by_pixel_spacing": detail,
+    }))
+}
+
+fn photo(args: &[String]) -> Result<(), String> {
+    let [reference, render, regions, output] = args else { return Err(USAGE.into()) };
+    let pair: Pair = serde_json::from_slice(&std::fs::read(regions).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let resize = |path: &String| -> Result<_, String> {
+        let img = load_rgba(Path::new(path))?;
+        let height = (1920.0 * f64::from(img.height()) / f64::from(img.width())).round() as u32;
+        Ok(image::imageops::resize(&img, 1920, height.max(1), image::imageops::FilterType::Lanczos3))
+    };
+    let a = resize(reference)?;
+    let b = resize(render)?;
+    let report = serde_json::json!({
+        "width": 1920, "reference": measure(&a, pair.reference)?, "render": measure(&b, pair.render)?,
+    });
+    let height = a.height().max(b.height());
+    let mut sheet = RgbaImage::from_pixel(3840, height, Rgba([0, 0, 0, 255]));
+    for (x, img) in [(0, &a), (1920, &b)] {
+        image::imageops::replace(&mut sheet, img, x, i64::from((height - img.height()) / 2));
+    }
+    write_png(Path::new(output), &sheet)?;
+    println!("{report:#}");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments.first().is_some_and(|s| s == "--photo") {
+        return photo(&arguments[1..]);
+    }
     let Some(options) = parse_args(&arguments)? else {
         return Ok(());
     };
@@ -386,6 +495,19 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A featureless image has zero detail, and missing snow must stay unscored.
+    #[test]
+    fn flat_terrain_does_not_invent_snow_or_edges() {
+        let img = RgbaImage::from_pixel(1920, 2, Rgba([255, 255, 255, 255]));
+        let region = [0, 0, 1920, 2];
+        let report = measure(&img, Regions {
+            near: region, middle: region, far: region, snow: None,
+        }).unwrap();
+        assert!(report["snow_shadow_over_sun"].is_null());
+        assert_eq!(report["ridge_luma_stddev"]["near"], 0.0);
+        assert_eq!(report["horizontal_rms_by_pixel_spacing"]["64"], 0.0);
+    }
 
     fn strings(arguments: &[&str]) -> Vec<String> {
         arguments

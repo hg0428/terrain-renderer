@@ -7,8 +7,8 @@ use std::path::Path;
 use glam::DVec3;
 use lod::{CubeFace, Sphere, TileKey};
 
-use crate::asset::{CATALOG_FILE, DiskCatalog, DiskTile, ROOT_FILE, VERSION, child_path, invalid};
-use crate::{Layout, TileInfo};
+use crate::asset::{CATALOG_FILE, DiskCatalog, DiskTile, ROOT_FILE, SURFACE_VERSION, VERSION, child_path, invalid};
+use crate::{Layout, SnowState, TerrainSurface, TileInfo};
 
 /// Output summary from a successful cook.
 #[derive(Clone, Copy, Debug)]
@@ -17,7 +17,7 @@ pub struct CookReport {
     pub tiles: usize,
     /// Number of root and detail files.
     pub pages: usize,
-    /// Length of all height payloads, without the metadata catalog.
+    /// Length of all ground and optional snow payloads, without the metadata catalog.
     pub height_bytes: u64,
 }
 
@@ -34,6 +34,31 @@ pub fn bake(
     height: impl Fn(DVec3) -> f64,
     refine: impl Fn(TileKey) -> bool,
 ) -> io::Result<CookReport> {
+    bake_impl(directory, layout, max_level, |d| TerrainSurface::bare(height(d) as f32), refine, false)
+}
+
+/// Cook a static surface with co-resident ground and snow. Supply one deterministic
+/// physical sample per body-local direction, including on shared edges and ancestor grids.
+/// Bounds and LOD errors include the snow displacement.
+pub fn bake_surface(
+    directory: &Path,
+    layout: Layout,
+    max_level: u8,
+    sample: impl Fn(DVec3) -> TerrainSurface,
+    refine: impl Fn(TileKey) -> bool,
+) -> io::Result<CookReport> {
+    bake_impl(directory, layout, max_level, sample, refine, true)
+}
+
+fn bake_impl(
+    directory: &Path,
+    mut layout: Layout,
+    max_level: u8,
+    sample: impl Fn(DVec3) -> TerrainSurface,
+    refine: impl Fn(TileKey) -> bool,
+    snow: bool,
+) -> io::Result<CookReport> {
+    layout.snow = snow;
     if max_level > TileKey::MAX_LEVEL {
         return Err(invalid(
             "maximum elevation level exceeds the cube-sphere address range",
@@ -44,10 +69,10 @@ pub fn bake(
         directory,
         layout,
         max_level,
-        height,
+        sample,
         refine,
         manifest: DiskCatalog {
-            version: VERSION,
+            version: if snow { SURFACE_VERSION } else { VERSION },
             radius: layout.radius(),
             quads: layout.quads(),
             roots_crc: 0,
@@ -62,7 +87,7 @@ pub fn bake(
     let mut root_bytes = Vec::with_capacity(layout.page_bytes(6));
     for face in CubeFace::ALL {
         let root = baker.bake_tile(TileKey::root(face))?;
-        write_heights(&mut root_bytes, &root.heights);
+        root_bytes.extend_from_slice(&root.payload);
     }
     baker.write_page(&directory.join(ROOT_FILE), &root_bytes)?;
     baker.manifest.roots_crc = crc32fast::hash(&root_bytes);
@@ -83,14 +108,14 @@ struct Baker<'a, H, R> {
     directory: &'a Path,
     layout: Layout,
     max_level: u8,
-    height: H,
+    sample: H,
     refine: R,
     manifest: DiskCatalog,
     report: CookReport,
 }
 
 struct BakedTile {
-    heights: Vec<f32>,
+    payload: Vec<u8>,
     positions: Vec<DVec3>,
     bounds: Bounds,
     error: f64,
@@ -121,25 +146,33 @@ impl Bounds {
     }
 }
 
-impl<H: Fn(DVec3) -> f64, R: Fn(TileKey) -> bool> Baker<'_, H, R> {
+impl<H: Fn(DVec3) -> TerrainSurface, R: Fn(TileKey) -> bool> Baker<'_, H, R> {
     fn bake_tile(&mut self, key: TileKey) -> io::Result<BakedTile> {
         let quads = self.layout.quads();
-        let mut heights = Vec::with_capacity(self.layout.patch_len());
+        let mut payload = vec![0; self.layout.page_bytes(1)];
+        let (ground, state) = payload.split_at_mut(self.layout.patch_len() * size_of::<f32>());
         let mut positions = Vec::with_capacity(self.layout.patch_len());
         for y in 0..=quads {
             for x in 0..=quads {
                 let dir = key
                     .sample(x, y, quads)
                     .ok_or_else(|| invalid("elevation sampling exceeded the tile grid"))?;
-                let h = (self.height)(dir) as f32;
-                let radius = self.layout.radius() + f64::from(h);
-                if !h.is_finite() || !radius.is_finite() || radius <= 0.0 {
-                    return Err(invalid(format!(
-                        "invalid elevation at {key:?}, grid ({x}, {y})"
-                    )));
+                let surface = (self.sample)(dir);
+                if !surface.is_valid(self.layout) {
+                    return Err(invalid(format!("invalid surface at {key:?}, grid ({x}, {y})")));
                 }
-                heights.push(h);
-                positions.push(dir * radius);
+                let i = positions.len();
+                ground[4 * i..4 * i + 4].copy_from_slice(&surface.ground_m.to_le_bytes());
+                if self.layout.snow {
+                    let offset = i * size_of::<SnowState>();
+                    let snow = surface.snow;
+                    for (dst, value) in state[offset..].chunks_exact_mut(4).zip([
+                        snow.depth_m, snow.density_kg_m3, snow.grain_radius_m, snow.crust,
+                    ]) {
+                        dst.copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                positions.push(surface.position(self.layout, dir));
             }
         }
 
@@ -162,7 +195,7 @@ impl<H: Fn(DVec3) -> f64, R: Fn(TileKey) -> bool> Baker<'_, H, R> {
                 // by the maximum at the child vertices. Add the child's own remaining error.
                 let edge = mismatch(quads, slot, &positions, &cooked.positions);
                 error = error.max(edge + cooked.error);
-                write_heights(&mut bytes, &cooked.heights);
+                bytes.extend_from_slice(&cooked.payload);
             }
             let path = child_path(self.directory, key);
             fs::create_dir_all(path.parent().expect("tile pages have a parent directory"))?;
@@ -186,7 +219,7 @@ impl<H: Fn(DVec3) -> f64, R: Fn(TileKey) -> bool> Baker<'_, H, R> {
             },
         ));
         Ok(BakedTile {
-            heights,
+            payload,
             positions,
             bounds,
             error,
@@ -198,12 +231,6 @@ impl<H: Fn(DVec3) -> f64, R: Fn(TileKey) -> bool> Baker<'_, H, R> {
         self.report.pages += 1;
         self.report.height_bytes += bytes.len() as u64;
         Ok(())
-    }
-}
-
-fn write_heights(bytes: &mut Vec<u8>, heights: &[f32]) {
-    for &h in heights {
-        bytes.extend_from_slice(&h.to_le_bytes());
     }
 }
 

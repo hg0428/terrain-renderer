@@ -10,7 +10,7 @@ use lod::{
 };
 use render_core::gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, Blend, Buffer, BufferDesc, BufferUsage, ColorTarget, Compare, DepthState,
-    IndexFormat, MemoryPool, Primitive, RenderPass, RenderPipeline, RenderPipelineDesc,
+    MemoryPool, Primitive, RenderPass, RenderPipeline, RenderPipelineDesc,
 };
 use render_core::graph::{
     Attach, BufferAccess, BufferRes, FrameGraph, Import, PassBinding, PassContext,
@@ -22,7 +22,7 @@ use render_core::{
     RegisterContext, RenderFeature, SpaceId, ViewTargets,
 };
 
-use crate::gpu::{DrawParams, Meshes, POOL, VERTEX_LAYOUT};
+use crate::gpu::{DrawParams, Meshes, POOL};
 use crate::{BalancedCut, ElevationAsset, StreamBudget, StreamingElevation};
 
 /// Budgets and controls for one planetary terrain feature.
@@ -35,7 +35,7 @@ pub struct TerrainSettings {
     pub selection: Budget,
     /// Budget for CPU height data and concurrent reads.
     pub heights: StreamBudget,
-    /// Budget for the GPU vertex arena and shared index patterns.
+    /// Budget for GPU pages, the cut table and shared index patterns.
     pub mesh_bytes: u64,
     /// Maximum new mesh payload uploaded in one frame.
     pub upload_bytes: u64,
@@ -56,7 +56,9 @@ impl Default for TerrainSettings {
                     triangles: 400_000,
                 },
                 checks: 1536,
-                requests: 32,
+                // Queue both stages together. Eight four-sibling reads must
+                // fit alongside 32 ready-to-upload patches during a turn.
+                requests: 64,
             },
             heights: StreamBudget {
                 height_bytes: 8 << 20,
@@ -87,6 +89,8 @@ pub struct TerrainReport {
     pub cost_triangles: u64,
     /// Maximum projected deviation of the selected patches before edge balancing.
     pub selected_error_pixels: f64,
+    /// Splits that would exceed the resident mesh slot budget.
+    pub declined_splits: usize,
     /// Maximum projected deviation of the drawn patches, using their conservative bounds.
     pub drawn_error_pixels: f64,
     /// Selected patches represented by a coarser ancestor after edge balancing.
@@ -107,6 +111,14 @@ pub struct TerrainReport {
     pub staged_meshes: usize,
     /// Detail page reads started that frame.
     pub reads: usize,
+    /// Reads decoded and made available to the selector this frame.
+    pub completed_reads: usize,
+    /// Longest successful read from dispatch to CPU residency, in selection frames.
+    pub max_read_frames: Option<u64>,
+    /// Pages displaced by new reads this frame, excluding expired retries.
+    pub page_evictions: usize,
+    /// GPU patch slots reclaimed for this upload batch.
+    pub mesh_evictions: usize,
     /// Detail page failures observed that frame.
     pub failures: usize,
     /// Decoded detail pages retained by the CPU elevation cache.
@@ -115,17 +127,32 @@ pub struct TerrainReport {
     pub pending_pages: usize,
     /// Detail pages in retry backoff after a read or validation failure.
     pub failed_pages: usize,
+    /// Upload bytes for shared normals, separate from streamed page data.
+    pub boundary_upload_bytes: u64,
     /// Bytes staged for geometry this frame.
     pub upload_bytes: u64,
     /// Whether asynchronous I/O, another upload, an unfulfilled request, or a rate limit may
     /// change the next cut.
     pub refining: bool,
-    /// GPU vertex and index buffers allocated for the feature.
+    /// GPU pages, boundary table and index buffers allocated for the feature.
     pub mesh_bytes: u64,
     /// Patches with committed geometry in those buffers.
     pub resident: usize,
     /// Deepest tile with committed GPU geometry. Staged uploads do not count until submission.
     pub resident_deepest: u8,
+}
+
+impl TerrainReport {
+    fn observe_stream(&mut self, streaming: crate::StreamReport) {
+        self.completed_reads = streaming.completed_reads;
+        self.max_read_frames = streaming.max_read_frames;
+        self.page_evictions = streaming.page_evictions;
+        self.ready_pages = streaming.ready_pages;
+        self.pending_pages = streaming.pending_pages;
+        self.failed_pages = streaming.failed_pages;
+        self.refining = self.requests != 0 || self.upload_bytes != 0
+            || self.pending_pages != 0 || self.failed_pages != 0;
+    }
 }
 
 /// Renders cooked elevation using the shared HDR/depth targets and directional lighting.
@@ -169,6 +196,7 @@ struct Pipelines {
     lighting: BindingLayout,
     shadow_records: BindingLayout,
     frames: BindingLayout,
+    geometry: BindingLayout,
     culler: Culler,
     items: Buffer,
 }
@@ -179,7 +207,8 @@ struct DrawMesh {
 
 #[derive(Clone, Copy)]
 struct TerrainRes {
-    vertices: BufferRes,
+    pages: BufferRes,
+    boundary: BufferRes,
     indices: BufferRes,
     items: BufferRes,
 }
@@ -254,8 +283,7 @@ impl PlanetTerrain {
         if out.batch_count == 0 {
             return;
         }
-        rp.set_vertex_buffer(0, &meshes.vertices, 0);
-        rp.set_index_buffer(&meshes.indices, 0, IndexFormat::U32);
+        rp.set_index_buffer(&meshes.indices, 0, meshes.index_format());
         rp.set_immediates(0, bytes_of(&params));
         if show_level || !gpu.culler.uses_first_instance() {
             for (b, mesh) in self.draw_set.iter().enumerate() {
@@ -283,6 +311,10 @@ struct GpuSource<'a> {
 }
 
 impl Source<TileKey> for GpuSource<'_> {
+    fn replacement_capacity(&self) -> usize {
+        self.meshes.replacement_capacity(self.roots().len())
+    }
+
     fn roots(&self) -> &[TileKey] {
         self.stream.roots()
     }
@@ -333,6 +365,8 @@ impl RenderFeature for PlanetTerrain {
         }
 
         ctx.shaders
+            .add("terrain::surface", include_str!("terrain_surface.wesl"));
+        ctx.shaders
             .add("terrain::material", include_str!("terrain_material.wesl"));
         ctx.shaders
             .add("terrain::forward", include_str!("terrain.wesl"));
@@ -341,7 +375,11 @@ impl RenderFeature for PlanetTerrain {
         let shader = ctx.shaders.shader_checked(
             device,
             "planet terrain",
-            &Link::new("terrain::forward"),
+            &Link::new("terrain::forward")
+                .constant("GRID_QUADS", format!("{}u", self.asset.layout().quads()))
+                .constant("COMPACT", meshes.compact)
+                .constant("RADIX", format!("{}u", crate::gpu::RADIX))
+                .constant("HAS_STATE", self.asset.layout().has_snow_state()),
             &[("terrain::material", "evaluate_terrain")],
         )?;
         let lighting = device.create_binding_layout(&BindingLayoutDesc {
@@ -354,6 +392,10 @@ impl RenderFeature for PlanetTerrain {
         })?;
         let frames = device.create_binding_layout(&BindingLayoutDesc {
             label: "terrain frames",
+            entries: &[BindingKind::Storage { read_only: true }; 3],
+        })?;
+        let geometry = device.create_binding_layout(&BindingLayoutDesc {
+            label: "terrain shadow geometry",
             entries: &[BindingKind::Storage { read_only: true }],
         })?;
         let depth = Some(DepthState {
@@ -366,7 +408,7 @@ impl RenderFeature for PlanetTerrain {
             shader: &shader,
             vertex_entry: "terrain_vs",
             fragment_entry: Some("terrain_fs"),
-            vertex_buffers: &VERTEX_LAYOUT,
+            vertex_buffers: &[],
             targets: &[
                 ColorTarget { format: ViewTargets::COLOR, blend: Blend::Replace },
                 ColorTarget { format: ViewTargets::MOTION, blend: Blend::Replace },
@@ -381,11 +423,11 @@ impl RenderFeature for PlanetTerrain {
             shader: &shader,
             vertex_entry: "terrain_shadow_vs",
             fragment_entry: None,
-            vertex_buffers: &VERTEX_LAYOUT,
+            vertex_buffers: &[],
             targets: &[],
             depth,
             primitive: Primitive::default(),
-            sets: &[ctx.view_layout, &shadow_records],
+            sets: &[ctx.view_layout, &shadow_records, &geometry],
             immediate_size: size_of::<DrawParams>() as u32,
         })?;
         let items = device.create_buffer(&BufferDesc {
@@ -394,7 +436,7 @@ impl RenderFeature for PlanetTerrain {
             usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
             pool: MemoryPool::BUFFERS,
         })?;
-        self.gpu = Some(Pipelines { opaque, shadow, lighting, shadow_records, frames, culler, items });
+        self.gpu = Some(Pipelines { opaque, shadow, lighting, shadow_records, frames, geometry, culler, items });
         self.meshes = Some(meshes);
         ctx.build_in(&[Phase::Upload, Phase::Shadows, Phase::Opaque]);
         Ok(())
@@ -464,6 +506,7 @@ impl RenderFeature for PlanetTerrain {
             self.view_frames.push(Some(fv));
         }
         if self.selection_views.is_empty() {
+            self.report.observe_stream(stream.report());
             return Ok(());
         }
         let source = GpuSource {
@@ -496,10 +539,10 @@ impl RenderFeature for PlanetTerrain {
         self.report.requests = selected.requests.len();
         let balanced = self.balance.build(&selected.draws);
         meshes.prepare_indices(ctx.device, balanced.iter().map(|tile| tile.stitches), frame)?;
+        meshes.prepare_cut(balanced)?;
+        self.report.boundary_upload_bytes = meshes.borders.pending().map(|(_, bytes)| bytes.len() as u64).sum();
         for tile in balanced {
-            let base = meshes
-                .base_vertex(tile.key)
-                .ok_or("terrain fallback ancestor was not resident")?;
+            let base = meshes.base_vertex(tile.key);
             let indices = meshes.index_range(tile.stitches);
             let (center, radius) = match stream.asset().info(tile.key) {
                 Some(info) => {
@@ -541,7 +584,12 @@ impl RenderFeature for PlanetTerrain {
                     .max(tile.stitches.difference(edge));
             }
         }
-        for draw in &selected.draws {
+        // A balance pass only replaces selected nodes by ancestors. Equal
+        // lengths alone cannot rule out one-for-one coarsening at a frustum edge.
+        for (i, draw) in selected.draws.iter().enumerate() {
+            if balanced.get(i).is_some_and(|tile| tile.key == draw.key) {
+                continue;
+            }
             let mut key = draw.key;
             while balanced
                 .binary_search_by_key(&key, |tile| tile.key)
@@ -574,10 +622,8 @@ impl RenderFeature for PlanetTerrain {
                 })?;
             }
         }
-        for draw in &selected.draws {
-            // Balance uses these same ancestors and may display one of them.
-            meshes.touch_path(draw.key, frame);
-        }
+        self.report.declined_splits = selected.declined;
+        meshes.protect(&selected.replacements, frame);
 
         self.report.awaiting_mesh_upload = selected
             .requests
@@ -585,32 +631,25 @@ impl RenderFeature for PlanetTerrain {
             .filter(|request| stream.patch(request.key).is_some())
             .count();
         let tile_bytes = meshes.tile_bytes();
+        let uploads = (self.settings.upload_bytes / tile_bytes)
+            .min(self.report.awaiting_mesh_upload as u64) as usize;
+        let before_upload = meshes.resident_count();
+        meshes.plan_evictions(frame, uploads);
         for request in &selected.requests {
             if self.report.upload_bytes + tile_bytes > self.settings.upload_bytes {
                 break;
             }
             if let Some(patch) = stream.patch(request.key) {
-                // Do not evict the other siblings while admitting the last missing one.
-                if let Some(children) = request.parent.children() {
-                    for sibling in children {
-                        meshes.touch_path(sibling, frame);
-                    }
-                }
                 if meshes.stage(patch, frame)? {
                     self.report.staged_meshes += 1;
                     self.report.upload_bytes += tile_bytes;
                 }
             }
         }
+        // New slots are published at submission, so only evictions change this count.
+        self.report.mesh_evictions = before_upload - meshes.resident_count();
         self.report.reads = stream.request(selected);
-        let streaming = stream.report();
-        self.report.ready_pages = streaming.ready_pages;
-        self.report.pending_pages = streaming.pending_pages;
-        self.report.failed_pages = streaming.failed_pages;
-        self.report.refining = !selected.requests.is_empty()
-            || self.report.upload_bytes > 0
-            || streaming.pending_pages > 0
-            || streaming.failed_pages > 0;
+        self.report.observe_stream(stream.report());
         Ok(())
     }
 
@@ -625,17 +664,21 @@ impl RenderFeature for PlanetTerrain {
             }
             let meshes = self.meshes.as_ref().ok_or("terrain buffers missing")?;
             let gpu = self.gpu.as_ref().ok_or("terrain pipelines missing")?;
-            let vertices = graph.import_buffer(&meshes.vertices, Import::READ_WRITE);
+            let pages = graph.import_buffer(&meshes.pages, Import::READ_WRITE);
+            let boundary = graph.import_buffer(&meshes.boundary, Import::READ_WRITE);
             let indices = graph.import_buffer(&meshes.indices, Import::READ);
             let items = graph.import_buffer(&gpu.items, Import::READ_WRITE);
-            self.resources = Some(TerrainRes { vertices, indices, items });
+            self.resources = Some(TerrainRes { pages, boundary, indices, items });
             if self.report.upload_bytes > 0 || !self.items.is_empty() {
                 let mut pass = graph.transfer_pass("terrain upload", ctx.owner(PASS_UPLOAD));
                 if self.report.upload_bytes > 0 {
-                    pass = pass.buffer(vertices, BufferAccess::CopyDst);
+                    pass = pass.buffer(pages, BufferAccess::CopyDst);
                 }
                 if !self.items.is_empty() {
                     pass = pass.buffer(items, BufferAccess::CopyDst);
+                    if self.report.boundary_upload_bytes > 0 {
+                        pass = pass.buffer(boundary, BufferAccess::CopyDst);
+                    }
                 }
                 pass.finish()?;
             }
@@ -666,15 +709,15 @@ impl RenderFeature for PlanetTerrain {
                 };
                 self.cull = Some(out);
                 let cameras = self.view_frames.len() as u32;
-                let shadows: Vec<ShadowView> = self.shadow_views.as_slice().to_vec();
-                for (k, shadow) in shadows.into_iter().enumerate() {
+                for k in 0..self.shadow_views.as_slice().len() {
+                    let shadow = self.shadow_views.as_slice()[k];
                     if self.view_frames.get(shadow.view as usize).copied().flatten().is_none() {
                         continue;
                     }
                     let owner = self.push_draw(Pass::Shadow { shadow, cull_view: cameras + k as u32 }, ctx);
                     graph
                         .render_pass("terrain shadow cascade", owner)
-                        .buffer(res.vertices, BufferAccess::Vertex)
+                        .buffer(res.pages, BufferAccess::StorageRead)
                         .buffer(res.indices, BufferAccess::Index)
                         .buffer(out.args, BufferAccess::Indirect)
                         .buffer(light.ranges, BufferAccess::StorageRead)
@@ -692,7 +735,8 @@ impl RenderFeature for PlanetTerrain {
                     let owner = self.push_draw(Pass::Opaque { view: i as u32, cull_view: i as u32 }, ctx);
                     let pass = graph
                         .render_pass("terrain opaque", owner)
-                        .buffer(res.vertices, BufferAccess::Vertex)
+                        .buffer(res.pages, BufferAccess::StorageRead)
+                        .buffer(res.boundary, BufferAccess::StorageRead)
                         .buffer(res.indices, BufferAccess::Index)
                         .buffer(out.args, BufferAccess::Indirect)
                         .color(target.color, Attach::Keep)
@@ -717,6 +761,9 @@ impl RenderFeature for PlanetTerrain {
             }
             if !self.items.is_empty() {
                 enc.upload(&gpu.items, 0, bytemuck::cast_slice(&self.items))?;
+                for (offset, bytes) in meshes.borders.pending() {
+                    enc.upload(&meshes.boundary, offset, bytes)?;
+                }
             }
             return Ok(());
         }
@@ -728,10 +775,14 @@ impl RenderFeature for PlanetTerrain {
         let out = self.cull.ok_or("terrain was not culled this frame")?;
         let args = ctx.buffer(out.args)?.clone();
         let light = ctx.board().get::<LightingFrame>().ok_or("terrain light buffers missing")?;
+        let res = self.resources.ok_or("terrain pages missing")?;
         match pass {
             Pass::Opaque { view, cull_view } => {
                 let lights = ctx.binding_set(&gpu.lighting, light.bindings())?;
-                let frames = ctx.binding_set(&gpu.frames, [PassBinding::Buffer(out.frames)])?;
+                let frames = ctx.binding_set(&gpu.frames, [
+                    PassBinding::Buffer(res.pages), PassBinding::Buffer(res.boundary),
+                    PassBinding::Buffer(out.frames),
+                ])?;
                 let rp = ctx.render()?;
                 rp.set_pipeline(&gpu.opaque);
                 rp.set_binding_set(1, view_set);
@@ -741,6 +792,7 @@ impl RenderFeature for PlanetTerrain {
             }
             Pass::Shadow { shadow, cull_view } => {
                 let records = ctx.binding_set(&gpu.shadow_records, light.shadow_record_bindings())?;
+                let geometry = ctx.binding_set(&gpu.geometry, [PassBinding::Buffer(res.pages)])?;
                 let rp = ctx.render()?;
                 let [x, y, w, h] = shadow.rect;
                 rp.set_viewport(x as f32, y as f32, w as f32, h as f32);
@@ -748,6 +800,7 @@ impl RenderFeature for PlanetTerrain {
                 rp.set_pipeline(&gpu.shadow);
                 rp.set_binding_set(1, view_set);
                 rp.set_binding_set(2, &records);
+                rp.set_binding_set(3, &geometry);
                 self.record_meshes(rp, meshes, &args, self.params(shadow.view, shadow.record, shadow.cascade)?, cull_view, false);
             }
         }

@@ -40,7 +40,7 @@ Known limits of this frame, all tracked in [plan.md §7](plan.md#7-register-ever
 - every view repeats every pass;
 - shading is forward, with no depth prepass, no G-buffer and no temporal anti-aliasing;
 - each feature keeps its own instance data, so there is no single scene on the GPU;
-- terrain builds its vertices on the CPU and draws one patch per call.
+- terrain builds displaced positions on the CPU. Both passes fetch them from GPU storage pages with shared stitched indices. The normal path uses indexed multi-draw, with individual indirect draws for level diagnostics and devices without first-instance support.
 
 ## 4. GPU layer and shaders
 

@@ -1,0 +1,198 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/dynamic-fog-rising-over-rocky-water.png", "width": 1200, "height": 800},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g4",
+  "regions": [
+    {
+      "id": "mist_volume_core",
+      "label": "mist_volume",
+      "question": "How luminous is the dense backlit mist core in the midground?",
+      "polygon": [[390, 215], [710, 212], [710, 268], [390, 272]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 3,
+      "attributes": {"surface": "airborne water droplets", "lighting": "backlit by low sun", "note": "rock tops approach the lower edge; mist dominates but is not pure"}
+    },
+    {
+      "id": "mist_plume_band",
+      "label": "mist_volume",
+      "question": "How bright is the dense mist band lying against the shadowed far bank?",
+      "polygon": [[150, 125], [450, 120], [450, 168], [150, 172]],
+      "exclusions": [],
+      "confidence": 0.7,
+      "depth_order": 3,
+      "attributes": {"surface": "airborne water droplets", "lighting": "backlit", "note": "densest continuous mist layer, just above the sunlit waterline"}
+    },
+    {
+      "id": "mist_wisp_foreground",
+      "label": "mist_volume",
+      "question": "How luminous are the thin mist wisps drifting over the foreground water?",
+      "polygon": [[555, 635], [730, 628], [740, 698], [560, 702]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 2,
+      "attributes": {"surface": "airborne water droplets", "lighting": "backlit but thin", "note": "thin wisps mixed with visible water surface"}
+    },
+    {
+      "id": "sparkle_water_band",
+      "label": "water_sunlit_specular",
+      "question": "How bright is the distant water sheet glittering in the sun?",
+      "polygon": [[60, 172], [660, 168], [660, 200], [60, 205]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 4,
+      "attributes": {"surface": "open water, specular glitter", "lighting": "direct sun speculars"}
+    },
+    {
+      "id": "water_sunlit_midground",
+      "label": "water_sunlit",
+      "question": "How bright is the sunlit water surface between the midground boulders?",
+      "polygon": [[80, 395], [400, 388], [420, 455], [90, 465]],
+      "exclusions": [],
+      "confidence": 0.5,
+      "depth_order": 2,
+      "attributes": {"surface": "open water with sun sparkle", "note": "small rock tops interleave; confidence moderate"}
+    },
+    {
+      "id": "foreground_calm_water",
+      "label": "water_calm_reflective",
+      "question": "How bright is the calm mirror-like foreground water reflecting the lit mist?",
+      "polygon": [[830, 690], [1150, 685], [1150, 795], [830, 798]],
+      "exclusions": [
+        {"polygon": [[935, 685], [1068, 685], [1068, 748], [935, 748]], "reason": "two dark stones sitting in the water with their reflections"},
+        {"polygon": [[1025, 703], [1142, 703], [1142, 770], [1025, 770]], "reason": "larger dark stone with its reflection"},
+        {"polygon": [[830, 683], [935, 683], [935, 732], [830, 732]], "reason": "stone chain entering from the left edge with reflections"}
+      ],
+      "confidence": 0.72,
+      "depth_order": 1,
+      "attributes": {"surface": "calm open water, mirror reflections", "lighting": "reflecting bright mist and sky", "note": "rock reflections in the water are left in deliberately: they are the water surface appearance; only solid stone bodies are excluded"}
+    },
+    {
+      "id": "foreground_rock_central",
+      "label": "rock_shadowed",
+      "question": "How dark does the big central foreground rock go as a silhouette against the lit water?",
+      "polygon": [[420, 510], [600, 495], [620, 558], [430, 595]],
+      "exclusions": [],
+      "confidence": 0.7,
+      "depth_order": 1,
+      "attributes": {"surface": "dark rock, wet", "lighting": "backlit silhouette, own shadow side"}
+    },
+    {
+      "id": "foreground_rocks_left",
+      "label": "rock_shadowed",
+      "question": "How deep are the shadowed foreground rock masses on the left?",
+      "polygon": [[10, 560], [370, 555], [390, 670], [10, 685]],
+      "exclusions": [],
+      "confidence": 0.65,
+      "depth_order": 1,
+      "attributes": {"surface": "dark rock mass", "lighting": "deep shade with sparse rim light"}
+    },
+    {
+      "id": "wet_rock_rivulets",
+      "label": "rock_wet",
+      "question": "How does water streaming over wet rock texture its surface?",
+      "polygon": [[150, 493], [350, 488], [368, 560], [150, 565]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 1,
+      "attributes": {"surface": "wet rock with streaming rivulets", "lighting": "sparkling specular highlights on wet surface"}
+    },
+    {
+      "id": "boulder_midstream_rimlit",
+      "label": "rock_rimlit",
+      "question": "How luminous is a mist-veiled midstream boulder with rim-lit top edge?",
+      "polygon": [[150, 270], [290, 262], [300, 340], [160, 350]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 2,
+      "attributes": {"surface": "boulder", "lighting": "rim light on top edge, body in shade, veiled by mist"}
+    },
+    {
+      "id": "rock_mistveiled_right",
+      "label": "rock_in_mist",
+      "question": "How much does the big midground rock lighten where mist veils it?",
+      "polygon": [[810, 290], [1000, 278], [1085, 400], [820, 425]],
+      "exclusions": [],
+      "confidence": 0.65,
+      "depth_order": 2,
+      "attributes": {"surface": "large rock", "lighting": "diffuse, heavily veiled by backlit mist"}
+    },
+    {
+      "id": "rock_silhouette_right",
+      "label": "rock_shadowed",
+      "question": "How black is the large shadowed rock at the right edge against the glowing mist?",
+      "polygon": [[1138, 250], [1200, 242], [1200, 430], [1142, 420]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 1,
+      "attributes": {"surface": "large rock face", "lighting": "deep silhouette"}
+    },
+    {
+      "id": "far_bank_shadow",
+      "label": "vegetation_shadowed_bank",
+      "question": "How dark is the shadowed far bank vegetation behind the mist?",
+      "polygon": [[30, 30], [380, 25], [370, 115], [30, 128]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 5,
+      "attributes": {"surface": "trees and bank vegetation", "lighting": "own shade, thin mist wisps in front"}
+    },
+    {
+      "id": "far_bank_grass_sunlit",
+      "label": "grass_sunlit_dappled",
+      "question": "How bright is the sunlit grass strip on the far bank, and how strongly is it dappled by tree shade?",
+      "polygon": [[860, 35], [1190, 33], [1190, 70], [860, 72]],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 5,
+      "attributes": {"surface": "grass bank", "lighting": "direct low sun broken by tree shade into strong dappling"}
+    },
+    {
+      "id": "mist_edge_ramp_vertical",
+      "label": "mist_edge_profile_strip",
+      "question": "Over how many pixels does luminance rise crossing from thin mist above into the dense mist band?",
+      "polygon": [[205, 95], [255, 95], [255, 172], [205, 172]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "depth_order": 3,
+      "attributes": {"orientation": "vertical", "crosses": "mist layer top boundary", "note": "upper end in thin mist/dark bank, lower end in dense mist band"}
+    },
+    {
+      "id": "mist_edge_inside_strip",
+      "label": "mist_volume",
+      "question": "What is the luminance just inside the dense mist below its top edge?",
+      "polygon": [[205, 146], [255, 146], [255, 168], [205, 168]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 3,
+      "attributes": {"surface": "airborne water droplets", "role": "inside endpoint of the mist edge pair"}
+    },
+    {
+      "id": "mist_edge_outside_strip",
+      "label": "mist_thin_over_bank",
+      "question": "What is the luminance just outside the dense mist above its top edge?",
+      "polygon": [[205, 100], [255, 100], [255, 122], [205, 122]],
+      "exclusions": [],
+      "confidence": 0.6,
+      "depth_order": 4,
+      "attributes": {"surface": "dark bank seen through thin mist", "role": "outside endpoint of the mist edge pair; residual thin mist means the contrast is a lower bound"}
+    },
+    {
+      "id": "rock_veil_ramp_horizontal",
+      "label": "mist_edge_profile_strip",
+      "question": "Over how many pixels does luminance fall crossing from bright mist into the black silhouette rock?",
+      "polygon": [[1040, 285], [1175, 285], [1175, 315], [1040, 315]],
+      "exclusions": [],
+      "confidence": 0.58,
+      "depth_order": 2,
+      "attributes": {"orientation": "horizontal", "crosses": "mist-veiled occluding edge of the right silhouette rock", "note": "left end in bright mist, right end inside black rock"}
+    }
+  ]
+}

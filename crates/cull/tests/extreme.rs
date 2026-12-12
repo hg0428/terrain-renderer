@@ -1,4 +1,4 @@
-//! The F6 proof (decision 0012 §7): 100,000 items in 50 frames, 16 camera views and 4 shadow
+//! The large-scale culling proof: 100,000 items in 50 frames, 16 camera views and 4 shadow
 //! cascades each (80 cull views), 200 batches. The GPU's lists must contain the f64-exact
 //! visible set of every cull view; extras may only be items within the stated inflation of a
 //! plane, and 2,000 items are placed in a band 10⁻⁹–10⁻⁴ |c| either side of a plane to

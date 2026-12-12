@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Level 3: one GPU culling path for every drawable, across a batch of views and shadow views (decision 0012)."
+description = "Level 3: one GPU culling path for every drawable, across a batch of views and shadow views."
 
 [dependencies]
 render-core.workspace = true

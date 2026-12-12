@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 mod asset;
+mod borders;
 pub mod cook;
 mod feature;
 mod gpu;
@@ -17,6 +18,9 @@ pub mod heightmap;
 pub mod regional;
 mod stitch;
 mod stream;
+mod surface;
+
+pub use surface::{SnowState, TerrainSurface};
 
 pub use asset::{ElevationAsset, Layout, Patch, TileInfo};
 pub use feature::{PlanetTerrain, TerrainReport, TerrainSettings};

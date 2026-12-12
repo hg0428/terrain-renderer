@@ -7,7 +7,7 @@ Nothing in this plan is built unless §1 says so. Technical choices marked **(la
 ## 1. Where we are
 
 **On screen today (`apps/explorer`, Metal on an M3 Max, the only machine tested):**
-- A planet from orbit to about 10 m ground spacing: 17×17-vertex patches, flat-shaded, coloured by a height-and-slope ramp. No textures, no normal detail, level changes pop.
+- A planet from orbit to about 10 m ground spacing: 17×17-vertex patches with smooth shape normals, coloured by a height-and-slope ramp. No surface textures or fine normal detail. Level changes pop.
 - One sun with cascaded shadows out to 1 km. Nothing beyond that is shadowed. Terrain outside the camera's view casts no shadow.
 - A sky with a sun disc and aerial perspective. The current composite samples a sky table and an aerial volume. An atmosphere environment's diffuse and specular ambient both read that sky's SH each frame (no sun disc, and no prefiltered reflection).
 - Tonemapping. No anti-aliasing, no ambient occlusion, no bloom, no auto-exposure.
@@ -16,9 +16,15 @@ Nothing in this plan is built unless §1 says so. Technical choices marked **(la
 
 **Measured 2026-12-11** at the snow slice's current view, 1920×1080 ([log](plans/snow-panorama.md#capture-log)):
 - The picture is a faceted tan and green ramp. From a summit (the view the check now captures) it shows three ridge lines, then the data ends 20 km out. Nobody would take it for a photograph.
-- **Summit, settled:** 2.40 ms GPU and 2.49 ms CPU medians. A separate profiling run measured opaque terrain at 1.41 ms. On a 180° turn and return the mountains can disappear for several frames even at the default budgets (R1). The earlier 2.8 ms GPU baseline and the CPU profile below used the valley view.
-- **While streaming:** CPU 20 ms at the 99th percentile and 64 ms worst; GPU 82 ms worst. Streaming hitches are the real frame-time problem today, not the settled frame.
-- **CPU:** 70% of the calling thread is terrain preparation, and about 39% of all its samples are hashing tile keys. About 385 heap allocations per settled frame; the sources are not yet found.
+- **Summit, settled** measured 2.42 ms GPU and 2.44 ms CPU medians. A separate profiling run measured opaque terrain at 1.391 ms. Complete sibling reservations kept the summit return at 767–768 patches, up from a minimum of 31. Settled error is still 10.55 px against a 2 px target.
+- **Summit replay** recorded 1,245/1,245 GPU frames. CPU and GPU p99 were 4.37 and 3.31 ms. Startup peaked at 36.96 and 51.11 ms respectively. The holdout also hit 42.13 ms recording on frame 72.
+- **CPU preparation** during a 180° turn fell from 1.37–1.48 ms to 0.61–0.62 ms in two runs per build. Quiet allocations fell from 340 to 339. In a pre-change sample, 338 stacks passed through wgpu.
+
+**Terrain surface, 2026-12-12.** [Producer and consumer API](../crates/terrain/README.md#shared-terrain-surface). Explorer accepts a static ground and snow bake. The cooker, bounds, CPU queries, opaque pass and shadow pass share displacement. The terrain ramp uses authored depth when supplied. The existing regional data is elevation-only. The [GPU slot pool and shared edge normals](../crates/terrain/README.md#resident-surface-pages) work with both asset versions. GPU generation of positions, larger independently sampled pages, live state and optical response remain open.
+
+**Terrain lab, 2026-12-12.** The [precision study](../lab/precision-spike/README.md#terrain-placement-and-shared-edges) reproduced cracks with independently rounded patch origins and demonstrated a shared grid with zero paired edge disagreements on Metal. Explorer still calculates exact grid positions on the CPU. The tangent cube projection stays.
+
+**Geometry lab, 2026-12-12.** Keep hardware indexing available. The [grid trial](../lab/precision-spike/README.md#indexed-geometry-and-packed-shading-frames) measured 0.357–0.370 ms for a shared template with address arithmetic and 0.523–0.573 ms for packed unindexed corners at 1.18M triangles on M3 Max. The 24-byte vertex passed a synthetic shading probe. Explorer still uses its existing layouts.
 
 **Worth keeping:** the `gpu` wrapper, the precision maths, the render graph's resource and load/store handling, the feature and frame loop, the OpenPBR layer maths, the explicit-derivative material inputs, physical units and pre-exposure, cascade snapping, the atmosphere and sky tables, the capture tooling.
 
@@ -46,7 +52,7 @@ The delete lists were approved on 2026-12-11.
 | 0.3 | Cut documents | **Done.** Deleted `plan-gaps/`, `docs/plans/opaque-frame-core.md`, `docs/design/system.md`, `core-model.md`, `opaque-adjacent-interfaces.md`. Decisions 0002, 0003, 0005, 0006 and 0008 to 0012 were retired, with what was still true moved into the READMEs of `gpu`, `graph`, `render-core`, `shaders`, `material`, `lighting` and `cull`. `design/lod-and-detail.md` and `design/materials.md` are one-page sketches. `architecture.md` and `README.md` are rewritten. Kept: decisions 0001, 0004, 0007. Left: about 170 code comments still cite retired decision numbers. |
 | 0.4 | Cut tests | **Done for now.** Deleted the three allocation-equality tests (`gpu`, `graph`, `render-core`); the explorer's capture report now gives heap allocations per quiet frame. Deleted the `precision` CPU benchmark. Kept two benchmarks because open questions read them: `gpu` (table rebuild cost, 4.8) and `conformance` (per-vertex position cost, 4.1). No mutation-check gate existed as a file, so there was nothing to delete; it is a rule in the philosophy. **Still to delete when the path tracer lands (4.6):** the GPU-against-Rust-twin tests in `tools/conformance` and `crates/shaders/tests`, with the twins. |
 | 0.5 | Slice plan | **Done.** [plans/snow-panorama.md](plans/snow-panorama.md) is rewritten against §4 and §5. |
-| 0.6 | A check that runs | **Done.** On 2026-12-11 the second review's final `./check.sh` run passed layering and both captures, with 342 tests passed and 20 ignored. The gate checks only GPU median time at the summit. It passed with a 75.82 ms worst GPU frame and a terrain quality warning. See R1–R2. No CI service runs it. |
+| 0.6 | A check that runs | **Done.** On 2026-12-11 `./check.sh` passed layering, tests, fixtures, summit at three mesh budgets, holdout and photo comparison. It gates sample completeness, return and recovery stability, default summit detail regression and a 25 ms GPU median. Summit startup still reached 51.11 ms GPU. No CI service runs it. |
 
 ## 4. Core parts
 
@@ -118,13 +124,13 @@ Status: **open** (not started), **active**, **done**, **deferred** (with the rea
 | A5 | Many views multiply every pass and every full-size target; view set-up scans are quadratic in views | With the first many-view user | deferred: the game is the driver. Targets declared per pass (F§2) keep room |
 | A6 | "Stable without history" rule blocks modern techniques | 4.4; philosophy §4 | open |
 | A7 | No surface buffer for screen-space passes | 4.3 | open |
-| T1 | Terrain is CPU-built 40-byte vertices, one draw per patch, outside culling | 4.1, 4.2 | active: culling and multi-draw are done; vertices are still built on the CPU |
-| T2 | Terrain normals from screen derivatives (faceted) | 4.2 | open |
-| T3 | No morphing, horizon culling or terrain material. Shadows replay the camera's cut. | 4.2, 4.3, 4.8 | active. Terrain writes camera and body motion. Changes to the surface itself need R3. |
+| T1 | Terrain positions are generated on the CPU | 4.1, 4.2 | Active. Both raster passes use indexed storage pages. Compact grid points cost 20 B or 36 B with snow, plus 256 B per 16-quad patch for shared normals. The surface probe recovered from 644 to 767 patches minimum on return at 24 MiB. Independent sampling and GPU reconstruction remain open. |
+| T2 | Shape normals on terrain | 4.2 | Active. Displaced-grid normals and shared edge values replace per-triangle normals. Review moving LOD transitions, sharp breaks and detail below the grid spacing. |
+| T3 | No morphing, horizon culling or terrain material. Shadows replay the camera's cut. | 4.2, 4.3, 4.8 | active. Static surface pages now carry snow into the mesh and material. Terrain writes camera and body motion. Changes to the surface itself need R3. |
 | T4 | Terrain path cannot host GPU refinement | 4.2 | open |
 | E1 | One uber-shader; view-only terms recomputed per light; no depth-first pass | 4.3, 4.8 | open |
-| E2 | Cost of sky and aerial perspective | 4.7 | active. The composite reads tables. The full-screen copy remains. |
-| E3 | Fat vertex, instance, material and light records | 4.1, 4.11 | open |
+| E2 | Cost of sky and aerial perspective | 4.7 | active. The composite reads tables and directly marches the grazing band for correctness; that raises its cost. The full-screen copy remains. |
+| E3 | Fat vertex, instance, material and light records | 4.1, 4.11 | 24-byte mesh vertices passed a synthetic probe. Material fixtures, the other records and integration remain open. |
 | E4 | GPU wrapper lacks compressed formats, stencil, depth bias | 4.9, by first use | open |
 | E5 | No pipeline prewarm; creation is synchronous | 4.9 | open |
 | P1 | 64-bit position maths per vertex in every pass | 4.1 | open |
@@ -144,9 +150,9 @@ Status: **open** (not started), **active**, **done**, **deferred** (with the rea
 | O5 | Several sessions editing under different rules; uncommitted work | 0.1, 0.2; `CLAUDE.md` | active: shared rules exist; the checkpoint commit is the owner's |
 | O6 | Texture streaming would rebuild the table every frame | 4.9; lab in §9 | open |
 | O7 | Stale and contradictory documents and comments | 0.3 | active: documents cut and rewritten; about 170 code comments still cite retired decision numbers, and `mesh/lib.rs` and `lighting/lib.rs` headers are stale |
-| O8 | About 385 heap allocations per settled frame (measured twice, 2026-12-11); sources unknown | 4.10; slice 1 step 3 | open |
-| O9 | Streaming frames cost many times a settled frame: 64 ms worst CPU, 82 ms worst GPU (measured 2026-12-11) | 4.2; slice 1 steps 3 and 4 | open |
-| O10 | About 39% of calling-thread samples are hashing tile keys; terrain preparation is 70% of the thread (measured 2026-12-11) | Slice 1 step 3 | open |
+| O8 | Quiet-frame heap activity | 4.10, slice 1 step 3 | Measured. Removed the terrain shadow list copy. 339 remain, primarily in the backend. Recheck after pass consolidation. |
+| O9 | Startup and streaming hitches | 4.2, slice 1 steps 3 and 4 | Partial. The CPU spike on frame 3 is the in-flight wait for frame 1. No mesh staging on frame 1. Isolate first submission work on Metal and the intermittent holdout recording spike. |
+| O10 | Tile-key hashing dominated the old profile | Slice 1 step 3 | Faster hashing and fewer lookups in selection, stitching, page pinning and upload. Turn preparation measured 0.61–0.62 ms. |
 
 ### Found by the 2026-12-11 audits: frame and product surface
 
@@ -203,7 +209,7 @@ Status: **open** (not started), **active**, **done**, **deferred** (with the rea
 | X10 | Shader waste: the same fit evaluated twice, the whole surface struct copied per light, two `asin` per pixel for sun transmittance, repeated normalisation | 4.8; slice 1 step 9, judged by per-pass time | open |
 | X11 | Culling internals: no small-instance test, 176-byte records loaded per item and view, empty batches take a draw, draw order varies by frame | 4.1 | open |
 | X12 | The mesh vertex arena is first-fit and never merges free blocks | 4.1 (one vertex pool) | open |
-| X13 | Terrain CPU: hash sets and heaps in selection, a linear eviction scan, a report that walks every page, stitching as a fixed-point loop over hash sets | Slice 1 step 3, then 4.2 | open |
+| X13 | Terrain CPU selection and cache scans | Slice 1 step 3, then 4.2 | Partial. Page counts and deepest mesh level no longer walk the caches. One eviction scan per mesh upload batch. CPU eviction still scans per displaced page. Selection still uses sets and heaps. |
 | X14 | Known errors in the layer maths: about 26% energy lost at zero specular weight, anisotropic compensation off by up to 5% over and a third under, thin film treats RGB as XYZ, transmission reflects nothing, one function duplicated between two shader files | 4.6 shows them, 4.8 fixes them; transmission in slice 5 | open |
 | X15 | Snow: indirect light ignores the snow layer's surface reflection; no grain size, forward scattering or surface normals of its own | Slice 1 step 9 | open |
 | X16 | Sky capture and cube bakes are not spread over frames; no specular sky probe | 4.7; slice 1 step 11 | open |
@@ -234,9 +240,9 @@ These are open findings and proposed acceptance checks. The [summit log](plans/s
 
 | Id | Risk | What would close it |
 |---|---|---|
-| R1 | The selector needs all four siblings to descend. The mesh cache can evict a sibling outside the view and break the path to visible descendants. Even a stationary camera can keep uploading indefinitely under pressure. | Steps 1, 3 and 4. Reserve the complete replacement and its fallback before changing the cut. Decline unaffordable splits. Replay the return turn at 24, 12 and 6 MiB. Check every frame for lost ridge coverage, record worst recovery time and require uploads to stop at rest at a reported quality level. |
-| R2 | Profiling labels the last submission as the whole frame. Grouping by name counts four shadow cascades once in the sum. Normal capture keeps only the newest completed sample and can miss frames. | Step 1. Drain timings by frame and pass instance. Report sample coverage, separate diagnostic submissions from normal frames and reject incomplete budget runs. Keep the worst frame and its neighbours. |
-| R3 | Graph history can report valid after a pass disappears for a frame. A stationary camera also produces zero terrain motion when a page replaces its parent. | Steps 4–6. Track the last successful writer and view. Test enabled → absent → enabled. Reject history locally on changed coverage, disocclusion or invalid projection. Use a static-camera page swap and slow pan. Give moving water its own temporal signal in slice 5. |
+| R1 | The selector needs all four siblings to descend. The mesh cache can evict a sibling outside the view and break the path to visible descendants. Even a stationary camera can keep uploading indefinitely under pressure. | Steps 1, 3 and 4. Reserve the complete replacement and its fallback before changing the cut. Decline unaffordable splits. Replay the return turn at 24, 12 and 6 MiB. Check every frame for lost ridge coverage, record worst recovery time and require uploads to stop at rest at a reported quality level. **Partial.** Mesh groups are reserved through selection and uploads stop at rest at 24, 12 and 6 MiB. Pixel coverage and competing page types remain open. |
+| R2 | Profiling labels the last submission as the whole frame. Grouping by name counts four shadow cascades once in the sum. Normal capture keeps only the newest completed sample and can miss frames. | Step 1. Drain timings by frame and pass instance. Report sample coverage, separate diagnostic submissions from normal frames and reject incomplete budget runs. Keep the worst frame and its neighbours. **Fixed in headless replay.** 1,245/1,245 normal frames and 120 × 18 diagnostic passes verified, including four separate cascade ordinals. Peak images and available neighbours saved. |
+| R3 | History on skipped passes and zero terrain motion on a static-camera page swap | Steps 4–6. Graph now checks the successful writing frame per scope. Skipped and abandoned frame tests pass. Per-pixel rejection on changed coverage, disocclusion and invalid projection is open. Verify with a static-camera page swap and slow pan. Water needs a separate temporal signal in slice 5. |
 | R4 | Cooked geometric error ends at zero on leaf tiles, regardless of source spacing. It excludes stitch changes and future displacement. One pixel score cannot tell which material, caster or geometry page improves the picture most. | Steps 2–4. Measure silhouette error, normal and coverage changes against a denser cut at fixed output size. Track source limits separately. Compare marginal image improvement per byte and ms across competing requests. Include off-camera casters. |
 | R5 | The elevation catalog loads all metadata before the roots. Rosengarten already has 138,802 entries in 24,750,360 bytes of JSON and 34,699 separate detail pages. A payload budget misses this cost. | Before the wide cook, measure first usable frame including open, peak host bytes and reads on a representative region. Compare indexed packs with a resident coarse directory and paged subtree metadata. |
 | R6 | The proposed resolve keeps the full material only for direct light. Later indirect and reflection passes have no coat normal, anisotropy frame or snow interface in the surface buffer. Mesh shading also passes the interpolated normal as the geometric normal. | Steps 2, 5 and 9. Test mapped rock, snow and a coated mesh under a moving bright sky. Preserve the face normal separately. Compare fused lighting, compact per-lobe data and selective material re-evaluation. Include all downstream traffic and compare equal images with forward. |
@@ -245,7 +251,7 @@ These are open findings and proposed acceptance checks. The [summit log](plans/s
 | R9 | A global frame-input group can recreate today's coupling. Sky bakes declare all lighting reads, including the environment they help produce. Atmospheric SH uses the first view sharing a slot. | Steps 4–5. Derive each pass's bindings and graph reads from the same typed subset. Distinguish shared atmosphere parameters from view-dependent lighting. Reverse the order of two cameras at different heights and require unchanged lighting for each. |
 | R10 | The horizon sketch samples 16 directions, 22.5° apart. A narrow peak can fall between directions or a broad maximum can close a pass. A single sun angle hides this. | Step 7. Move the sun across a narrow saddle and across the last cascade. Compare the shadow edge against direct heightfield traces. Use the cache for broad sky visibility and refine ambiguous sun rays. |
 | R11 | The water sketch refracts colour that already includes air to the bed. That segment should pass through water. A camera ray's bed point also need not be the refracted ray's hit. | Before fixing the media outputs, distinguish surface radiance from path transmittance and in-scattering. In slice 5 compare shallow pebbles at grazing angles in clear air and fog against the reference. Check air is applied once to the water surface. |
-| R12 | A panorama can pass the still test while the first turn fails. Picking the render consistently without being able to explain why currently counts as a pass. | Step 1 onward. Keep a second, untuned view and light, a slow pan and a turn. Review clips at playback speed and stills at output size. Record blinded picks separately from explanations. A repeatable tell stays open. |
+| R12 | A panorama can pass the still test while the first turn fails. Picking the render consistently without being able to explain why currently counts as a pass. | Step 1 onward. Keep a second, untuned view and light, a slow pan and a turn. Review clips at playback speed and stills at output size. Record blinded picks separately from explanations. A repeatable tell stays open. **Partial.** Untuned holdout, slow pan, return and still sheet run in the check. Playback and blinded review remain open. |
 
 **Where the foundation design takes these up:** R1, R4, R5 in F§4. R2, R12 in F§9 and F§11. R3 in F§7. R6 in F§2 and F§8. R7 in F§5. R8 in F§3. R9 in F§6 and F§9. R10 in F§5. R11 in F§2 and F§6. The recommended order is taken into the [slice plan](plans/snow-panorama.md#steps).
 
@@ -317,7 +323,7 @@ The techniques, sizes, rejected alternatives and gates for these are in the sket
 | Far shadows and sky visibility taps | 0.3 | Not built |
 | Ambient occlusion | 1.0 | Not built |
 | Indirect light | 3.0 | Not built |
-| Sky and aerial perspective | 0.5 | 0.6 |
+| Sky and aerial perspective | 0.5 | About 0.9 in the current noisy isolated-pass measurement |
 | Volumetrics | 3.5 | Not built |
 | Clouds | 2.5 | Not built |
 | Water, its reflections and caustics | 3.5 | Not built |
@@ -327,24 +333,27 @@ The techniques, sizes, rejected alternatives and gates for these are in the sket
 
 - The lines sum to more than 25 ms. No photograph uses every line at once; each slice's scene must fit in 25 ms with the lines it uses.
 - A scene over budget degrades its costliest line first, and the frame report says so.
-- **CPU:** under 3 ms on the calling thread and no heap allocation in a settled frame. Today: 2.1 to 2.9 ms and about 385 allocations settled; 20 ms at the 99th percentile while streaming.
-- **Streaming:** a frame that streams must fit the same 25 ms. Today the worst is 64 ms CPU and 82 ms GPU.
+- **CPU** target under 3 ms on the calling thread and no heap allocation in a settled frame. Two summit runs measured 2.41 and 2.48 ms settled medians with 339 allocations.
+- **Streaming** must fit the same 25 ms. In the alternating summit runs, the two new-build GPU peaks were 55.07 and 49.12 ms on frame 1. The slowest frame with mesh staging took 3.90 ms GPU. Keep both numbers visible.
 
 ## 9. Lab questions
 
 | Question | Needed by |
 |---|---|
 | Ray query on the M3: **answered 2026-12-11** (F§13). Still open: incoherent rays, the cause of the intermittent all-miss image | 4.5, 4.6, 4.7 |
-| Whole lit frame through a visibility buffer against forward shading, on the first snow-and-rock patch and a coated mesh, with motion, shadows, sky light and history on. Forward stays until it loses (F§2) | 4.3; before slice 1 step 5 |
-| What passes after the resolve need: light applied only in the resolve, a two-interface surface buffer, or re-evaluation (F§2, R6) | 4.3; with the row above |
-| Packed vertices read by index: cost, and whether the packed shading frame shows (F§3) | 4.1; before slice 1 step 4 |
+| Whole lit frame through a visibility buffer against forward shading, with motion, shadows, sky light and history on: it must fit the budget on the first snow-and-rock patch with a coated mesh, and win on a dense scene. The M3 favours forward on sparse scenes. Forward stays until both hold (F§2) | 4.3; before slice 1 step 5 |
+| Whether a two-lobe surface buffer is enough for passes after the resolve, or reflections must re-evaluate the material (F§2, R6) | 4.3; with the row above |
+| Indexed grid and synthetic frame measured 2026-12-12 (F§3, §13). Compare indexed draws, unindexed pieces and mesh shaders on irregular meshes. Check packed frames on material references | 4.1; before slice 1 step 4 |
 | Page size; pack files with paged metadata against today's layout: first usable frame, peak memory, reads (F§4, R5) | 4.2; before wide-area data is cooked |
-| Return turn at 24, 12 and 6 MiB with the transactional cut (F§4, R1) | 4.2; slice 1 steps 1 and 4 |
-| A generated `switch` over registered shading models against a hard-wired call (F§9) | 4.8; slice 1 step 5 |
+| Return turn at 24, 12 and 6 MiB with sampling that falls back to an ancestor page, two page kinds competing (F§4, R1) | 4.2; slice 1 steps 1 and 4 |
+| Generated dispatch with every planned shading model stubbed: compile time, shader size, resolve time (F§9) |
+| Scattered rays through ray query, and traced-set size with an anchored structure (F§5) | 4.5; before any real-time traced effect |
+| Whether composed-material pages earn their place on steep ground (F§8) | 4.8; slice 1 step 9 |
+| Depth of field before or after a combined upscaler (F§2) | Slice 4 | 4.8; slice 1 step 5 |
 | Block compression of refiner output on the GPU (F§4) | 4.2; slice 1 step 9 |
-| Working colour space: sunset sky and green bounce in Rec.709 and ACEScg (F§15) | Slice 1 step 11 |
-| Seam cracks with patch-local vertices against the exact per-vertex path; integer heights on a grid shared by a level | 4.2; before slice 1 step 4 |
-| Cube-to-sphere mapping: the cooker's current warp (corner cells stretched about 1.4×) against the relaxed mapping | 4.2; before wide-area data is cooked |
+| Working colour space: one bounce case computed spectrally offline, against Rec.709 and ACEScg (F§15) | Slice 1 step 11 |
+| Seam cracks with patch-local vertices on smooth snow in grazing light | Measured 2026-12-12, F§13. Reject independent float offsets and per-page height ranges at shared borders. Test the common evaluation cell with morph and fallback in 4.2. |
+| Cube-to-sphere mapping | Measured 2026-12-12, F§13. Keep the tangent mapping for 4.2. COBE CSC improved area uniformity but increased peak directional spacing. |
 | Per-pass GPU times in a normal frame through a native counter path | 4.10 |
 | FSR port against MetalFX through a native path | 4.4 |
 | Probe volume against per-pixel gather against radiance cascades, on cost and on the forest scene | 4.7; end of slice 2 |

@@ -13,7 +13,7 @@ use render_core::{
     BuildContext, Camera, FeatureError, FrameDesc, Phase, Placement, Projection, RegisterContext,
     RenderFeature, Renderer, RendererDesc, SpaceDesc, SpaceMotion, Target, ViewDesc,
 };
-use terrain::{ElevationAsset, Layout, PlanetTerrain, TerrainSettings, cook};
+use terrain::{ElevationAsset, Layout, PlanetTerrain, TerrainSettings, SnowState, TerrainSurface, cook};
 
 struct Temp(PathBuf);
 
@@ -23,7 +23,7 @@ impl Drop for Temp {
     }
 }
 
-fn elevation_asset() -> (Arc<ElevationAsset>, Temp) {
+fn elevation_asset(state: Option<SnowState>) -> (Arc<ElevationAsset>, Temp) {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -32,14 +32,17 @@ fn elevation_asset() -> (Arc<ElevationAsset>, Temp) {
         Temp(std::env::temp_dir().join(format!("terrain-render-{}-{stamp}", std::process::id())));
     std::fs::create_dir(&temporary.0).unwrap();
     let directory = temporary.0.join("elevation");
-    cook::bake(
-        &directory,
-        Layout::new(150_000.0, 8).unwrap(),
-        3,
-        |dir| 750.0 * (13.0 * dir.x).sin() * (9.0 * dir.y + dir.z * 14.0).sin(),
-        |_| true,
-    )
-    .unwrap();
+    let layout = Layout::new(150_000.0, 8).unwrap();
+    let height = |dir: DVec3| 750.0 * (13.0 * dir.x).sin() * (9.0 * dir.y + dir.z * 14.0).sin();
+    if let Some(snow) = state {
+        cook::bake_surface(&directory, layout, 3, |dir| TerrainSurface {
+            // Above the legacy snow line. Authored bare columns must still expose rock.
+            ground_m: 5000.0 + height(dir) as f32,
+            snow,
+        }, |_| true).unwrap();
+    } else {
+        cook::bake(&directory, layout, 3, height, |_| true).unwrap();
+    }
 
     let (tx, rx) = mpsc::sync_channel(1);
     // Keep the archive until the test returns, since detail pages are read during rendering.
@@ -77,7 +80,25 @@ impl RenderFeature for Abort {
 
 #[test]
 fn staged_uploads_are_committed_only_after_submit_and_moving_stitched_views_have_no_holes() {
-    let (asset, _archive) = elevation_asset();
+    render_crossing(None);
+}
+
+// A changed vertex stride must preserve seams and deliver authored depth to the lit material.
+#[test]
+fn snow_survives_abandoned_uploads_and_stitched_draws() {
+    let bare = render_crossing(Some(SnowState::BARE));
+    let snow = render_crossing(Some(SnowState {
+        depth_m: 1.25, density_kg_m3: 300.0, grain_radius_m: 0.0003, crust: 0.25,
+    }));
+    let mean_green = |pixels: &[u8]| {
+        pixels.chunks_exact(4).map(|p| f64::from(p[1])).sum::<f64>() / (pixels.len() / 4) as f64
+    };
+    assert!(mean_green(&snow) > mean_green(&bare) + 20.0,
+        "authored snow should cover the rocky terrain");
+}
+
+fn render_crossing(state: Option<SnowState>) -> Vec<u8> {
+    let (asset, _archive) = elevation_asset(state);
     let device =
         Device::new(&DeviceDesc::default()).expect("GPU with the common renderer features");
     let mut core = Renderer::new(&device, RendererDesc::default()).unwrap();
@@ -100,7 +121,7 @@ fn staged_uploads_are_committed_only_after_submit_and_moving_stitched_views_have
     });
     core.add_feature(lighting).unwrap();
     let settings = TerrainSettings {
-        upload_bytes: (asset.layout().patch_len() * 40) as u64,
+        upload_bytes: (asset.layout().patch_len() * if state.is_some() { 36 } else { 20 }) as u64,
         ..TerrainSettings::default()
     };
     let radius = asset.layout().radius();
@@ -135,7 +156,7 @@ fn staged_uploads_are_committed_only_after_submit_and_moving_stitched_views_have
                 camera: Camera {
                     placement: Placement {
                         space,
-                        position: radial * (radius + 9_000.0),
+                        position: radial * (radius + if state.is_some() { 14_000.0 } else { 9_000.0 }),
                         rotation: DQuat::from_mat3(&DMat3::from_cols(right, up, radial)),
                     },
                     projection: Projection::Perspective {
@@ -228,4 +249,5 @@ fn staged_uploads_are_committed_only_after_submit_and_moving_stitched_views_have
         pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 10),
         "shared direct lighting should illuminate the terrain"
     );
+    pixels
 }

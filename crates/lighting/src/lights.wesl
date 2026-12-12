@@ -169,8 +169,12 @@ fn environment_surface(s: SurfaceSample, slot: u32, v: vec3f) -> LitSample {
     lit.diffuse = q.diffuse.weight * environment_irradiance(slot, q.diffuse.dir);
     let hs = saturate(1.0 + 1.1 * dot(q.specular.dir, ng));
     let hc = saturate(1.0 + 1.1 * dot(q.coat.dir, ng));
+    let he0 = saturate(1.0 + 1.1 * dot(q.env0.dir, ng));
+    let he1 = saturate(1.0 + 1.1 * dot(q.env1.dir, ng));
     lit.specular = q.specular.weight * environment_radiance(slot, q.specular.dir, q.specular.roughness) * (hs * hs)
         + q.coat.weight * environment_radiance(slot, q.coat.dir, q.coat.roughness) * (hc * hc)
+        + q.env0.weight * environment_radiance(slot, q.env0.dir, q.env0.roughness) * (he0 * he0)
+        + q.env1.weight * environment_radiance(slot, q.env1.dir, q.env1.roughness) * (he1 * he1)
         + q.fuzz.weight * environment_irradiance(slot, q.fuzz.dir);
     return lit;
 }
@@ -288,6 +292,13 @@ fn sun_transmittance(view: u32, p: vec3f, toward: vec3f, angular_radius: f32) ->
 // pixels. (A representative-point treatment would also move the highlight's centre; at the
 // Sun's 4.65 mrad it is the size, not the position, that matters.)
 fn light_surface(s: SurfaceSample, view: u32, v: vec3f) -> LitSample {
+    return light_surface_with_receiver(s, view, v, s.geom.geometric_normal);
+}
+
+// A smooth reconstructed surface can be rasterized by a much coarser plane.
+// Use that plane only for the shadow atlas offset and slope bias. Clipping
+// direct light against its normal makes the terminator jump per triangle.
+fn light_surface_with_receiver(s: SurfaceSample, view: u32, v: vec3f, receiver: vec3f) -> LitSample {
     var lit = LitSample(vec3f(0.0), vec3f(0.0), layered_emission(s, v), vec3f(0.0));
     let range = light_range(view);
     if range.z != NO_ENVIRONMENT && range.z < MAX_ENVIRONMENTS {
@@ -301,7 +312,7 @@ fn light_surface(s: SurfaceSample, view: u32, v: vec3f) -> LitSample {
         let l = record.toward;
         // Nothing reaches a surface from behind its true geometry.
         if dot(s.geom.geometric_normal, l) <= 0.0 { continue; }
-        let visibility = shadow_visibility(record, s.geom.position, s.geom.geometric_normal, view_distance);
+        let visibility = shadow_visibility(record, s.geom.position, receiver, view_distance);
         if visibility <= 0.0 { continue; }
         var e = record.illuminance * visibility;
         if (record.flags & LIGHT_TRANSMITTED) != 0u {
@@ -314,6 +325,8 @@ fn light_surface(s: SurfaceSample, view: u32, v: vec3f) -> LitSample {
         let floor_roughness = sqrt(record.angular_radius);
         sl.base.specular_roughness = max(sl.base.specular_roughness, floor_roughness);
         sl.coat.roughness = max(sl.coat.roughness, floor_roughness);
+        sl.env0.roughness = max(sl.env0.roughness, floor_roughness);
+        sl.env1.roughness = max(sl.env1.roughness, floor_roughness);
         let r = layered_reflection(sl, l, v);
         lit.diffuse += r.diffuse * e;
         lit.specular += r.specular * e;

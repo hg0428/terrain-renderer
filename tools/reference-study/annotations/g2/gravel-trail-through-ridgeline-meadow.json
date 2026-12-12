@@ -1,0 +1,809 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {
+    "file": "reference-images/gravel-trail-through-ridgeline-meadow.png",
+    "width": 2048,
+    "height": 1366
+  },
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": [
+      "display-referred 8-bit; not scene luminance; no physical units inferable"
+    ]
+  },
+  "annotator": "g2",
+  "regions": [
+    {
+      "id": "detail_near_meadow_left",
+      "label": "near_meadow_grass_detail",
+      "question": "How much octave-band structure is present in the nearest meadow grass?",
+      "polygon": [
+        [
+          30,
+          1000
+        ],
+        [
+          330,
+          970
+        ],
+        [
+          390,
+          1340
+        ],
+        [
+          20,
+          1345
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.86,
+      "depth_order": 1,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "meadow_grass",
+        "detail_series": "meadow_depth",
+        "lighting": "soft daylight"
+      }
+    },
+    {
+      "id": "detail_near_trail",
+      "label": "near_gravel_trail_detail",
+      "question": "How much octave-band structure is present in the nearest gravel trail?",
+      "polygon": [
+        [
+          470,
+          1030
+        ],
+        [
+          760,
+          1010
+        ],
+        [
+          830,
+          1345
+        ],
+        [
+          430,
+          1345
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.88,
+      "depth_order": 1,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "trail_gravel_and_stones",
+        "detail_series": "trail_depth",
+        "lighting": "soft daylight"
+      }
+    },
+    {
+      "id": "detail_mid_meadow_right",
+      "label": "mid_meadow_detail",
+      "question": "How much octave-band structure persists in the mid-depth meadow?",
+      "polygon": [
+        [
+          880,
+          650
+        ],
+        [
+          1300,
+          620
+        ],
+        [
+          1450,
+          850
+        ],
+        [
+          960,
+          930
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 2,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "meadow_grass_and_shrub",
+        "detail_series": "meadow_depth",
+        "lighting": "soft daylight"
+      }
+    },
+    {
+      "id": "detail_mid_trail",
+      "label": "mid_gravel_trail_detail",
+      "question": "How much octave-band structure persists in the mid-depth gravel trail?",
+      "polygon": [
+        [
+          500,
+          650
+        ],
+        [
+          700,
+          620
+        ],
+        [
+          790,
+          920
+        ],
+        [
+          520,
+          970
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 2,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "trail_gravel_and_slabs",
+        "detail_series": "trail_depth",
+        "lighting": "soft daylight"
+      }
+    },
+    {
+      "id": "detail_distant_meadow_ridge",
+      "label": "distant_meadow_ridge_detail",
+      "question": "How much octave-band structure remains visible in the distant meadow ridge?",
+      "polygon": [
+        [
+          450,
+          430
+        ],
+        [
+          1050,
+          390
+        ],
+        [
+          1200,
+          550
+        ],
+        [
+          520,
+          620
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 3,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "distant_meadow",
+        "detail_series": "meadow_depth",
+        "lighting": "soft daylight"
+      }
+    },
+    {
+      "id": "detail_distant_forest_slope",
+      "label": "distant_forest_slope_detail",
+      "question": "How much octave-band structure remains visible on the distant forested slope?",
+      "polygon": [
+        [
+          120,
+          300
+        ],
+        [
+          620,
+          220
+        ],
+        [
+          1100,
+          330
+        ],
+        [
+          1080,
+          430
+        ],
+        [
+          150,
+          440
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.74,
+      "depth_order": 4,
+      "attributes": {
+        "role": "detail_patch",
+        "surface": "conifer_forest",
+        "detail_series": "forest_depth",
+        "lighting": "soft daylight"
+      }
+    },
+    {
+      "id": "terrain_right_meadow_coverage",
+      "label": "right_meadow_shrub_tree_terrain",
+      "question": "What fraction of this right-hand meadow slope is occupied by grass, shrubs and trees?",
+      "polygon": [
+        [
+          950,
+          590
+        ],
+        [
+          1440,
+          500
+        ],
+        [
+          1690,
+          760
+        ],
+        [
+          1400,
+          1080
+        ],
+        [
+          970,
+          1000
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.72,
+      "depth_order": 2,
+      "attributes": {
+        "role": "terrain_region",
+        "coverage_mode": "dominant_cover_approximation",
+        "surface": "meadow_shrub_tree_mosaic"
+      }
+    },
+    {
+      "id": "cover_right_grass",
+      "label": "meadow_grass_cover",
+      "question": "What fraction of the right-hand meadow slope is covered by grass?",
+      "polygon": [
+        [
+          880,
+          680
+        ],
+        [
+          1250,
+          580
+        ],
+        [
+          1480,
+          770
+        ],
+        [
+          1280,
+          1010
+        ],
+        [
+          900,
+          950
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.76,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_right_meadow_coverage",
+        "cover_class": "meadow_grass",
+        "surface": "meadow_grass"
+      }
+    },
+    {
+      "id": "cover_right_shrub_upper",
+      "label": "shrub_cover_upper",
+      "question": "What fraction of the right-hand meadow slope is covered by shrubs?",
+      "polygon": [
+        [
+          1150,
+          500
+        ],
+        [
+          1500,
+          480
+        ],
+        [
+          1600,
+          650
+        ],
+        [
+          1230,
+          720
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.56,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_right_meadow_coverage",
+        "cover_class": "shrub",
+        "surface": "low_shrubs"
+      }
+    },
+    {
+      "id": "cover_right_shrub_lower",
+      "label": "shrub_cover_lower",
+      "question": "What fraction of the right-hand meadow slope is covered by shrubs?",
+      "polygon": [
+        [
+          1230,
+          700
+        ],
+        [
+          1580,
+          690
+        ],
+        [
+          1500,
+          900
+        ],
+        [
+          1170,
+          900
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.52,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_right_meadow_coverage",
+        "cover_class": "shrub",
+        "surface": "low_shrubs"
+      }
+    },
+    {
+      "id": "cover_right_trees",
+      "label": "tree_cover",
+      "question": "What fraction of the right-hand meadow slope is covered by trees?",
+      "polygon": [
+        [
+          1420,
+          500
+        ],
+        [
+          1690,
+          740
+        ],
+        [
+          1510,
+          860
+        ],
+        [
+          1380,
+          650
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.52,
+      "depth_order": 2,
+      "attributes": {
+        "role": "cover_patch",
+        "coverage_parent": "terrain_right_meadow_coverage",
+        "cover_class": "trees",
+        "surface": "conifer_trees"
+      }
+    },
+    {
+      "id": "trail_near_patch",
+      "label": "near_gravel_trail_surface",
+      "question": "How does the near gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+      "polygon": [
+        [
+          500,
+          1080
+        ],
+        [
+          735,
+          1060
+        ],
+        [
+          790,
+          1290
+        ],
+        [
+          470,
+          1310
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.9,
+      "depth_order": 1,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "trail_meadow_near",
+        "compare_side": "trail_gravel",
+        "measurement_question": "How does the near gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+        "same_cover": false,
+        "surface": "gravel_trail"
+      }
+    },
+    {
+      "id": "meadow_near_left_patch",
+      "label": "near_meadow_left_of_trail",
+      "question": "How does the near gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+      "polygon": [
+        [
+          250,
+          1080
+        ],
+        [
+          440,
+          1060
+        ],
+        [
+          460,
+          1300
+        ],
+        [
+          220,
+          1320
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.86,
+      "depth_order": 1,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "trail_meadow_near",
+        "compare_side": "meadow_grass",
+        "measurement_question": "How does the near gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+        "same_cover": false,
+        "surface": "meadow_grass"
+      }
+    },
+    {
+      "id": "meadow_near_right_patch",
+      "label": "near_meadow_right_of_trail",
+      "question": "How does the near gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+      "polygon": [
+        [
+          800,
+          1040
+        ],
+        [
+          1030,
+          1010
+        ],
+        [
+          1080,
+          1250
+        ],
+        [
+          830,
+          1280
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.84,
+      "depth_order": 1,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "trail_meadow_near",
+        "compare_side": "meadow_grass",
+        "measurement_question": "How does the near gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+        "same_cover": false,
+        "surface": "meadow_grass"
+      }
+    },
+    {
+      "id": "trail_mid_patch",
+      "label": "mid_gravel_trail_surface",
+      "question": "How does the mid-depth gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+      "polygon": [
+        [
+          535,
+          700
+        ],
+        [
+          710,
+          680
+        ],
+        [
+          760,
+          900
+        ],
+        [
+          555,
+          930
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.86,
+      "depth_order": 2,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "trail_meadow_mid",
+        "compare_side": "trail_gravel",
+        "measurement_question": "How does the mid-depth gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+        "same_cover": false,
+        "surface": "gravel_trail"
+      }
+    },
+    {
+      "id": "meadow_mid_patch",
+      "label": "mid_meadow_beside_trail",
+      "question": "How does the mid-depth gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+      "polygon": [
+        [
+          850,
+          680
+        ],
+        [
+          1080,
+          650
+        ],
+        [
+          1150,
+          870
+        ],
+        [
+          880,
+          920
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.8,
+      "depth_order": 2,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "trail_meadow_mid",
+        "compare_side": "meadow_grass",
+        "measurement_question": "How does the mid-depth gravel trail compare with adjacent meadow in luminance, colour and saturation?",
+        "same_cover": false,
+        "surface": "meadow_grass"
+      }
+    },
+    {
+      "id": "boundary_slabgravel_rock",
+      "label": "rock_side_of_slab_gravel_boundary",
+      "question": "How large and sharp is the luminance and colour step where an embedded rock slab meets trail gravel?",
+      "polygon": [
+        [
+          640,
+          750
+        ],
+        [
+          672,
+          750
+        ],
+        [
+          752,
+          900
+        ],
+        [
+          720,
+          900
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.68,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "slab_gravel_mid",
+        "boundary_side": "bare_rock",
+        "surface": "embedded_rock_slab"
+      }
+    },
+    {
+      "id": "boundary_slabgravel_gravel",
+      "label": "gravel_side_of_slab_boundary",
+      "question": "How large and sharp is the luminance and colour step where an embedded rock slab meets trail gravel?",
+      "polygon": [
+        [
+          688,
+          750
+        ],
+        [
+          720,
+          750
+        ],
+        [
+          800,
+          900
+        ],
+        [
+          768,
+          900
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.7,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "slab_gravel_mid",
+        "boundary_side": "trail_gravel",
+        "surface": "trail_gravel"
+      }
+    },
+    {
+      "id": "boundary_slabgravel_lane",
+      "label": "slab_gravel_boundary_lane",
+      "question": "How large and sharp is the luminance and colour step where an embedded rock slab meets trail gravel?",
+      "polygon": [
+        [
+          632,
+          750
+        ],
+        [
+          728,
+          750
+        ],
+        [
+          808,
+          900
+        ],
+        [
+          712,
+          900
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.66,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_lane",
+        "boundary_group": "slab_gravel_mid"
+      }
+    },
+    {
+      "id": "boundary_slabveg_vegetation",
+      "label": "vegetation_side_of_slab_boundary",
+      "question": "How large and sharp is the luminance and colour step where an embedded rock slab meets vegetation?",
+      "polygon": [
+        [
+          560,
+          720
+        ],
+        [
+          588,
+          720
+        ],
+        [
+          644,
+          860
+        ],
+        [
+          616,
+          860
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.57,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "slab_vegetation_mid",
+        "boundary_side": "vegetation",
+        "surface": "trail_edge_vegetation"
+      }
+    },
+    {
+      "id": "boundary_slabveg_rock",
+      "label": "rock_side_of_slab_vegetation_boundary",
+      "question": "How large and sharp is the luminance and colour step where an embedded rock slab meets vegetation?",
+      "polygon": [
+        [
+          620,
+          720
+        ],
+        [
+          648,
+          720
+        ],
+        [
+          704,
+          860
+        ],
+        [
+          676,
+          860
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.58,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_strip",
+        "boundary_group": "slab_vegetation_mid",
+        "boundary_side": "bare_rock",
+        "surface": "embedded_rock_slab"
+      }
+    },
+    {
+      "id": "boundary_slabveg_lane",
+      "label": "slab_vegetation_boundary_lane",
+      "question": "How large and sharp is the luminance and colour step where an embedded rock slab meets vegetation?",
+      "polygon": [
+        [
+          550,
+          720
+        ],
+        [
+          658,
+          720
+        ],
+        [
+          714,
+          860
+        ],
+        [
+          606,
+          860
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.54,
+      "depth_order": 2,
+      "attributes": {
+        "role": "boundary_lane",
+        "boundary_group": "slab_vegetation_mid"
+      }
+    },
+    {
+      "id": "flower_yellow_patch",
+      "label": "yellow_flower_patch",
+      "question": "How do yellow meadow flowers compare with surrounding grass in colour direction and saturation?",
+      "polygon": [
+        [
+          1120,
+          750
+        ],
+        [
+          1270,
+          740
+        ],
+        [
+          1300,
+          880
+        ],
+        [
+          1140,
+          900
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.74,
+      "depth_order": 2,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "yellow_flower_grass",
+        "compare_side": "yellow_flower_patch",
+        "measurement_question": "How do yellow meadow flowers compare with surrounding grass in colour direction and saturation?",
+        "same_cover": false,
+        "surface": "yellow_flowers_in_grass"
+      }
+    },
+    {
+      "id": "flower_grass_reference",
+      "label": "flower_sparse_grass_reference_for_yellow_flowers",
+      "question": "How do yellow meadow flowers compare with surrounding grass in colour direction and saturation?",
+      "polygon": [
+        [
+          1300,
+          850
+        ],
+        [
+          1450,
+          830
+        ],
+        [
+          1500,
+          1000
+        ],
+        [
+          1340,
+          1030
+        ]
+      ],
+      "exclusions": [],
+      "confidence": 0.55,
+      "depth_order": 2,
+      "attributes": {
+        "role": "comparison_patch",
+        "compare_group": "yellow_flower_grass",
+        "compare_side": "meadow_grass_reference",
+        "measurement_question": "How do yellow meadow flowers compare with surrounding grass in colour direction and saturation?",
+        "same_cover": false,
+        "surface": "meadow_grass"
+      }
+    }
+  ]
+}

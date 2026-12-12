@@ -10,6 +10,7 @@ description = "Elevation tiles, a cooker, and host-driven terrain streaming"
 heightmap = ["dep:image"]
 
 [dependencies]
+foldhash.workspace = true
 bytemuck.workspace = true
 crc32fast = "1"
 glam.workspace = true

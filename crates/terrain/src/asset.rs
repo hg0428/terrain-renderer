@@ -1,9 +1,10 @@
-use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use foldhash::{HashMap, HashMapExt};
 use glam::DVec3;
+use crate::{SnowState, TerrainSurface};
 use host::Io;
 use lod::{CubeFace, Sphere, TileKey};
 use serde::{Deserialize, Serialize};
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const CATALOG_FILE: &str = "catalog.json";
 pub(crate) const ROOT_FILE: &str = "roots.bin";
 pub(crate) const VERSION: u32 = 1;
+pub(crate) const SURFACE_VERSION: u32 = 2;
 
 pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.into())
@@ -21,6 +23,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
 pub struct Layout {
     radius: f64,
     quads: u32,
+    pub(crate) snow: bool,
 }
 
 impl Layout {
@@ -36,7 +39,7 @@ impl Layout {
                 "expected a positive finite radius and a power-of-two grid of 2–256 quads",
             ));
         }
-        Ok(Self { radius, quads })
+        Ok(Self { radius, quads, snow: false })
     }
 
     /// Reference sea-level radius, in metres.
@@ -54,8 +57,13 @@ impl Layout {
         ((self.quads + 1) * (self.quads + 1)) as usize
     }
 
+    /// Whether this asset supplies explicit physical snow state, including bare samples.
+    pub fn has_snow_state(self) -> bool {
+        self.snow
+    }
+
     pub(crate) fn page_bytes(self, count: usize) -> usize {
-        self.patch_len() * count * size_of::<f32>()
+        self.patch_len() * count * (size_of::<f32>() + if self.snow { size_of::<SnowState>() } else { 0 })
     }
 }
 
@@ -82,17 +90,10 @@ pub struct Patch<'a> {
     key: TileKey,
     layout: Layout,
     heights: &'a [f32],
+    snow: Option<&'a [SnowState]>,
 }
 
 impl<'a> Patch<'a> {
-    pub(crate) fn new(key: TileKey, layout: Layout, heights: &'a [f32]) -> Self {
-        Self {
-            key,
-            layout,
-            heights,
-        }
-    }
-
     /// Address of this patch.
     pub fn key(self) -> TileKey {
         self.key
@@ -103,16 +104,31 @@ impl<'a> Patch<'a> {
         self.layout
     }
 
-    /// Elevations in metres, row-major, with both endpoints on each axis.
+    /// Bare elevations in metres, row-major, with both endpoints on each axis.
     pub fn heights(self) -> &'a [f32] {
         self.heights
     }
 
-    /// Cartesian position of one grid vertex, including its elevation.
+    pub(crate) fn snow_columns(self) -> Option<&'a [SnowState]> {
+        self.snow
+    }
+
+    /// Ground and snow from the same resident patch, including both grid edges.
+    pub fn surface(self, x: u32, y: u32) -> Option<TerrainSurface> {
+        if x > self.layout.quads || y > self.layout.quads {
+            return None;
+        }
+        let i = (y * (self.layout.quads + 1) + x) as usize;
+        Some(TerrainSurface {
+            ground_m: self.heights[i],
+            snow: self.snow.map_or(SnowState::BARE, |columns| columns[i]),
+        })
+    }
+
+    /// Cartesian position including all physical displacement, in body-local metres.
     pub fn position(self, x: u32, y: u32) -> Option<DVec3> {
         let dir = self.key.sample(x, y, self.layout.quads)?;
-        let h = self.heights[(y * (self.layout.quads + 1) + x) as usize];
-        Some(dir * (self.layout.radius + f64::from(h)))
+        Some(self.surface(x, y)?.position(self.layout, dir))
     }
 }
 
@@ -164,13 +180,14 @@ impl Catalog {
     fn decode(bytes: &[u8]) -> io::Result<Self> {
         let disk: DiskCatalog = serde_json::from_slice(bytes)
             .map_err(|err| invalid(format!("elevation catalog: {err}")))?;
-        if disk.version != VERSION {
+        if !matches!(disk.version, VERSION | SURFACE_VERSION) {
             return Err(invalid(format!(
                 "unsupported elevation catalog version {}",
                 disk.version
             )));
         }
-        let layout = Layout::new(disk.radius, disk.quads)?;
+        let mut layout = Layout::new(disk.radius, disk.quads)?;
+        layout.snow = disk.version == SURFACE_VERSION;
         let mut metadata = HashMap::with_capacity(disk.tiles.len());
         for tile in disk.tiles {
             let key = CubeFace::ALL
@@ -222,10 +239,11 @@ impl Catalog {
     }
 }
 
-/// One decoded page, with all its sibling samples owned by the same allocation.
+/// One decoded page, with all siblings residing together.
 #[derive(Debug)]
 pub(crate) struct Page {
-    pub(crate) samples: Box<[f32]>,
+    samples: Box<[f32]>,
+    snow: Option<Box<[SnowState]>>,
 }
 
 impl Page {
@@ -244,29 +262,44 @@ impl Page {
         if crc32fast::hash(&bytes) != crc {
             return Err(invalid("elevation page checksum mismatch"));
         }
-        let mut samples = Vec::with_capacity(layout.patch_len() * count);
-        for word in bytes.as_chunks::<4>().0 {
-            let value = f32::from_le_bytes(*word);
-            if !value.is_finite()
-                || !(layout.radius + f64::from(value)).is_finite()
-                || layout.radius + f64::from(value) <= 0.0
-            {
-                return Err(invalid("elevation page has an invalid radial height"));
+        let len = layout.patch_len() * count;
+        let mut samples = Vec::with_capacity(len);
+        let mut snow = layout.snow.then(|| Vec::with_capacity(len));
+        for patch in bytes.chunks_exact(layout.page_bytes(1)) {
+            let (ground, state) = patch.split_at(layout.patch_len() * size_of::<f32>());
+            let mut words = state.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w));
+            for word in ground.as_chunks::<4>().0 {
+                let ground_m = f32::from_le_bytes(*word);
+                let column = if let Some(columns) = &mut snow {
+                    // The checked patch length reserves four words per ground sample.
+                    let [depth_m, density_kg_m3, grain_radius_m, crust] =
+                        std::array::from_fn(|_| words.next().expect("checked surface page size"));
+                    let value = SnowState { depth_m, density_kg_m3, grain_radius_m, crust };
+                    columns.push(value);
+                    value
+                } else {
+                    SnowState::BARE
+                };
+                if !(TerrainSurface { ground_m, snow: column }).is_valid(layout) {
+                    return Err(invalid("invalid ground or snow in terrain page"));
+                }
+                samples.push(ground_m);
             }
-            samples.push(value);
         }
         Ok(Self {
             samples: samples.into_boxed_slice(),
+            snow: snow.map(Vec::into_boxed_slice),
         })
     }
 
     pub(crate) fn patch(&self, key: TileKey, slot: usize, layout: Layout) -> Patch<'_> {
         let start = slot * layout.patch_len();
-        Patch::new(
-            key,
-            layout,
-            &self.samples[start..start + layout.patch_len()],
-        )
+        let range = start..start + layout.patch_len();
+        Patch {
+            key, layout,
+            heights: &self.samples[range.clone()],
+            snow: self.snow.as_ref().map(|columns| &columns[range]),
+        }
     }
 }
 
@@ -326,6 +359,13 @@ impl ElevationAsset {
     /// Geometry and sample layout shared by the whole asset.
     pub fn layout(&self) -> Layout {
         self.catalog.layout
+    }
+
+    // Every ancestor sample also occurs on a leaf of the nested grid. Leaf
+    // spheres give a tighter conservative storage range than the six roots.
+    pub(crate) fn fits_cube(&self, extent: f64) -> bool {
+        self.catalog.metadata.values().all(|tile| tile.has_children()
+            || tile.bounds.center().abs().max_element() + tile.bounds.radius() < extent)
     }
 
     /// The six permanently available root addresses.

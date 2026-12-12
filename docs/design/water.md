@@ -8,7 +8,7 @@ Photographs: `clear-mountain-lake-with-rocky-shallows`, `reflective-alpine-pool-
 
 | Item | Value | Note |
 |---|---|---|
-| Phase | Transparent, after sky, before post | Reads depth (read-only attachment and sampled texture) and a copy of composited opaque and sky colour. Writes colour only: no depth, no motion. |
+| Phase | Transparent, after sky, before post | Reads depth (read-only attachment and sampled texture), composited opaque and sky colour, and the opaque radiance from before air was applied. Refraction uses the air-free copy, since the stretch from the surface to the bed is water ([foundations §2](../foundations.md#2-the-frame)). Writes colour only: no depth, no motion. |
 | Refraction | Reads one colour copy per view | wgpu cannot read a texture being written. The graph drops the copy when nothing reads it. Refraction sees the opaque scene, not other transparents. |
 | Ordering | Per-instance back to front by view depth, instance id as tiebreak | Instances, never triangles. Overlapping bodies and underwater objects composite in this order. |
 | Upgrade | Weighted blended OIT (McGuire and Bavoil 2013) | Accumulate `Rgba16Float` plus reveal `R16Float`, resolved in the same phase. Only if sorting fails in a scene. |
@@ -30,7 +30,7 @@ One surface system, two surface modes (FFT and flow bake) behind one shading mod
 | Phase wrap | Guard the 4096 s local-time wrap | Seeks and long sessions would otherwise jump. |
 | Budget | FFT 0.3 ms, shading 0.8 ms at 1080p | |
 
-**Shallows.** Beer–Lambert absorption and scattering on the exact floor position reconstructed from the visibility buffer (slice 2). Screen-depth difference overestimates path length at grazing angles. We already hold the terrain height on the GPU, which is cheaper than Crest's depth probes. Shoreline foam is a max-depth threshold, band width follows slope. Lakebed pebbles are terrain content. Refraction reads the colour copy.
+**Shallows.** Beer–Lambert absorption and scattering on the exact floor position reconstructed from the visibility buffer (slice 1 if it passes its benchmark). Screen-depth difference overestimates path length at grazing angles. We already hold the terrain height on the GPU, which is cheaper than Crest's depth probes. Shoreline foam is a max-depth threshold, band width follows slope. Lakebed pebbles are terrain content. Refraction reads the colour copy.
 
 **Foam.** Analytic: sample the crest or foam seed pattern at several ages advected backward along the flow, exp-decay weighted, max or sum. Directed Ocean's ping-pong foam buffer (about 1.9 s decay) depends on frame rate, camera path and hitches. History is now allowed, so that buffer is possible; the analytic form stays the default because the silk gate (section 5) needs the same property.
 
@@ -50,7 +50,7 @@ Gate: orbit-to-coast sea transition with no pop; lake shallows gradient against 
 
 ## 3. G6 Reflections of scenery outside the view
 
-High path, pending the ray-query lab result: traced reflections through the one tracing interface (plan 4.4). Planar mirror below that, probes below the mirror. The mirror stays specified in full because it is the fallback and may win on cost.
+High path, pending the ray-query lab result: traced reflections through the one tracing interface (plan 4.5). Planar mirror below that, probes below the mirror. The mirror stays specified in full because it is the fallback and may win on cost.
 
 | Item | Value | Note |
 |---|---|---|
@@ -107,7 +107,7 @@ Gate: waterfall-stream scene at 1 s shutter and about 1.5 m/s flow. Sharpness un
 
 ## 6. Order and dependencies
 
-- Needs the visibility buffer (slice 2) for the floor position, and depth plus colour copy from section 1.
+- Needs the visibility buffer (slice 1 if it passes its benchmark) for the floor position, and depth plus colour copy from section 1.
 - The slice-5 order in the old plan: shallows with the Beer–Lambert regime first, then the full regimes, mirror and caustics.
 - Water body model (shell, patches, selection rule, mirror plane) is settled before anything consumes the transparent phase.
 - Caustics need the surface pass and cascades first; the mirror needs the extra cull plane first.

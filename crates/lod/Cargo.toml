@@ -7,4 +7,5 @@ publish.workspace = true
 description = "GPU-independent terrain addressing and reference LOD selection under shared budgets"
 
 [dependencies]
+foldhash.workspace = true
 glam.workspace = true

@@ -220,6 +220,16 @@ fn history_ping_pongs_and_reports_validity() {
     assert_eq!(run(&mut graph), (false, 10));
     assert_eq!(run(&mut graph), (true, 11));
     assert_eq!(run(&mut graph), (true, 12));
+    // A disabled feature used to resurrect history from two frames ago (R3).
+    graph.begin().execute(&Jobs(vec![])).unwrap();
+    assert_eq!(run(&mut graph), (false, 10), "the writer was absent");
+    assert_eq!(run(&mut graph), (true, 11));
+    {
+        let mut abandoned = graph.begin();
+        abandoned.history_texture(key, Scope::View(0), info("counter").with_usage(TextureUsage::RENDER_TARGET | TextureUsage::SAMPLED));
+    }
+    assert_eq!(run(&mut graph), (false, 10), "declaring a writer is insufficient");
+    assert_eq!(run(&mut graph), (true, 11));
     graph.reset_history(key, Scope::View(0));
     assert_eq!(run(&mut graph), (false, 10), "a reset invalidates prev");
     assert_eq!(run(&mut graph), (true, 11));

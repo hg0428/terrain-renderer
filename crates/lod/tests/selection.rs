@@ -7,6 +7,7 @@ use lod::{
 
 #[derive(Default)]
 struct Tree {
+    capacity: Option<usize>,
     roots: Vec<u8>,
     nodes: BTreeMap<u8, (Node, Vec<u8>)>,
 }
@@ -36,6 +37,10 @@ impl Tree {
 }
 
 impl Source<u8> for Tree {
+    fn replacement_capacity(&self) -> usize {
+        self.capacity.unwrap_or(usize::MAX)
+    }
+
     fn roots(&self) -> &[u8] {
         &self.roots
     }
@@ -246,4 +251,53 @@ fn rejects_missing_coverage_invalid_metadata_and_cycles() {
         selector.select(&tree, QUALITY, Budget::UNLIMITED, |_, _| Some(f64::NAN)),
         Err(SelectionError::InvalidError(7))
     ));
+}
+
+// The summit return turn evicted siblings while filling another replacement group.
+#[test]
+fn pending_and_ready_replacements_share_one_capacity_limit() {
+    let mut tree = Tree { roots: vec![0, 1], capacity: Some(1), ..Tree::default() };
+    tree.add(0, 12.0, Residency::Ready, vec![2, 3]);
+    tree.add(1, 6.0, Residency::Ready, vec![4, 5]);
+    for key in 2..=5 {
+        tree.add(key, 1.0, Residency::Ready, Vec::new());
+    }
+    tree.set_ready(3, Residency::Missing);
+    let mut selector = Selector::default();
+    let pending = select(&mut selector, &tree, Budget::UNLIMITED);
+    assert_eq!(pending.replacements, [0]);
+    assert_eq!(requests(pending), [3]);
+    assert_eq!(keys(pending), [0, 1]);
+    assert_eq!(pending.declined, 1);
+
+    tree.set_ready(3, Residency::Ready);
+    let ready = select(&mut selector, &tree, Budget::UNLIMITED);
+    assert_eq!(ready.replacements, [0]);
+    assert_eq!(keys(ready), [1, 2, 3]);
+    assert_eq!(ready.declined, 1);
+    assert!(ready.requests.is_empty());
+}
+
+// On a turn, a full request queue reserved hundreds of missing groups over usable detail.
+#[test]
+fn unrequested_groups_leave_room_for_ready_splits_but_pending_groups_stay_protected() {
+    let mut tree = Tree { roots: vec![0, 1, 2], capacity: Some(2), ..Tree::default() };
+    for root in 0..3 {
+        let first = 3 + root * 2;
+        tree.add(root, 12.0 - f64::from(root), Residency::Ready, vec![first, first + 1]);
+        tree.add(first, 1.0, Residency::Ready, Vec::new());
+        tree.add(first + 1, 1.0, Residency::Ready, Vec::new());
+    }
+    tree.set_ready(4, Residency::Missing);
+    tree.set_ready(6, Residency::Missing);
+    let budget = Budget { requests: 1, ..Budget::UNLIMITED };
+    let mut selector = Selector::default();
+    let cut = select(&mut selector, &tree, budget);
+    assert_eq!(requests(cut), [4]);
+    assert_eq!(cut.replacements, [0, 2]);
+    assert_eq!(keys(cut), [0, 1, 7, 8]);
+    tree.set_ready(6, Residency::Pending);
+    let waiting = select(&mut selector, &tree, budget);
+    assert_eq!(waiting.replacements, [0, 1]);
+    assert_eq!(keys(waiting), [0, 1, 2]);
 }

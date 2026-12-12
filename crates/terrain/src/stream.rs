@@ -1,7 +1,7 @@
-use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex, mpsc};
 
+use foldhash::{HashMap, HashMapExt};
 use host::HostServices;
 use lod::{DrawCost, Node, Residency, Selection, Source, TileKey};
 
@@ -32,6 +32,12 @@ pub struct PageFailure {
 /// Current tile-page counts and height payload reservations (excluding metadata).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamReport {
+    /// Reads decoded and made available to the selector this frame.
+    pub completed_reads: usize,
+    /// Longest successful read from dispatch to CPU residency, in selection frames.
+    pub max_read_frames: Option<u64>,
+    /// Pages displaced by new reads this frame, excluding expired retries.
+    pub page_evictions: usize,
     /// Number of decoded detail pages retained in the cache.
     pub ready_pages: usize,
     /// Number of reads still in progress.
@@ -46,11 +52,13 @@ pub struct StreamReport {
 struct Entry {
     state: State,
     last_use: u64,
+    // A completion updates last_use even if its ancestors have not been visited.
+    path_pinned: u64,
 }
 
 #[derive(Debug)]
 enum State {
-    Pending,
+    Pending { started: u64 },
     Ready(Page),
     Failed { retry_at: u64 },
 }
@@ -69,6 +77,10 @@ pub struct StreamingElevation {
     root_bytes: usize,
     frame: u64,
     pending: usize,
+    failed: usize,
+    completed_reads: usize,
+    max_read_frames: Option<u64>,
+    page_evictions: usize,
     pages: HashMap<TileKey, Entry>,
     tx: mpsc::Sender<Completion>,
     rx: Mutex<mpsc::Receiver<Completion>>,
@@ -104,6 +116,10 @@ impl StreamingElevation {
             root_bytes,
             frame: 0,
             pending: 0,
+            failed: 0,
+            completed_reads: 0,
+            max_read_frames: None,
+            page_evictions: 0,
             pages: HashMap::new(),
             tx,
             rx: Mutex::new(rx),
@@ -119,9 +135,16 @@ impl StreamingElevation {
     /// Reconsider failed pages only when the configured backoff has elapsed.
     pub fn begin_frame(&mut self) -> Vec<PageFailure> {
         self.frame = self.frame.saturating_add(1);
-        self.pages.retain(
-            |_, page| !matches!(page.state, State::Failed { retry_at } if retry_at <= self.frame),
-        );
+        self.completed_reads = 0;
+        self.max_read_frames = None;
+        self.page_evictions = 0;
+        if self.failed != 0 {
+            let before = self.pages.len();
+            self.pages.retain(
+                |_, page| !matches!(page.state, State::Failed { retry_at } if retry_at <= self.frame),
+            );
+            self.failed -= before - self.pages.len();
+        }
         let mut failures = Vec::new();
         let receiver = self
             .rx
@@ -131,11 +154,19 @@ impl StreamingElevation {
             let Some(page) = self.pages.get_mut(&parent) else {
                 continue;
             };
+            let State::Pending { started } = page.state else {
+                continue;
+            };
             self.pending -= 1;
             page.last_use = self.frame;
             page.state = match result {
-                Ok(data) => State::Ready(data),
+                Ok(data) => {
+                    self.completed_reads += 1;
+                    self.max_read_frames = self.max_read_frames.max(Some(self.frame - started));
+                    State::Ready(data)
+                }
                 Err(error) => {
+                    self.failed += 1;
                     failures.push(PageFailure { parent, error });
                     State::Failed {
                         retry_at: self.frame.saturating_add(self.budget.retry_frames),
@@ -177,8 +208,9 @@ impl StreamingElevation {
             self.pages.insert(
                 parent,
                 Entry {
-                    state: State::Pending,
+                    state: State::Pending { started: self.frame },
                     last_use: self.frame,
+                    path_pinned: 0,
                 },
             );
             self.pending += 1;
@@ -219,15 +251,13 @@ impl StreamingElevation {
 
     /// Observes cache usage without waiting for work to complete.
     pub fn report(&self) -> StreamReport {
-        let ready_pages = self
-            .pages
-            .values()
-            .filter(|e| matches!(e.state, State::Ready(_)))
-            .count();
         StreamReport {
-            ready_pages,
+            completed_reads: self.completed_reads,
+            max_read_frames: self.max_read_frames,
+            page_evictions: self.page_evictions,
+            ready_pages: self.pages.len() - self.failed - self.pending,
             pending_pages: self.pending,
-            failed_pages: self.pages.len() - ready_pages - self.pending,
+            failed_pages: self.failed,
             reserved_bytes: self.root_bytes + self.pages.len() * self.page_bytes,
         }
     }
@@ -235,6 +265,10 @@ impl StreamingElevation {
     fn touch_path(&mut self, mut key: TileKey) {
         while let Some(parent) = key.parent() {
             if let Some(page) = self.pages.get_mut(&parent) {
+                if page.path_pinned == self.frame {
+                    break;
+                }
+                page.path_pinned = self.frame;
                 page.last_use = self.frame;
             }
             key = parent;
@@ -245,10 +279,15 @@ impl StreamingElevation {
         let candidate = self
             .pages
             .iter()
-            .filter(|(_, page)| page.last_use < self.frame && !matches!(page.state, State::Pending))
+            .filter(|(_, page)| page.last_use < self.frame && !matches!(page.state, State::Pending { .. }))
             .min_by_key(|(key, page)| (page.last_use, *key))
             .map(|(&key, _)| key);
-        candidate.is_some_and(|key| self.pages.remove(&key).is_some())
+        let Some(page) = candidate.and_then(|key| self.pages.remove(&key)) else {
+            return false;
+        };
+        self.failed -= usize::from(matches!(page.state, State::Failed { .. }));
+        self.page_evictions += 1;
+        true
     }
 }
 
@@ -263,7 +302,7 @@ impl Source<TileKey> for StreamingElevation {
             None => Residency::Ready,
             Some(parent) => match self.pages.get(&parent).map(|p| &p.state) {
                 Some(State::Ready(_)) => Residency::Ready,
-                Some(State::Pending) => Residency::Pending,
+                Some(State::Pending { .. }) => Residency::Pending,
                 Some(State::Failed { .. }) => Residency::Unavailable,
                 None => Residency::Missing,
             },

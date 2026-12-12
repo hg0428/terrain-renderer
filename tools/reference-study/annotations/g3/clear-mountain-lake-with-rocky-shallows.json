@@ -1,0 +1,253 @@
+{
+  "schema": "reference-study/annotation@1",
+  "image": {"file": "reference-images/clear-mountain-lake-with-rocky-shallows.png", "width": 5160, "height": 3440},
+  "colour_space": {
+    "assumed_display_encoding": "sRGB",
+    "png_tag": "srgb",
+    "transfer_function": "IEC 61966-2-1 sRGB piecewise",
+    "luminance": "0.2126R+0.7152G+0.0722B linear-light, 1.0 = encoded white",
+    "caveats": ["display-referred 8-bit; not scene luminance; no physical units inferable"]
+  },
+  "annotator": "g3",
+  "regions": [
+    {
+      "id": "src_trees_calm",
+      "label": "trees_source",
+      "question": "How dark and saturated is the conifer wall whose reflection stays coherent in the calmer water?",
+      "polygon": [[1800, 860], [2500, 860], [2500, 965], [1800, 965]],
+      "exclusions": [],
+      "confidence": 0.82,
+      "attributes": {"measurement": "reflection_pair", "pair": "trees_calm", "side": "source", "feature": "trees", "brightness": "dark", "reflection_state": "calm"}
+    },
+    {
+      "id": "refl_trees_calm",
+      "label": "trees_reflection_calm",
+      "question": "How much darker and less saturated is the calm reflected conifer wall than the trees above the waterline?",
+      "polygon": [[1800, 1050], [2500, 1050], [2500, 1185], [1800, 1185]],
+      "exclusions": [],
+      "confidence": 0.8,
+      "attributes": {"measurement": "reflection_pair", "pair": "trees_calm", "side": "reflection", "feature": "trees", "brightness": "dark", "reflection_state": "calm"}
+    },
+    {
+      "id": "src_rock_face_bright",
+      "label": "bright_cliff_source",
+      "question": "How bright and warm is the exposed rocky mountain face that reappears as a broad reflection in the lake?",
+      "polygon": [[850, 585], [1220, 585], [1260, 640], [1180, 675], [880, 670]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "attributes": {"measurement": "reflection_pair", "pair": "rock_face_calm", "side": "source", "feature": "cliff", "brightness": "bright", "reflection_state": "calm"}
+    },
+    {
+      "id": "refl_rock_face_bright",
+      "label": "bright_cliff_reflection",
+      "question": "How much darker and lower contrast is the broad reflected rock face than the exposed cliff above the waterline?",
+      "polygon": [[850, 1385], [1240, 1370], [1360, 1415], [1280, 1480], [880, 1475]],
+      "exclusions": [],
+      "confidence": 0.64,
+      "attributes": {"measurement": "reflection_pair", "pair": "rock_face_calm", "side": "reflection", "feature": "cliff", "brightness": "bright", "reflection_state": "calm"}
+    },
+    {
+      "id": "src_trees_right_rippled",
+      "label": "trees_source_right",
+      "question": "How dark is the right-hand conifer wall whose reflection is broken by wind ripples?",
+      "polygon": [[4650, 890], [5100, 890], [5100, 995], [4650, 995]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "attributes": {"measurement": "reflection_pair", "pair": "trees_right_rippled", "side": "source", "feature": "trees", "brightness": "dark", "reflection_state": "rippled"}
+    },
+    {
+      "id": "refl_trees_right_rippled",
+      "label": "trees_reflection_rippled",
+      "question": "How much darker is the ripple-broken right-hand tree reflection than its source trees?",
+      "polygon": [[4650, 1045], [5100, 1045], [5100, 1135], [4650, 1135]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "attributes": {"measurement": "reflection_pair", "pair": "trees_right_rippled", "side": "reflection", "feature": "trees", "brightness": "dark", "reflection_state": "rippled"}
+    },
+    {
+      "id": "src_sky_clear_center",
+      "label": "sky_source_clear",
+      "question": "How bright and blue is the clear sky that forms the calm open-water reflection?",
+      "polygon": [[3000, 120], [3800, 120], [3800, 500], [3000, 500]],
+      "exclusions": [],
+      "confidence": 0.9,
+      "attributes": {"measurement": "reflection_pair", "pair": "sky_calm", "side": "source", "feature": "sky", "brightness": "bright", "reflection_state": "calm"}
+    },
+    {
+      "id": "refl_sky_calm",
+      "label": "sky_reflection_calm",
+      "question": "How luminous is the calmer open-water sky reflection compared with the direct clear sky?",
+      "polygon": [[2850, 1230], [3500, 1230], [3500, 1500], [2850, 1500]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "attributes": {"measurement": "reflection_pair", "pair": "sky_calm", "side": "reflection", "feature": "sky", "brightness": "bright", "reflection_state": "calm", "contamination": "faint submerged stones remain visible through the reflection"}
+    },
+    {
+      "id": "src_sky_bright_right",
+      "label": "sky_source_bright_right",
+      "question": "How bright is the right-hand sky that returns as glittering reflected light on the rippled water?",
+      "polygon": [[4200, 120], [5100, 120], [5100, 520], [4200, 520]],
+      "exclusions": [],
+      "confidence": 0.88,
+      "attributes": {"measurement": "reflection_pair", "pair": "sky_rippled", "side": "source", "feature": "sky", "brightness": "bright", "reflection_state": "rippled"}
+    },
+    {
+      "id": "refl_sky_rippled",
+      "label": "sky_reflection_rippled",
+      "question": "How bright and desaturated is the wind-rippled sky reflection compared with the direct sky?",
+      "polygon": [[4200, 1160], [5100, 1160], [5100, 1500], [4200, 1500]],
+      "exclusions": [],
+      "confidence": 0.74,
+      "attributes": {"measurement": "reflection_pair", "pair": "sky_rippled", "side": "reflection", "feature": "sky", "brightness": "bright", "reflection_state": "rippled", "contamination": "faint bottom structure and ripple glitter are part of the measured water surface"}
+    },
+    {
+      "id": "edge_src_ridge_calm",
+      "label": "ridge_skyline_source_strip",
+      "question": "How wide is the luminance transition across the hard forested-ridge skyline above the waterline?",
+      "polygon": [[2675.9, 929.8], [2975.9, 964.8], [2984.1, 895.2], [2684.1, 860.2]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "attributes": {"measurement": "edge_strip", "pair": "ridge_calm", "side": "source", "feature": "forested_ridge_skyline", "reflection_state": "calm", "profile_axis": [-0.1159, 0.9933]}
+    },
+    {
+      "id": "edge_refl_ridge_calm",
+      "label": "ridge_skyline_reflection_strip",
+      "question": "How much wider is the luminance transition across the calm reflected forested-ridge boundary in the water?",
+      "polygon": [[2546.5, 1199.8], [2946.5, 1239.8], [2953.5, 1170.2], [2553.5, 1130.2]],
+      "exclusions": [],
+      "confidence": 0.66,
+      "attributes": {"measurement": "edge_strip", "pair": "ridge_calm", "side": "reflection", "feature": "forested_ridge_skyline", "reflection_state": "calm", "profile_axis": [-0.0995, 0.995]}
+    },
+    {
+      "id": "edge_src_trees_right",
+      "label": "trees_skyline_source_strip",
+      "question": "How wide is the luminance transition across the right-hand tree skyline before reflection?",
+      "polygon": [[4635.4, 959.6], [4925.4, 914.6], [4914.6, 845.4], [4624.6, 890.4]],
+      "exclusions": [],
+      "confidence": 0.7,
+      "attributes": {"measurement": "edge_strip", "pair": "trees_right_rippled", "side": "source", "feature": "tree_skyline", "reflection_state": "rippled", "profile_axis": [0.1533, 0.9882]}
+    },
+    {
+      "id": "edge_refl_trees_right",
+      "label": "trees_skyline_reflection_strip",
+      "question": "How much wider is the luminance transition across the ripple-distorted lower boundary of the right-hand tree reflection?",
+      "polygon": [[4644.9, 1159.7], [4994.9, 1204.7], [5005.1, 1125.3], [4655.1, 1080.3]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "attributes": {"measurement": "edge_strip", "pair": "trees_right_rippled", "side": "reflection", "feature": "tree_skyline", "reflection_state": "rippled", "profile_axis": [-0.1275, 0.9918]}
+    },
+    {
+      "id": "shoreline_far_rock_strip",
+      "label": "rock_water_shoreline_strip",
+      "question": "How sharp is the luminance transition where the far rocky shoreline meets the lake surface?",
+      "polygon": [[1850, 975], [2500, 975], [2500, 1055], [1850, 1055]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "attributes": {"measurement": "shoreline_strip", "pair": "far_shore_rock", "profile_axis": [0.0, 1.0], "boundary": "rock_to_water"}
+    },
+    {
+      "id": "water_near_shore_shallow",
+      "label": "water_near_shore_shallow",
+      "question": "What colour and luminance does the near-shore shallow water take from the visible stone bottom?",
+      "polygon": [[180, 2500], [1100, 2500], [1100, 3435], [180, 3435]],
+      "exclusions": [],
+      "confidence": 0.76,
+      "attributes": {"measurement": "water_class", "water_class": "near_shore_shallow"}
+    },
+    {
+      "id": "water_deep",
+      "label": "water_deep_no_bottom",
+      "question": "What colour and luminance characterize open water where the bottom is not visibly resolved?",
+      "polygon": [[3000, 1080], [3900, 1080], [3900, 1280], [3000, 1280]],
+      "exclusions": [],
+      "confidence": 0.62,
+      "attributes": {"measurement": "water_class", "water_class": "deep_water", "contamination": "this reach still carries sky reflection and may not be physically deep; the label is visual, not bathymetric"}
+    },
+    {
+      "id": "water_reflection_dominated",
+      "label": "water_reflection_dominated",
+      "question": "What colour and luminance dominate water whose appearance is controlled by tree reflection rather than the bottom?",
+      "polygon": [[1850, 1060], [2450, 1060], [2450, 1240], [1850, 1240]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "attributes": {"measurement": "water_class", "water_class": "reflection_dominated"}
+    },
+    {
+      "id": "water_sky_glare",
+      "label": "water_sky_glare",
+      "question": "What colour and luminance characterize the broad bright sky-glare wedge on the open water?",
+      "polygon": [[3600, 1450], [4900, 1450], [4900, 1880], [3600, 1880]],
+      "exclusions": [],
+      "confidence": 0.72,
+      "attributes": {"measurement": "water_class", "water_class": "sky_glare", "contamination": "submerged stones remain faintly visible through the glare"}
+    },
+    {
+      "id": "ripple_calm_open",
+      "label": "water_surface_calm",
+      "question": "How much fine-scale luminance detail is present on a comparatively calm open-water sky reflection?",
+      "polygon": [[2850, 1230], [3450, 1230], [3450, 1500], [2850, 1500]],
+      "exclusions": [],
+      "confidence": 0.68,
+      "attributes": {"measurement": "ripple_patch", "ripple_state": "calm"}
+    },
+    {
+      "id": "ripple_rippled_open",
+      "label": "water_surface_wind_rippled",
+      "question": "How much fine-scale luminance detail and glitter appears on the wind-rippled open-water surface?",
+      "polygon": [[4300, 1150], [5050, 1150], [5050, 1450], [4300, 1450]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "attributes": {"measurement": "ripple_patch", "ripple_state": "rippled"}
+    },
+    {
+      "id": "bottom_depth1_shallowest",
+      "label": "visible_bottom_depth_1",
+      "question": "How much bottom detail and luminance contrast is visible in the shallowest ordinal water zone?",
+      "polygon": [[1750, 2850], [2900, 2850], [2900, 3440], [1750, 3440]],
+      "exclusions": [],
+      "confidence": 0.84,
+      "depth_order": 1,
+      "attributes": {"measurement": "bottom_depth_zone", "depth_order_semantics": "ordinal visual shallowness only; 1 is the shallowest visible-bottom zone, never a physical depth"}
+    },
+    {
+      "id": "bottom_depth2",
+      "label": "visible_bottom_depth_2",
+      "question": "How much bottom detail and luminance contrast remains in the second ordinal visible-bottom zone?",
+      "polygon": [[1750, 2400], [2900, 2400], [2900, 2850], [1750, 2850]],
+      "exclusions": [],
+      "confidence": 0.82,
+      "depth_order": 2,
+      "attributes": {"measurement": "bottom_depth_zone", "depth_order_semantics": "ordinal visual shallowness only; never a physical depth"}
+    },
+    {
+      "id": "bottom_depth3",
+      "label": "visible_bottom_depth_3",
+      "question": "How much bottom detail and luminance contrast remains in the third ordinal visible-bottom zone?",
+      "polygon": [[1750, 1950], [2900, 1950], [2900, 2400], [1750, 2400]],
+      "exclusions": [],
+      "confidence": 0.78,
+      "depth_order": 3,
+      "attributes": {"measurement": "bottom_depth_zone", "depth_order_semantics": "ordinal visual shallowness only; never a physical depth"}
+    },
+    {
+      "id": "bottom_depth4",
+      "label": "visible_bottom_depth_4",
+      "question": "How much bottom detail and luminance contrast remains in the fourth ordinal visible-bottom zone?",
+      "polygon": [[1750, 1500], [2900, 1500], [2900, 1950], [1750, 1950]],
+      "exclusions": [],
+      "confidence": 0.7,
+      "depth_order": 4,
+      "attributes": {"measurement": "bottom_depth_zone", "depth_order_semantics": "ordinal visual shallowness only; never a physical depth", "contamination": "sky reflection increasingly veils the bottom"}
+    },
+    {
+      "id": "bottom_loss_transition",
+      "label": "bottom_visibility_transition",
+      "question": "Where does visible bottom structure fade into reflection-dominated water as the ordinal depth increases?",
+      "polygon": [[1750, 1150], [2900, 1150], [2900, 1400], [1750, 1400]],
+      "exclusions": [],
+      "confidence": 0.52,
+      "depth_order": 5,
+      "attributes": {"measurement": "bottom_depth_zone", "depth_order_semantics": "ordinal visual shallowness only; never a physical depth", "transition": "bottom structure becomes intermittent or invisible here", "contamination": "surface reflection and ripple texture contribute to the measured detail"}
+    }
+  ]
+}

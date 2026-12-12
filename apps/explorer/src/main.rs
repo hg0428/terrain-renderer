@@ -40,9 +40,10 @@ const USAGE: &str = concat!(
     "explorer [--scene FILE] [--width PIXELS] [--height PIXELS] [--empty] [--no-shadows]\n",
     "Use --shot FILE for a fixed camera or --frames N for a window smoke test.\n",
     "Every saved PNG also writes FILE with its image extension replaced by .capture.json.\n",
-    "Terrain: --terrain DIR [--terrain-view FILE] [--lod-colors].\n",
+    "Terrain: --terrain DIR [--mesh-mib N] [--terrain-view FILE] [--lod-colors].\n",
     "Or use --latitude DEG --longitude DEG --altitude-m METRES --pitch DEG for a quick view.\n",
     "Use --terrain-flight N for a headless orbit-to-region replay; add --shot FILE to save its last frame.\n",
+    "Use --terrain-replay --shot FILE for a return turn and slow pan. --pass-times extends the diagnostic sample.\n",
     "Use --max-drawn-error-pixels PIXELS to fail a terrain capture above a screen-error budget.",
 );
 
@@ -50,6 +51,8 @@ struct Options {
     scene: Option<PathBuf>,
     terrain: Option<PathBuf>,
     terrain_flight: Option<u32>,
+    terrain_replay: bool,
+    mesh_mib: Option<u32>,
     terrain_view: TerrainView,
     terrain_view_path: Option<PathBuf>,
     lod_colors: bool,
@@ -74,6 +77,8 @@ impl Options {
             scene: None,
             terrain: None,
             terrain_flight: None,
+            terrain_replay: false,
+            mesh_mib: None,
             terrain_view: TerrainView::default(),
             terrain_view_path: None,
             lod_colors: false,
@@ -100,6 +105,7 @@ impl Options {
                 "--terrain" => options.terrain = Some(args.next().ok_or_else(value)?.into()),
                 "--terrain-view" => terrain_view_path = Some(args.next().ok_or_else(value)?.into()),
                 "--lod-colors" => options.lod_colors = true,
+                "--terrain-replay" => options.terrain_replay = true,
                 "--pass-times" => options.pass_times = true,
                 "--latitude" | "--longitude" | "--altitude-m" | "--pitch" => {
                     has_pose_flags = true;
@@ -136,7 +142,7 @@ impl Options {
                     }
                     options.max_drawn_error_pixels = Some(number);
                 }
-                "--frames" | "--terrain-flight" | "--width" | "--height" => {
+                "--mesh-mib" | "--frames" | "--terrain-flight" | "--width" | "--height" => {
                     let number = args
                         .next()
                         .ok_or_else(value)?
@@ -145,6 +151,7 @@ impl Options {
                         .filter(|n| *n > 0)
                         .ok_or_else(|| format!("{arg} needs a positive integer"))?;
                     match arg.as_str() {
+                        "--mesh-mib" => options.mesh_mib = Some(number),
                         "--frames" => options.frames = Some(number),
                         "--terrain-flight" => options.terrain_flight = Some(number),
                         "--width" => options.size.0 = number,
@@ -170,11 +177,16 @@ impl Options {
                 || terrain_view_path.is_some()
                 || has_pose_flags
                 || options.max_drawn_error_pixels.is_some()
+                || options.mesh_mib.is_some()
+                || options.terrain_replay
                 || options.pass_times)
         {
             return Err(
                 "Terrain view, flight, LOD and drawn-error options require --terrain DIR.".into(),
             );
+        }
+        if options.terrain_replay && (options.shot.is_none() || options.terrain_flight.is_some()) {
+            return Err("--terrain-replay requires --shot and cannot run with --terrain-flight".into());
         }
         if options.terrain_flight.is_some() && options.frames.is_some() {
             return Err(
@@ -588,6 +600,7 @@ fn run() -> Result<(), String> {
             path.clone(),
             options.terrain_view,
             options.lod_colors,
+            options.mesh_mib,
         )?),
         None => World::Fixtures(Scene::load(options.scene.as_deref())?),
     };
