@@ -214,6 +214,23 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
 - **Applicability:** It confirms our plan feature for feature (one GPU-driven path, two-pass HZB, crossfaded LOD, single API). It also adds a goal we haven't listed: **input-to-photon latency** as a measured, foundational property.
 - **Verdict:** **Adopt** a latency measurement in `FrameReport` and in lab flythroughs (see must-integrate).
 
+### 45. Nubis³: render clouds at split resolution by distance (andkalysh summarising Guerrilla, 52 likes, 51 bookmarks)
+- **Post:** https://x.com/andkalysh/status/2131501178878153207 (Dec 11, 4:27 PM ET). Text only. In a reply he says it "reduces the cost of expensive near-camera ray marching and avoids aliasing in the distance".
+- **Primary source (verified):** Andrew Schneider (Guerrilla), "Nubis³: Methods (and madness) to model and render immersive real-time voxel-based clouds", SIGGRAPH 2023 *Advances in Real-Time Rendering in Games* ([slides PDF](https://advances.realtimerendering.com/s2023/Nubis%20Cubed%20(Advances%202023).pdf), [course page](https://advances.realtimerendering.com/s2023/), [Guerrilla page](https://www.guerrilla-games.com/read/nubis-cubed)). The slide matches the post:
+  - The voxel-cloud renderer is split into two passes: **under 200 m at 480×270** and **over 200 m at 960×540**. "Saves around 50%".
+  - Cost table: 30 Hz mode at 960×540 is **4 ms**. The 40 Hz and 60 Hz modes use the split and cost **2.1 ms**. Elsewhere the deck gives the ray-marcher as 2.2 to 4 ms.
+  - The ray-march is a hybrid of a compressed SDF, adaptive steps and jittered samples. The deck says the SDF is used to avoid memory bottlenecks.
+  - Voxel density is sampled with an "up-rez" step at 0.5 m precision. Current density-sampler cost is 10 ms at 960×540, versus 30+ ms for dense-grid sampling. A memory table shows a 4096×4096×512 grid at 17.2 GB uncompressed and 4.3 GB in BC4.
+  - The slides give no hardware in the text we extracted, and the figures are development-build numbers.
+- **Why it works (reasoning in the post and replies; the slide gives the split, not the argument):** near-camera rays take many small, expensive steps through dense detail, but they sample smooth, low-frequency-looking cloud at large pixel size, so low resolution is acceptable. Distant clouds are cheap per pixel but alias badly at low resolution, so they get more pixels.
+- **For us:** this slots into the cloud rules (must-integrate #9). A planet has far clouds at grazing angles and near clouds only when the camera is in or under a layer, so the split distance should be tied to the step size or angular size, not to a fixed 200 m.
+  - Render the near and far passes into separate targets and composite them against scene depth.
+  - Share the jittered, SDF-accelerated march loop between the two.
+  - Keep the cloud density field in BC4 or similar.
+- **Headless/RL caveat:** the march is jittered and normally accumulated over frames. For deterministic stills, seed the jitter from the frame index with a fixed blue-noise texture and either disable temporal reprojection or run a fixed accumulation count.
+- **wgpu:** two compute or fragment passes at fixed internal resolutions (or a resolution tied to the output size). BC4 3D textures need `TEXTURE_COMPRESSION_BC` (not on every backend; verify).
+- **Verdict:** **Adopt** the split-resolution pass as a budget lever when we build the cloud renderer. Read the deck first; the rest of Nubis³ (voxel modelling, SDF ray-march) is separate reading for the cloud work.
+
 ---
 
 ## Lighting and GI
@@ -317,6 +334,19 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
   2. Since wgpu has no persistent pipeline cache on Metal or DX12 (survey), manifest **size** is a load-time cost on every launch. ASD exists because that cost reached minutes.
   ASD itself is D3D12 and storefront-only. It's not reachable through wgpu, so this is **reference only**.
 - **Verdict:** **Reference.** It strengthens the manifest-size CI budget already in system.md.
+
+### 47. GPU-driven skeletal animation in Meep: CPU names clips and weights, compute does the rest (SoftEngineer, 44 likes, 28 bookmarks)
+- **Post:** https://x.com/SoftEngineer/status/2131561438091030979 (Dec 11, 8:27 PM ET). [Live demo](https://meep.company-named.com/examples/character-controller/): a character controller driving an animation state machine. Features listed: WebGPU, GPU-driven animation, automatic clip synchronisation, cubic transition spline.
+- **How (from his replies and the demo's source comments):**
+  - "On the CPU we just say what clips, what weights and what times. The rest is done in compute on the GPU" ([reply](https://x.com/SoftEngineer/status/2131625047177543864)).
+  - A three-state graph (Idle, Walk, Run) cross-fades on entity events. Walk and run share one **sync group**, so their feet stay in step through a fade. `MeshSkinSystem` deforms the mesh on the GPU.
+  - All transparency, including particles, goes through one order-independent-transparency stack ([reply](https://x.com/SoftEngineer/status/2131630762697126358)). He also has a fully GPU particle sample, a [bonfire](https://meep.company-named.com/examples/bonfire/) whose particle attributes and init and update logic are authored as node graphs in JSON.
+  - Not stated: whether blending happens per bone or per vertex, the clip compression, or any cost numbers.
+- **For us:** the split is the right shape for crowds, fauna and foliage skeletons on a planet: the CPU produces a tiny per-instance record (clip ids, weights, times), and a compute pass samples the clips, blends, builds bone matrices and skins. It pairs with the skeletal foliage in #49, where the "clip" is the wind loop.
+- **Headless/RL caveat:** this is deterministic on a given GPU if the CPU side uses a fixed dt and blend weights come from a deterministic state machine. Per-vertex skinning needs no atomics. Cross-fades on entity events must be driven by sim ticks, not wall-clock time.
+- **wgpu:** storage buffers for clips (sampled keyframes or compressed curves), a per-instance record buffer, a compute pass writing bone palettes, then either a skinning compute pass writing vertices or skinning in the vertex shader from the palette.
+- **Licence:** same as #46 (Meep, proprietary source-available).
+- **Verdict:** **Reference.**
 
 ---
 
@@ -477,6 +507,29 @@ Method: we read the latest 25 original posts from each of 18 suggested accounts,
 - **wgpu:** ping-pong storage textures in compute: advect, buoyancy, vorticity, then either a 2-pass separable Poisson filter or fixed-count Jacobi. It needs no atomics, so with a fixed dt, fixed iteration counts and seeded noise it's deterministic on a given backend. Bit-exactness across vendors isn't guaranteed. Draw as a depth-tested, alpha-blended quad sampling density/temperature through a blackbody ramp.
 - **Verdict:** **Adopt for the game track** (effects tier). Build from the Ubisoft papers, not the demo; there's no code.
 
+### 44. Water Pro v4: wake fields, terrain-registered shorelines and movable "terrain" (dangreenheck, 590 and 167 likes)
+- **Posts:**
+  - [Boat wakes, reworked after GTA VI](https://x.com/dangreenheck/status/2131479757963600310) (Dec 11, 3:02 PM ET; 45 s video, 590 likes, 173 bookmarks).
+  - [Objects registered as terrain, moved at runtime](https://x.com/dangreenheck/status/2131507542287372541) (Dec 11, 4:52 PM ET; 21 s video, 167 likes).
+  - Both are demos for **Three.js Water Pro v4**, a commercial WebGPU ocean library (FFT waves, foam, buoyancy). v4 is a ground-up rewrite; his Dec 10 post says it launches Dec 17, and on Dec 12 he said v4 drops WebGL. We read the text, not the videos.
+- **What the posts say:**
+  - Wake: people criticised his earlier boat wakes. He then "boated around in GTA VI last night for a few hours", looked at how it does wakes, and "used that as inspiration". He doesn't say what he changed.
+  - Movable terrain: "you can register objects as terrain and move them during runtime. Water is displaced as the object moves and the shoreline depth is automatically recalculated so breaking waves react accordingly."
+- **How (from his other posts, replies and the public docs; v4 internals are unpublished):**
+  - **Shoreline:** he found a way to "bake most of the calculations" and use "only a very fast solver for the leading edge of the swash", instead of a full shallow-water solver ([Nov 2](https://x.com/dangreenheck/status/2117398465256800371)). The user "registers the terrain with a single function call"; it "bakes the local region to a depth texture" ([reply](https://x.com/dangreenheck/status/2118167054159118489)). Mesh-based breaking waves failed "on complex shorelines, i.e. when waves collide at an angle" ([reply](https://x.com/dangreenheck/status/2129945731930997129)).
+  - **Splash:** particles (small droplets plus mist). Camera-facing flipbook billboards clipped through terrain, and shoreline-aligned ones looked wrong at an angle ([Nov 10](https://x.com/dangreenheck/status/2120023211588919488)). The same post says LiquiGen mesh export was too large.
+  - **Foam:** one unified system for waves, wakes and breakers, with Langmuir streaks and spindrift ([Nov 30](https://x.com/dangreenheck/status/2127538054017814905)). Water also deforms around pier posts ([Dec 7](https://x.com/dangreenheck/status/2129825849964663271)).
+  - **Wake field (v3 docs, the baseline; [guide](https://docs.threejswaterpro.com/guide/wake.html), [API](https://docs.threejswaterpro.com/api/wake.html)):** each registered object is a *generator* that stamps a disturbance along the path it travelled since the previous frame. A single field spreads and fades the disturbance with **deep-water dispersion**, which gives the feathered Kelvin shape. Parameters: hull `depth` (the only amplitude control), footprint `radius`, bow and stern offsets as two generators that superpose, a `teleportThreshold` (5 m, so respawns inject nothing), `friction`, and a foam rule (foam deposits where surface steepness |∇h| exceeds a threshold and decays per frame). The field is 256–1024² texels over **700 world units centred on the camera's view**, with up to 16 generators injecting per frame, and it is off at the low tier.
+- **Numbers (claimed):** above 60 FPS at 1440p on an M5 Pro at the highest quality ([Dec 4](https://x.com/dangreenheck/status/2128993423424131306)). He also runs a headless test lab across 5 devices and several scenarios, including shoreline and wake ([Dec 1](https://x.com/dangreenheck/status/2127836858935853100)).
+- **Code and licence:** none public. Water Pro is a paid product with a "Commercial Software License Agreement" (linked from the [store page](https://threejsroadmap.com/assets/threejs-water-pro); not read). The v3 docs are public.
+- **For us:** three separable ideas.
+  - **A wake and interaction layer over any water surface.** Moving objects are stamps swept between frames into a dispersive height-and-velocity field, so wakes need no per-object simulation.
+  - **Shoreline depth as a baked, per-region depth texture.** Our terrain already provides the height, so the depth texture falls out of the tile cache. Re-baking the affected region when a registered object moves gives the "movable terrain" behaviour.
+  - **A cheap local solver only at the swash line**, with particles for splash.
+- **Headless/RL caveat:** the v3 field is centred on the camera, so its state depends on the view (the same problem as #43). For us the interaction field should be anchored to world tiles, stepped with a fixed dt, with generator stamps applied in a fixed order (additive float blends are order-dependent) and no history that depends on the camera.
+- **wgpu:** an `R16Float`/`Rg16Float` ping-pong storage texture clipmap in compute. Stamps are line-segment splats. Dispersion can be a small separable kernel or a frequency-space step. Shoreline depth is a render-to-texture of the terrain height. Particles are plain compute-emitted instances.
+- **Verdict:** **Adopt the design** for the water interaction layer (techniques.md, "Round 5 additions"). We don't need the library; the v3 docs are enough to specify it.
+
 ## Terrain, snow and texturing
 
 ### 31. Terrain-to-object blending (TheRealEricHu, 181 likes)
@@ -512,6 +565,39 @@ Method: we read the latest 25 original posts from each of 18 suggested accounts,
 - **For us:** Epic's own low tier is a DDGI-style probe field. It's a strong **baseline** to compare against Radiance Cascades for our M3 target. It's cheap, stable and resolution-independent. Maxime Heckel's [WebGPU probe-GI post](https://blog.maximeheckel.com/posts/lighting-that-feels-just-right/) is a small, readable implementation of the same idea.
 - **Verdict:** **Prototype** next to Split RC (must-integrate #8).
 
+### 46. Meep Bistro: 129 cached-shadow local lights, baked Brick4 GI, and a real-time screen-probe GI mode (SoftEngineer, 125 likes, 96 bookmarks)
+- **Post:** https://x.com/SoftEngineer/status/2131650817778438402 (Dec 12, 2:22 AM ET): "Global Illumination, 127 dynamic lights, WebGPU, 240 FPS", Lumberyard Bistro, [live demo](https://server2.company-named.com/demos/2026/12/bistro/), [repo](https://github.com/Usnul/meep3-bistro), [engine](https://www.npmjs.com/package/@woosh/meep-engine). The demo page needs JavaScript and WebGPU, so we didn't run it. He doesn't name the GPU.
+- **What the repo says (read its README):** the post's wording is looser than the repo, and the difference matters.
+  - **Lights:** the README counts **129** local lights, not 127. Each light's shadow is "**drawn once and kept**" (`shadow_refresh_automatic = false`; the scene is static), at a fixed resolution per light.
+  - **Indirect light is baked, not real-time:** a **Brick4** volumetric lightmap (`lightmap.svlm`), 433,774 probes in 15.3 MB (budget 16 MB), cells down to 0.5 m. The bake runs on the GPU in headless Chrome and traces 8192 paths of up to 5 bounces per probe (26 minutes on his machine). With GI off the scene falls back to the sky's image-based light.
+  - **Sky:** a physical atmosphere (Hillaire) at blue hour, sun 4° below the horizon, which lights the street only through the sky.
+  - **Content:** the whole scene is one MTF package with BC7/BC5 and ASTC 4×4 block-compressed textures (274 textures, 2 GB, committed to the repo), with coarse mips loaded first and finer levels fetched by range request.
+- **Shadow-resolution rule (worth keeping):** every light gets a shadow patch of side `k · d / τ`. `d` is the median distance at which 4096 rays from the light first hit something. `k` is the width of the light's projection at unit distance (a spot is `2·tan(angle)`, a point light is `√(4π)`). `τ` is one world-space texel width for all lights, chosen as the smallest value for which all patches fill half of an 8192² atlas. Here that is about 3.3 cm, with sides from 64² to 1120², rounded to 32 and clamped to 64–2048. The atlas is a 256 MB depth texture.
+- **Meep's GI modes ([docs](https://meep.company-named.com/docs/rendering/global-illumination/)):** IBL, the baked **Brick4** (a sparse tree of 4×4×4 probe bricks, 27 children per node, refined only where a BVH says geometry exists, second-order SH colour packed to 28 bytes per probe), and the real-time **ScreenProbes** ([example](https://meep.company-named.com/examples/screen-space-probes/)). The last one is the same family as #34 and #14. A frame places probes every N pixels (position cycled over 8 frames, plus adaptive probes at depth edges), traces octahedral rays through the hierarchical depth buffer and then through an SDF brick clipmap with world-space probes behind it, importance-samples last frame's bright directions, filters spatially, projects to SH, and accumulates temporally.
+- **Licence:** **Meep is proprietary, source-available** ([LICENSE](https://unpkg.com/@woosh/meep-engine/LICENSE)). The free tier covers a project while both its funding and its revenue are under US$50,000; above that you need a paid licence. Modified engine source must stay internal, shipped only as compiled code. **meep3-bistro has no licence file** (we looked for LICENSE, LICENSE.md and COPYING on main), so by default nobody may reuse its code. The Bistro scene itself is Amazon's; we didn't check its licence.
+- **For us:**
+  - The post's "dynamic" lights are shaded live, but their shadows are cached, and the indirect light is baked. Read it as a static-scene result, not as 127 shadowed dynamic lights with real-time GI.
+  - The **constant-texel-density rule for cached local-light shadows** is the part to copy: it removes per-light tuning, and the atlas budget falls out of one number.
+  - **Brick4** is a compact on-disk format for baked indirect light on authored static levels (games). It doesn't fit generated planets directly, but a per-tile probe-brick cache is a possible baked tier for game levels built on the terrain.
+  - **ScreenProbes** adds nothing over our Split RC and Lumen-Lite candidates (#14, #34), apart from one more data point that screen probes with an SDF fallback are becoming standard.
+- **Headless/RL caveat:** baked Brick4 is deterministic given its seeds. ScreenProbes is not frame-independent: jittered placement over 8 frames and temporal accumulation make frame N depend on frames before it. For reproducible captures use a fixed warm-up of N frames from a fixed state, or disable accumulation.
+- **wgpu:** all of this is compute and plain textures. Probe bricks are a storage buffer plus an indirection tree. Shadow atlases are a depth texture array or a large 2D atlas, and 8192² depth is within wgpu's default limits on desktop (verify per adapter).
+- **Verdict:** **Reference.** Take the shadow-sizing rule. Revisit the Brick4 format if we ever need baked indirect light for authored game levels.
+
+### 50. "Ray" for Minecraft: voxel ray-traced lights, a physical lens model, and rebuilt rain (kuwamain, 5,647 likes, 1,469 bookmarks)
+- **Post:** https://x.com/kuwamain/status/2131686326483464652 (Dec 12, 4:43 AM ET; in Japanese): progress on the new Minecraft shader Ray, "rebuilt the rain completely". We read the text only. A [reply](https://x.com/kuwamain/status/2131760401151152161) says the key changes are the texture of wet ground and puddles, and rain simulated in the vertical direction, "which is not possible with flat polygons". A [companion post](https://x.com/kuwamain/status/2131691504402137133) shows rain streaking past street lamps in wind. He gives no technique for the rain.
+- **Shader:** [kuwacom/ray](https://github.com/kuwacom/ray) (v0.1.0 alpha, for Iris on Minecraft Java; GLSL 4.60 with compute shaders and SSBOs; Windows only, because macOS has no OpenGL compute). From its README:
+  - **Voxel ray-traced lights:** the world around the camera is voxelised, and torches, lanterns, held lights, dropped torches, burning mobs and fireballs all cast shadows shaped by what blocks them. Players and mobs occlude too. A voxel LOD extends lights and shadows past the fine range. Lantern side windows cast light.
+  - **Water and glass:** refracting water, colour per sea, lake and river, and caustics and light shafts from waves. Glass and ice refract with their thickness and trace through to water behind or off-screen. Rain puddles reflect light onto nearby walls and ceilings as moving patterns.
+  - **Physical lens simulation as post-processing:** presets from old lenses (Helios 44-2, Sonnar) to ultra-wide (Hologon, Flektogon) and fisheye. **12 presets are computed from prescriptions in patents.** Ghost colour and shape, distortion, vignetting, bokeh shape and chromatic aberration vary per lens. It also has real exposure modes (long exposure, panning) and analog-noise film looks.
+- **Licence:** "Ray Shader License 1.0" ([LICENSE](https://github.com/kuwacom/ray/blob/main/LICENSE); custom, all rights reserved unless granted; read through section 1.5 of the redistribution terms). "Normal Usage" is free: playing, recording and publishing the results, and modifying for personal use. Forks must differ substantively, credit the original, and be distributed **solely under this licence**, so code from it can't go into our engine. Reading it for ideas is fine.
+- **For us:** two ideas.
+  - **A physical lens module as the last pass of the pipeline.** For research, robotics and RL, a fixed, parameterised lens model (distortion, vignetting, chromatic aberration, bokeh, ghosting) from a lens prescription gives camera-accurate observations instead of ad-hoc image augmentation. For games it's a cinematic option. It is plain compute with no state, so it's fully deterministic.
+  - **Voxel-traced local lights** repeat what #46 and the radiance-cascade entries already show for near-camera shadows. Dynamic emissive objects as light sources that cast correct shadows is the game-track benefit.
+  - **Rain:** unverified. We can't tell whether it's volumetric streaks, particle slabs or a screen-space layer. A wetness model already exists (must-integrate #18). Worth re-checking if he writes it up.
+- **wgpu:** the lens pass is a compute shader after tonemapping (or before, in linear HDR). Ghost and bokeh rendering from prescriptions is a ray trace through lens surfaces into a sparse texture. No special features needed.
+- **Verdict:** **Adopt the lens-module idea** (design only). **Watch** the rain.
+
 ## Materials, neural, compression
 
 ### 35. Neural material → BC transcoding, which is faster than plain decoding (SebAaltonen, 64/66 likes)
@@ -530,6 +616,25 @@ Method: we read the latest 25 original posts from each of 18 suggested accounts,
 - **Claims:** "One noise-free decode per pixel at 25% of the BC7 size", with the decoder learning anisotropic filtering from the hardware sampler's inputs.
 - **Verdict:** **Watch** (needs cooperative matrices; see techniques.md).
 
+### 48. A GPU BC7 encoder that predicts error instead of searching (richgel999 quoting shaderjp, 42 likes, 43 bookmarks)
+- **Posts:** [@richgel999](https://x.com/richgel999/status/2131652515393392796) (Dec 12, 2:28 AM ET): "BC7AnalyticalEncoder on GitHub by shaderjp (@masafumi): ultra fast, high quality full BC7 encoding on the GPU using modern analytical BC7 encoding techniques (bc7f algorithm). >100x speedup, full BC7 vs. DirectXTex Full." His [reply](https://x.com/richgel999/status/2131655118210912258) links the author's [write-up](https://www.shader.jp/blog/bc7-analytical-encoding-direct3d12/) (in Japanese, dated Dec 12; read in full).
+- **What it is:** a **Direct3D 12 HLSL compute port** of Geldreich's bc7f idea ([BC7AnalyticalEncoder](https://github.com/shaderjp/BC7AnalyticalEncoder)), plus a comparison viewer and a CLI (`BC7EncodeCLI`, writes BC7 DDS). It is not Binomial's own GPU encoder, and the author says it differs from the CPU reference in several places. On a 128² photo, 979 of 1,024 blocks pick the same mode as the official C++ code, and only 202 blocks are bit-identical.
+- **How it works:**
+  - Instead of encoding many candidates and keeping the best, it **predicts each candidate's error from block statistics** and encodes only the top one (the "partial" variant encodes the top two and keeps the better).
+  - Per 4×4 block it computes the mean and covariance. The line-fit error is the trace minus the leading eigenvalue (found with two matrix multiplies, not an eigen-decomposition). Endpoint-quantisation error uses Δ²/12 scaled by the interpolation weights. Index-quantisation error scales with the colour spread squared over 12(N−1)².
+  - Partition choice for two-subset modes uses a 16-bit mask against BC7's partition table, taking the smaller of the XOR distance and its complement.
+  - One thread handles one 4×4 block, in 8×8-thread groups (32×32 pixels).
+- **Numbers (his measurements, RTX 4070, 1024² images, median of 100 runs):**
+  - Landscape photo: analytical **0.147 ms** against DirectXTex Full **16.075 ms** (about 109×). PSNR is 45.57 against 46.22 dB.
+  - The "100×" is against DirectXTex's *Full* (3-subset) mode. Against DirectXTex Quick, the same table gives 0.539 ms, so about 3.7×.
+  - Other textures (analytical against Full, RGB PSNR): wood albedo 53.28 against 56.06 dB, wood normal 50.80 against 54.89, and **ORM 50.76 against 60.89 dB**. On the ORM map, 65,377 of 65,536 blocks chose mode 6, so independent channels were represented poorly. Normal-map mean angular error is 0.425° against 0.222°.
+- **Licence:** **MIT** (LICENSE read). The reference CPU encoder, Basis Universal, is Apache-2.0 (accounts.md).
+- **For us:** this supports must-integrate #15 (BC-compress provider-generated textures on the GPU as part of generation). Terrain albedo, normal and splat-derived materials that we generate at runtime can be compressed in the same frame budget, for a 4× VRAM saving over RGBA8. It is a candidate for the "fast" tier, with a slower high-quality encoder used offline.
+  - **Caveats:** the quality loss depends on the texture type. Normals and packed ORM need a mode-aware or channel-aware path, and may need the "partial" variant or a different format (BC5 for normals). It was measured on one GPU.
+- **Headless/RL caveat:** it is a pure per-block computation with no atomics, so on one GPU and driver the output is repeatable. Across vendors, float differences can flip a mode choice. Treat compressed bytes as cached artifacts keyed by input hash and encoder version, and compare decoded images by PSNR, not by bits.
+- **wgpu:** a compute shader writes 16-byte blocks to a storage buffer. Then `copy_buffer_to_texture` into a BC7 texture (rows padded to the 256-byte alignment). That needs `Features::TEXTURE_COMPRESSION_BC`, which is common on desktop but not universal (not on most mobile and web adapters). The fallback is uncompressed RGBA8 or ASTC where available.
+- **Verdict:** **Prototype** the algorithm in WGSL, measure on our textures, and wire it into #15. Reuse the author's test images and error methodology.
+
 ## Geometry and impostors
 
 ### 37. Impostor shape debates: strips, stars and plain quads (LincolnMargison 2475 likes; ThreatInteract 216; SamGCoder 202)
@@ -539,6 +644,24 @@ Method: we read the latest 25 original posts from each of 18 suggested accounts,
   - [SmartImposter](https://github.com/SamG-Coder/SmartImposter) ([Skyrim demo](https://x.com/SamGCoder/status/2130175844773757185))
 - **For us:** Lincoln's claimed rule of thumb is strips for ground-level views and stars for aerial views. Whether tight-fit geometry beats a plain quad depends on vertex cost vs overdraw. Measure it in our lab rather than adopting either.
 - **Verdict:** **Prototype**, as an extension of entry 10.
+
+### 49. TreeGen Studio: skeletal trees with a bone budget, per-instance wind and contact, plus impostor presets by memory (SamGCoder, 57 likes, 48 bookmarks)
+- **Post:** https://x.com/SamGCoder/status/2131837944046739524 (Dec 12, 2:45 PM ET). The editor grew from 412 to 935 procedural assets (the README now says 975), including 500 tree species. New: skeletal mesh generation with GPU instancing, real-time wind and branch interaction, advanced impostor generation, Roblox export, 25 bark types, 560 leaf profiles. "Free, open source and MIT licensed", running in the browser. Links: [live editor](https://samg-coder.github.io/ProcThreeTree/), [repo](https://github.com/SamG-Coder/ProcThreeTree).
+- **Licence:** **MIT** (LICENSE read).
+- **How the skeletal export works ([docs/skinning.md](https://github.com/SamG-Coder/ProcThreeTree/blob/main/docs/skinning.md)):**
+  - **Bone budget:** default 64. 16 or 32 for a stand of trees, 128 or 256 for near-camera detail. The trunk and major branches get joints first, and smaller twigs inherit their parent's weights. At most four normalised weights per vertex.
+  - **Weights come from growth:** the generator records each limb's parent and attachment point while growing it. Branch collars blend into their parent, and foliage, fruit and blossoms follow their own shoot. The hierarchy is built before mesh reduction, so changing the LOD profile keeps the joints.
+  - **Other plants** use one six-bone stem, and flat cards get five vertical sections so their centres can bend. A clump shares one response across its stems. 866 of 975 models support the skeletal export.
+  - **Wind:** a standard quaternion animation called `Wind` is embedded in the GLB (6 s loop at 1×), plus per-instance phase. The runtime `createSkinnedInstances` takes 1 to 2,048 transforms (translation, rotation, uniform scale). `updateWind(seconds, strength 0–2, {speed, direction})` is called once per frame. A `push(instance, point, direction, strength)` call bends a branch for player contact, using stored per-joint tips and flexibility in `extras.treegen`.
+  - A [reply](https://x.com/SamGCoder/status/2131856519318913350) adds an **Export → Shader wind** option: a ZIP with the GLB, a `wind.js` shader module and an example, for engines that prefer vertex-shader wind to skinning.
+- **Impostors ([docs/impostors.md](https://github.com/SamG-Coder/ProcThreeTree/blob/main/docs/impostors.md)):** presets by use: Balanced (hemisphere, 5×5 grid of 192 px tiles, 7.03 MiB), Mobile (nearest view, 3×3 at 96 px, 0.63 MiB), Dense foliage (adaptive hemisphere, 7×7 at 192 px, 13.78 MiB), Full orbit (octahedral, 9×9 at 256 px, 40.5 MiB), Ground camera (ring blend, 25 azimuths at 5° elevation), High detail (9×9 at 384 px, 91.13 MiB). **Memory is `8 × (grid × tile)²` bytes** for the two textures. Nearest-view impostors snap at view boundaries; the blended modes interpolate four frames with parallax steps, up to about 40 texture reads per pixel. The README switches to impostors automatically above 240 trees, and the forest view goes up to 100,000.
+- **For us:** this is the closest open reference for our tree path (the repo already holds #10 and #37 for impostors).
+  - The skeletal export suggests how to cook foliage assets offline: a skeleton from growth, a bone budget per LOD, a wind clip, and extra data for contact.
+  - Runtime: instance skinning in compute (see #47) with a per-instance phase hashed from world position, not instance index, so wind stays continuous across tile streaming. Contact comes from the terrain and water query service.
+  - The impostor memory formula and the preset table are a ready budget table for our impostor tier.
+- **Headless/RL caveat:** the wind phase and contact must be pure functions of (world position, sim time, contact events). The README doesn't say how the phase is derived (random per instance, or hashed), so we'd define that ourselves.
+- **wgpu:** all standard: storage-buffer bone palettes, a compute skinning pass or vertex-shader skinning, atlas textures with array layers.
+- **Verdict:** **Adopt the ideas** for the vegetation cook (bone budget, inherited weights, wind loop as data, shader-wind fallback). MIT, so reading and reuse are both fine; the code is three.js-specific.
 
 ## Cheap tricks and practical bits
 
@@ -564,6 +687,22 @@ Method: we read the latest 25 original posts from each of 18 suggested accounts,
 - **For us:** a candidate for the foliage shimmer metric (must-integrate #13) instead of inventing our own. We haven't verified the repo.
 - **Verdict:** **Watch.**
 
+### 51. AI-authored rendering demos: what is identifiable (Dimillian 7,738 likes; taiyo_ai_gakuse 418; janekm 917)
+Per the instruction to catalogue only where a technique can be identified. Two of the three yield something; the third doesn't.
+- **Afterlight** ([post](https://x.com/Dimillian/status/2131676819099361417), Dec 12, 4:05 AM ET; [demo](https://afterlight-piscine-des-ormes.openai.chatgpt.site/)): a walkable abandoned pool in the browser, built by "GPT-6.3 Astra". Thomas Ricouard (OpenAI Codex developer) says in replies: it was a "3H persistent job with some steering"; the goal was a clean-room global illumination; it is "a custom engine" that uses three.js for the camera and GPU buffers, **C++ for multi-bounce diffuse GI, GLSL for materials and BRDF, custom HDR and custom volumetric lighting**; all 3D models are code, no Blender; textures came from an image model ("imagen"), then wear and noise were added in code. The page lists a flashlight, a "bounced light" toggle, light shafts, reflections, sound and HDR output. We couldn't run it (JavaScript needed). **Unknown:** how the C++ runs in the browser (probably WebAssembly; not stated), the GI algorithm, probe or voxel resolution, and frame cost. A third-party reply calls it "hybrid baked and dynamic"; that is unverified.
+- **Ocean in C++ and Metal** ([post](https://x.com/taiyo_ai_gakuse/status/2131679502229282925), Dec 12, 4:16 AM ET; then [released as OSS](https://x.com/taiyo_ai_gakuse/status/2131749084361056296)): [nanameru-dev/ocean-waves-cpp](https://github.com/nanameru-dev/ocean-waves-cpp), **MIT**, macOS 13+ with Metal. From the README:
+  - **Waves:** a sum of **448 components** over three repeating domains of **320 m, 43 m and 5.7 m**, with each component's speed from gravity plus surface tension (the dispersion relation).
+  - **Foam:** generated from crest compression and slope, advected along the surface with the wind. Half-life when no new foam is added is about 1.08 s for large waves and 0.36 s for medium ones. Breaking and spray are simplified.
+  - **Camera:** at low viewpoints the GPU measures the wave height below the camera just before drawing and looks ahead, adjusting camera altitude.
+  - **Headless harness (the useful part):** `--frames N --fps 30 --size WxH --events events.txt --record out.mp4 --png last.png --trace state.csv` renders offscreen. The events file gives frame index plus `tap`, `down`, `up` or `drag` input; the trace is a per-frame CSV of playback time, simulation time and field of view. A 21 s camera path is replayed from tables, with about 3 s of pre-roll to settle the foam.
+- **DemoBench** ([post](https://x.com/janekm/status/2131509568417284606), 917 likes): a benchmark where agents write 4 KiB demos for a fictional 160×120 machine (DB32). It is a coding benchmark, not a rendering technique. **Skipped.**
+- **For us:**
+  - The wave sum is a cheap alternative to the FFT ocean (#26) for a distant-ocean tier on a planet: three periodic tiles at very different scales, no FFT.
+  - **The headless harness is a good template:** an input-event script, fixed fps and size, a per-frame state CSV and a simulation clock separate from wall time. That's the contract our headless renderer needs. We'd add a seed and a hash of the output frames.
+  - The Afterlight claim is a reminder that agent-written GI is now plausible, but there is nothing to port.
+- **Headless/RL caveat:** the ocean's pre-roll and scripted camera make it reproducible on one machine. GPU float differences can still cause foam differences across machines.
+- **Verdict:** **Reference.** Take the harness shape and the 3-tile ocean idea. Afterlight: **Watch** for a write-up.
+
 ## Characters and hair (added 2026-12-11)
 
 ### 41. Mesh-to-strand hair converter: AI-generated hair shells turned into real strands (ptb_games, 271 likes, 296 bookmarks)
@@ -584,8 +723,42 @@ Method: we read the latest 25 original posts from each of 18 suggested accounts,
 - **wgpu:** strand generation would be compute. Rendering would be either line or ribbon geometry from compute, or software rasterization of strands. Neither needs special features.
 - **Verdict:** **Watch.** Re-check for the repo and the promised pipeline write-up during the weekly scan, and look at the license before borrowing anything.
 
+### 52. MagicaCloth3 wind: zones, sine-noise blend and per-cloth response (MagicaSoft, 1,353 likes, 492 bookmarks)
+- **Post:** https://x.com/MagicaSoft/status/2131547816220922039 (Dec 11, 7:32 PM ET; in Japanese): "MagicaCloth3 development progress: a photoreal-type wind test, from a light breeze to a strong wind, adjustable per cloth." In replies he says a strong wind to storm was harder than a breeze, because of the difficulty of the "turbulent feel" in a storm. V3 will be a paid upgrade from MagicaCloth2, with a "low-cost upgrade path" ([reply](https://x.com/MagicaSoft/status/2131618025082347635)). We read the text only.
+- **V3 internals are unpublished.** The documented baseline is [MagicaCloth2's wind model](https://magicasoft.jp/en/mc2_wind_setup/) (CPU simulation on Unity Jobs and Burst, no GPU use, [performance page](https://magicasoft.jp/en/mc2_performance/)):
+  - **Wind zones** as scene objects: global direction, sphere direction, box direction, and sphere radial with an attenuation curve. Overlapping zones resolve by smallest volume, except zones flagged additive, which stack (up to three).
+  - **Per-cloth response:** influence, frequency, turbulence, **noise blend (sine against noise waveform)**, **synchronisation** (how in-step the cloth's baselines move), **depth weight** (vertices near the anchor feel less wind, which steadies skirts and fringes), and **moving wind** (wind generated from the cloth's own motion, damped by its inertia).
+  - A tuning note: wind up to 30 m/s is allowed, but strong wind risks tunnelling through collision.
+- **Licence:** commercial Unity asset. No source for V3.
+- **For us:** it maps onto the two-scale wind rule (must-integrate #7): a global deterministic gust field, plus **per-object response parameters** (influence, sync, depth weight, noise blend) that let thin cloth and heavy cloth react differently to the same field. Capes, flags, banners, tents, hair and the foliage in #49 could all read one wind service and add their own response. "Moving wind" is the same idea as the relative-airflow term for fast-moving objects.
+- **Headless/RL caveat:** wind must be a pure function of (position, time, seed). MagicaCloth is a multithreaded CPU solver, so we should not copy its execution model; a GPU position-based solver in fixed iterations with a fixed dt is deterministic by construction.
+- **wgpu:** a wind-field query (compute or CPU) plus a cloth/hair solver in compute. Nothing special.
+- **Verdict:** **Reference.** The V3 mechanism is unknown; adopt the response-parameter list when we build cloth.
+
+## Headless and agent tooling (added 2026-12-12)
+
+### 53. Baku: a warm, headless Blender for agents, with snapshots and exact rollback (kmdrfx, 971 likes; quoted by Gsimone)
+- **Posts:** [kmdrfx](https://x.com/kmdrfx/status/2131825649447043423) (Dec 12; a 140 s video made with it; "About to fully remove all python from blender with great performance gains" (no benchmarks)). Quoted by [@Gsimone](https://x.com/Gsimone/status/2131826656440713233) (50 likes): "this is absurdly good". @kmdrfx works on opentui and opencode at Anomaly (profile).
+- **What it is ([repo](https://github.com/anomalyco/baku), read the README and LICENSE):**
+  - A Blender session that stays **warm** and is driven headless. Agents write **[Psychoscript](https://github.com/anomalyco/psychoscript)**, a confined, resumable JavaScript interpreter: compiled to bytecode, run on a VM with no file system, network, process or timers, and reaching the outside only through host functions. So there is "no add-on, no arbitrary Python".
+  - **Snapshots and exact rollback** of the scene (claimed; snapshot size and overhead are not stated anywhere we found).
+  - Interfaces: a `ba` CLI (`ba guide`, `ba describe <command>`) and an MCP server (`ba mcp --session main`). Runs on Linux x86_64 and Apple Silicon macOS.
+- **Licence:** **GPL-3.0-or-later** for Baku, because it links Blender 5.3 in-process through `libbaku.so`. Psychoscript is **MIT**. Don't link or copy Baku into our code; running it as an external tool is fine.
+- **For us:** two uses.
+  - **A tool:** an agent-driven Blender for asset cooking and for reference renders (path-traced ground truth for our golden images), the same job Blender fills in our pipeline today but with rollback.
+  - **A design pattern for our headless runner:** a *warm* session (no per-episode startup), snapshot and restore of scene state (RL `reset()` without rebuilding), a confined scenario language (agents define scenes and episodes without file or network access), and an MCP surface. This is the shape to give the headless renderer and the engine's world state.
+- **Headless/RL caveat:** "exact rollback" of GPU-resident state is the hard part for us. The snapshot has to cover every buffer that carries history (accumulation, probes, wake fields, particles). That's another reason to keep our sim state in a few well-defined buffers.
+- **Verdict:** **Watch** the tool. **Adopt the pattern** when we design the headless API.
+
 ## Round 2 skips
 - **No usable rendering posts in the last 25 originals:** @cmuratori, @digitalfoundry (GTA 6 news), @80Level (promotion), @iquilezles (mostly off-topic).
 - **AI-generated content:** snow, sand and terrain search results were dominated by AI-prompt posts ("dynamic snow prompt"), which we skipped. For those topics we used primary sources from web search (techniques.md).
 - **Offline or DCC tools:** HydroFX, Fumaris and Combust (Blender GPU smoke and fire) and Sky Plus are realism targets, not real-time techniques.
 - **VRChat shader packs** ([example](https://x.com/shinyflvres/status/2128600847600820368)) claim high fps with clouds, grass and water, but give no technique details.
+
+## Round 5 skips (2026-12-12, from @RealismRenderer's For You feed)
+- **@starburstw_ and @gensfx: volumetric clouds in Roblox** ([post](https://x.com/starburstw_/status/2131569930520928298), 608 likes). A video with no technique, repo or write-up. @gensfx posts [work in progress](https://x.com/gensfx/status/2131699657713782835) and says he'll build a project around it; his profile says "sound designer". The only public Roblox cloud engine we found, [Ro-Volumetrics](https://devforum.roblox.com/t/ro-volumetrics-volumetric-engine-for-roblox-v001/) (MIT, layered slices drawn into EditableImages), is by a different author, so we can't say it's what @gensfx uses.
+- **@VFX_Therapy: waterfall VFX breakdown by JangaFX** ([post](https://x.com/VFX_Therapy/status/2131484083238908108), 1,357 likes). A repost of a 28 s video with a one-line caption. We found no text breakdown. JangaFX tools (LiquiGen) bake fluid sims offline to flipbooks or meshes, so it's a realism target rather than a real-time technique. One relevant data point: #44's author tried LiquiGen flipbooks for shoreline splash and found camera-facing billboards clip through terrain.
+- **@CodyBennett: "custom lighting model for improved transmission"** ([post](https://x.com/CodyBennett/status/2131755551810068930), 27 likes). A video-only post. In the thread a reader asks how light passes through such thin fur in real time, and the author doesn't answer. His other posts the same week say that in his game engine "every strand of fur can transmit and refract light as a volume" and mention a surface-GI result "subject to publication". Nothing to catalogue yet; his radiance-cascade work is already in #14. (Note: the handle @CodyJasonBennett in accounts.md now resolves to @CodyBennett.)
+- **@janekm DemoBench:** see #51 (a coding benchmark, not a rendering technique).
+- **Gsimone's quote post** is covered by #53.

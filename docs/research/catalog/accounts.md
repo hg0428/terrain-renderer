@@ -150,3 +150,40 @@ Round 4 update (2026-12-11): Grassworks is confirmed commercial, at [$100 one-ti
 | Handle | Focus | Best links |
 |---|---|---|
 | [@r4nM4_64](https://x.com/r4nM4_64) | rAnMA (profile; "technical artist, game developer, godot/blender"; ~1.1k followers). Posts in Japanese, Chinese and English. Shader-only VFX demos: **2.5D fluid** fire, smoke and fog (a 2D sim on a camera-facing plane with SDF obstacles), procedural textures, foot IK in Godot. He answers technique questions in replies. | [2.5D fire repost](https://x.com/r4nM4_64/status/2131405339463762232) · [torch original](https://x.com/r4nM4_64/status/2120431026191344067) (2.8k likes) · [interacts with 3D objects](https://x.com/r4nM4_64/status/2121168371509322107) · [fluid fog](https://x.com/r4nM4_64/status/2119862967441527084). The fire demo is three.js; no code released. |
+
+## Round 5 accounts (added 2026-12-12, from @RealismRenderer's For You feed)
+
+Found by tracing posts that the dedicated account's For You feed surfaced. Follower counts are from X's profile fields on 2026-12-12. @SoftEngineer, @andkalysh, @SamGCoder, @richgel999 and @Gsimone already have rows above; this round only adds notes for them.
+
+### Water, shorelines and oceans
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@dangreenheck](https://x.com/dangreenheck) | Dan Greenheck (13.5k followers; profile: "3D Wizard"). Author of the commercial **Three.js Water Pro** and a long list of Three.js tools. He posts frequent, specific development logs on shoreline, wake and foam work, and says what he tried and rejected. Many of his posts are off-topic reposts. | [Wake rework](https://x.com/dangreenheck/status/2131479757963600310) · [movable terrain](https://x.com/dangreenheck/status/2131507542287372541) · [shoreline bake plus swash solver](https://x.com/dangreenheck/status/2117398465256800371) · [splash](https://x.com/dangreenheck/status/2120023211588919488) · [docs](https://docs.threejswaterpro.com/). Commercial; no source. See x-showcase #44. |
+| [@taiyo_ai_gakuse](https://x.com/taiyo_ai_gakuse) | Taiyo Kimura (21k followers; profile: AI-agent consultancy, student). Posts agent-made demos, mostly in Japanese. One produced a MIT-licensed C++/Metal ocean with a scripted headless mode. Low signal otherwise. | [Ocean post](https://x.com/taiyo_ai_gakuse/status/2131679502229282925) · [repo (MIT)](https://github.com/nanameru-dev/ocean-waves-cpp). See x-showcase #51. |
+
+### Compression, headless and tooling
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@masafumi](https://x.com/masafumi) | masafumi / Shader.jp (4.9k followers; profile: graphics R&D manager and director in Japan). Writes long, measured Japanese articles on GPU techniques, with code and benchmark data. Author of the HLSL port of Geldreich's bc7f encoder. | [BC7AnalyticalEncoder (MIT)](https://github.com/shaderjp/BC7AnalyticalEncoder) · [article](https://www.shader.jp/blog/bc7-analytical-encoding-direct3d12/). See x-showcase #48. |
+| [@kmdrfx](https://x.com/kmdrfx) | kmdr (7.9k followers; profile: opentui/opencode at `@anomalyco`). Builds agent tooling. Baku is a headless Blender session with snapshots and rollback. Not a renderer account. | [Baku announcement](https://x.com/kmdrfx/status/2131825649447043423) · [repo (GPL-3.0)](https://github.com/anomalyco/baku) · [Psychoscript (MIT)](https://github.com/anomalyco/psychoscript). See x-showcase #53. |
+
+### Characters, effects and shaders
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@MagicaSoft](https://x.com/MagicaSoft) | Magica Soft (7.2k followers; profile: Unity asset developer). Author of the commercial MagicaCloth2 and the coming MagicaCloth3. Posts progress clips with short captions, mostly in Japanese. | [MC3 wind test](https://x.com/MagicaSoft/status/2131547816220922039) · [MC2 wind docs](https://magicasoft.jp/en/mc2_wind_setup/). See x-showcase #52. |
+| [@kuwamain](https://x.com/kuwamain) | くわ (7.3k followers; profile: university student). Author of the Minecraft shader **Ray** (voxel-traced lights, physical lens simulation). Posts progress clips, answers questions in replies, and does not write up the techniques. | [Rain rework](https://x.com/kuwamain/status/2131686326483464652) · [repo](https://github.com/kuwacom/ray) (custom licence). See x-showcase #50. |
+
+### Also noted, not in the main list
+
+- [@Dimillian](https://x.com/Dimillian): Thomas Ricouard (66.7k followers; profile: OpenAI Codex developer). His **Afterlight** AI-built GI demo got 7.7k likes, and his replies give a short stack list. Mostly iOS and product posts otherwise. See x-showcase #51.
+- **Note on existing rows:** @SoftEngineer posted the Meep Bistro and GPU-animation demos ([x-showcase #46 and #47](x-showcase.md)). Meep is **proprietary, source-available**, free under US$50,000 funding and revenue. @andkalysh's Nubis³ post is [#45](x-showcase.md). @SamGCoder's TreeGen update is [#49](x-showcase.md) (MIT). @richgel999's post on the shaderjp encoder is [#48](x-showcase.md).
+- **Handle change:** the entry above for @CodyJasonBennett now resolves to [@CodyBennett](https://x.com/CodyBennett) (profile: pmndrs and three.js, mathematician and physicist; 4.4k followers). Use the new handle.
+
+### Checked and skipped
+
+- **@starburstw_, @gensfx:** Roblox cloud demo posts with no technique, repo or write-up (x-showcase, Round 5 skips). @gensfx's profile says sound designer, with 175 followers.
+- **@janekm:** DemoBench, a coding benchmark for 4 KiB demos on a fictional machine. Not a rendering technique.
+- **@VFX_Therapy:** reposts VFX clips with one-line captions. No technique.
