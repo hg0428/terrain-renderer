@@ -5,8 +5,13 @@
 //! light from everywhere): 1 for a white, lossless stack, never more.
 
 use glam::Vec3;
-use shaders::pbr::layered::{IndirectQuery, LayeredResponse, layered_emission, layered_indirect, layered_oren_nayar, layered_reflection, layered_snow_rt};
-use shaders::surface::{EnvLayer, EnvironmentLayerError, SurfaceSample, env, profile, validate_environment_layers};
+use shaders::pbr::layered::{
+    IndirectQuery, LayeredResponse, layered_emission, layered_indirect, layered_oren_nayar,
+    layered_reflection, layered_snow_rt, layered_snow_rt_scattering,
+};
+use shaders::surface::{
+    EnvLayer, EnvironmentLayerError, SurfaceSample, env, profile, validate_environment_layers,
+};
 
 const N: Vec3 = Vec3::Z;
 const T: Vec3 = Vec3::X;
@@ -54,7 +59,10 @@ fn a_white_dielectric_reflects_about_everything() {
                 worst = worst.max((total - 1.0).abs());
                 // Albedo scaling uses the albedo toward the viewer only, and the GGX albedo is a
                 // fit (≤ 0.035 for these roughnesses): close to 1, not exactly (measured ≤ 0.016).
-                assert!((total - 1.0).abs() < 0.025, "r {roughness} dr {diffuse_roughness} n.v {n_dot_v}: {total}");
+                assert!(
+                    (total - 1.0).abs() < 0.025,
+                    "r {roughness} dr {diffuse_roughness} n.v {n_dot_v}: {total}"
+                );
             }
         }
     }
@@ -80,7 +88,10 @@ fn energy_preserving_oren_nayar_needs_the_signed_l_dot_v() {
                 }
             }
             let albedo = sum * std::f32::consts::TAU / (nc * np) as f32;
-            assert!((albedo - 1.0).abs() < 2e-3, "dr {dr} n.v {n_dot_v}: {albedo}");
+            assert!(
+                (albedo - 1.0).abs() < 2e-3,
+                "dr {dr} n.v {n_dot_v}: {albedo}"
+            );
         }
     }
 }
@@ -97,10 +108,17 @@ fn known_gap_an_interface_of_index_one_still_takes_grazing_energy() {
     s.base.specular_roughness = 0.25;
     let (d, sp) = albedo(&s, view(0.2));
     assert!(sp.max_element() < 1e-9, "nothing reflects at index 1: {sp}");
-    eprintln!("specular_weight 0, n.v 0.2: diffuse albedo {:.4} (should be 1)", d.x);
+    eprintln!(
+        "specular_weight 0, n.v 0.2: diffuse albedo {:.4} (should be 1)",
+        d.x
+    );
     assert!(d.x > 0.70 && d.x < 0.80, "{}", d.x);
     let (d, _) = albedo(&s, view(0.9));
-    assert!(d.x > 0.97, "near normal incidence the loss is small: {}", d.x);
+    assert!(
+        d.x > 0.97,
+        "near normal incidence the loss is small: {}",
+        d.x
+    );
 }
 
 #[test]
@@ -113,7 +131,11 @@ fn a_white_metal_reflects_about_everything_and_nothing_enters() {
             s.base.specular_roughness = roughness;
             let (d, sp) = albedo(&s, view(n_dot_v));
             assert_eq!(d, Vec3::ZERO, "a metal has no diffuse");
-            assert!((sp.x - 1.0).abs() < 0.04, "r {roughness} n.v {n_dot_v}: {}", sp.x);
+            assert!(
+                (sp.x - 1.0).abs() < 0.04,
+                "r {roughness} n.v {n_dot_v}: {}",
+                sp.x
+            );
         }
     }
 }
@@ -134,9 +156,15 @@ fn anisotropic_lobes_conserve_energy() {
                     s.base.specular_roughness = roughness;
                     s.base.specular_anisotropy = anisotropy;
                     let v = view(n_dot_v);
-                    let v = if along_tangent { v } else { Vec3::new(0.0, v.x, v.z) };
+                    let v = if along_tangent {
+                        v
+                    } else {
+                        Vec3::new(0.0, v.x, v.z)
+                    };
                     let a = albedo_fine(&s, v).x;
-                    eprintln!("r {roughness} anisotropy {anisotropy} n.v {n_dot_v} along tangent {along_tangent}: albedo {a:.4}");
+                    eprintln!(
+                        "r {roughness} anisotropy {anisotropy} n.v {n_dot_v} along tangent {along_tangent}: albedo {a:.4}"
+                    );
                     hi = hi.max(a);
                     lo = lo.min(a);
                 }
@@ -157,7 +185,13 @@ fn anisotropic_lobes_conserve_energy() {
 fn no_layer_combination_creates_energy() {
     // White everywhere, every optional layer on, coloured coat 1: the worst case for gain.
     let mut worst = 0.0f32;
-    for (coat, fuzz, metal) in [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 1.0, 0.0), (1.0, 1.0, 1.0), (0.5, 0.5, 0.5)] {
+    for (coat, fuzz, metal) in [
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (1.0, 1.0, 0.0),
+        (1.0, 1.0, 1.0),
+        (0.5, 0.5, 0.5),
+    ] {
         for n_dot_v in [0.15, 0.5, 0.95] {
             let mut s = sample();
             s.base.color = Vec3::ONE;
@@ -173,7 +207,10 @@ fn no_layer_combination_creates_energy() {
             let (d, sp) = albedo(&s, view(n_dot_v));
             let total = (d + sp).max_element();
             worst = worst.max(total);
-            assert!(total < 1.025, "coat {coat} fuzz {fuzz} metal {metal} n.v {n_dot_v}: {total}");
+            assert!(
+                total < 1.025,
+                "coat {coat} fuzz {fuzz} metal {metal} n.v {n_dot_v}: {total}"
+            );
         }
     }
     eprintln!("all layers, white: largest albedo = {worst:.4}");
@@ -195,12 +232,21 @@ fn coat_darkens_a_coloured_base_and_tints_it() {
     let (darkened, _) = albedo(&s, v);
     // The coat reflects some light before it reaches the base, then internal reflection
     // darkens (and saturates) the base further.
-    assert!(undarkened.x < bare.x && darkened.x < undarkened.x, "{bare} {undarkened} {darkened}");
+    assert!(
+        undarkened.x < bare.x && darkened.x < undarkened.x,
+        "{bare} {undarkened} {darkened}"
+    );
     let ratio = darkened / undarkened;
-    assert!(ratio.z < ratio.x, "darkening saturates: dimmer channels darken more ({ratio})");
+    assert!(
+        ratio.z < ratio.x,
+        "darkening saturates: dimmer channels darken more ({ratio})"
+    );
     s.coat.color = Vec3::new(1.0, 0.5, 0.5);
     let (tinted, _) = albedo(&s, v);
-    assert!((tinted.x - darkened.x).abs() < 1e-4 && (tinted.y / darkened.y - 0.5).abs() < 1e-3, "coat colour tints the base: {tinted} vs {darkened}");
+    assert!(
+        (tinted.x - darkened.x).abs() < 1e-4 && (tinted.y / darkened.y - 0.5).abs() < 1e-3,
+        "coat colour tints the base: {tinted} vs {darkened}"
+    );
 }
 
 #[test]
@@ -208,11 +254,18 @@ fn below_the_horizon_nothing_is_reflected_and_profile_bits_gate_layers() {
     let mut s = sample();
     s.coat.weight = 1.0; // weight without the profile bit: ignored
     let v = view(0.6);
-    assert_eq!(layered_reflection(&s, Vec3::new(0.0, 0.6, -0.8), v), LayeredResponse::default());
+    assert_eq!(
+        layered_reflection(&s, Vec3::new(0.0, 0.6, -0.8), v),
+        LayeredResponse::default()
+    );
     let l = Vec3::new(-0.3, 0.2, 0.93).normalize();
     let without = layered_reflection(&s, l, v);
     s.coat.weight = 0.0;
-    assert_eq!(layered_reflection(&s, l, v), without, "coat weight without PROFILE_COAT changes nothing");
+    assert_eq!(
+        layered_reflection(&s, l, v),
+        without,
+        "coat weight without PROFILE_COAT changes nothing"
+    );
 }
 
 #[test]
@@ -307,8 +360,173 @@ fn snow_two_stream_transport_has_the_right_depth_and_absorption_limits() {
             rt.reflectance.is_finite() && rt.transmittance.is_finite(),
             "color {color} thickness {thickness}: {rt:?}"
         );
-        assert!(rt.reflectance.min_element() >= 0.0 && rt.transmittance.min_element() >= 0.0, "{rt:?}");
+        assert!(
+            rt.reflectance.min_element() >= 0.0 && rt.transmittance.min_element() >= 0.0,
+            "{rt:?}"
+        );
     }
+}
+
+#[test]
+fn snow_scattering_coefficient_controls_optical_depth() {
+    let color = Vec3::splat(0.85);
+    for thickness in [0.002, 0.02, 0.2] {
+        let sparse = layered_snow_rt_scattering(color, thickness, 80.0);
+        let reference = layered_snow_rt_scattering(color, thickness, 300.0);
+        let dense = layered_snow_rt_scattering(color, thickness, 1200.0);
+        assert!(
+            sparse.reflectance.x < reference.reflectance.x
+                && reference.reflectance.x <= dense.reflectance.x + 1e-7,
+            "thickness {thickness}: {sparse:?} {reference:?} {dense:?}"
+        );
+        assert!(
+            sparse.transmittance.x > reference.transmittance.x
+                && reference.transmittance.x > dense.transmittance.x,
+            "thickness {thickness}: {sparse:?} {reference:?} {dense:?}"
+        );
+    }
+}
+
+#[test]
+fn snow_forward_redistribution_is_directional_reciprocal_and_energy_bounded() {
+    let make = |forward_strength: f32| {
+        let mut s = sample();
+        s.base.color = Vec3::ZERO;
+        s.base.specular_weight = 0.0;
+        s.env0 = snow(1.0, 0.4);
+        s.env0.roughness = 0.65;
+        s.env0.forward = forward_strength;
+        s.profile = profile::ENV;
+        s
+    };
+    let v = Vec3::new(0.6, 0.0, 0.8).normalize();
+    // With light arriving from the horizontal direction opposite the viewer, the continuing
+    // photon direction is toward the viewer: forward scattering strengthens this direction.
+    let forward_light = Vec3::new(-0.6, 0.0, 0.8).normalize();
+    // Light arriving from the viewer's side continues away from the viewer and is weakened.
+    let back_light = Vec3::new(0.6, 0.0, 0.8).normalize();
+    let isotropic = make(0.0);
+    let forward = make(0.3);
+    let iso_f = layered_reflection(&isotropic, forward_light, v).diffuse.x;
+    let iso_b = layered_reflection(&isotropic, back_light, v).diffuse.x;
+    let fwd_f = layered_reflection(&forward, forward_light, v).diffuse.x;
+    let fwd_b = layered_reflection(&forward, back_light, v).diffuse.x;
+    assert!(
+        fwd_f > iso_f * 1.05,
+        "forward direction: isotropic {iso_f}, forward {fwd_f}"
+    );
+    assert!(
+        fwd_b < iso_b * 0.95,
+        "backward direction: isotropic {iso_b}, forward {fwd_b}"
+    );
+
+    // The correction is reciprocal in l and v: swapping the forward-light and view directions
+    // keeps the same tangent correlation and therefore the same redistribution factor.
+    let swapped = layered_reflection(&forward, v, forward_light).diffuse;
+    assert_vec_close(
+        swapped,
+        layered_reflection(&forward, forward_light, v).diffuse,
+        2e-6,
+        "forward redistribution reciprocity",
+    );
+
+    // Indirect snow is intentionally unchanged: the first-order correction has zero
+    // cosine-weighted hemispherical mean before interface selection, so no separate indirect lobe
+    // is needed for it.
+    assert_eq!(
+        layered_indirect(&forward, v),
+        layered_indirect(&isotropic, v)
+    );
+
+    // Measure the directional albedo with the same moderately coarse furnace grid used by the
+    // grazing snow test. The correction may redistribute through the direction-selective rough
+    // interface, but it must not create energy.
+    fn albedo_coarse(s: &SurfaceSample, v: Vec3) -> Vec3 {
+        let (nc, np) = (120, 120);
+        let mut sum = Vec3::ZERO;
+        for i in 0..nc {
+            let cz = (i as f32 + 0.5) / nc as f32;
+            let sn = (1.0 - cz * cz).sqrt();
+            for j in 0..np {
+                let phi = (j as f32 + 0.5) / np as f32 * std::f32::consts::TAU;
+                let l = Vec3::new(sn * phi.cos(), sn * phi.sin(), cz);
+                sum += layered_reflection(s, l, v).total();
+            }
+        }
+        sum * std::f32::consts::TAU / (nc * np) as f32
+    }
+    let mut rows = String::new();
+    for nv in [0.2, 0.55, 0.9] {
+        let vv = view(nv);
+        let a0 = albedo_coarse(&isotropic, vv);
+        let a1 = albedo_coarse(&forward, vv);
+        rows.push_str(&format!(
+            "n.v {nv}: isotropic {a0:?}, forward0.3 {a1:?}, delta {:?}\n",
+            a1 - a0
+        ));
+        assert!(
+            a1.is_finite() && a1.min_element() >= 0.0 && a1.max_element() <= 1.04,
+            "n.v {nv}: forward furnace {a1}"
+        );
+        assert!(
+            (a1 - a0).abs().max_element() < 0.035,
+            "forward redistribution is hemispherically near-neutral through the interface, n.v {nv}: {a0} -> {a1}"
+        );
+    }
+    eprintln!("snow forward redistribution directional albedo:\n{rows}");
+}
+
+// Guards against filtering ice highlights along with scattered snow light.
+#[test]
+fn snow_volume_normal_keeps_the_ice_highlight() {
+    let mut s = sample();
+    s.env0 = snow(1.0, 0.1);
+    s.env0.normal = Vec3::new(0.3, 0.0, 1.0).normalize();
+    s.profile = profile::ENV;
+    let l = Vec3::new(0.6, 0.0, 0.8);
+    let v = view(0.55);
+    let interface = layered_reflection(&s, l, v);
+    s.env0.volume_normal = Vec3::Z;
+    let volume = layered_reflection(&s, l, v);
+    assert_vec_close(interface.specular, volume.specular, 1e-6, "same ice highlight");
+    assert!((interface.diffuse - volume.diffuse).length() > 1e-3);
+}
+
+#[test]
+fn snow_layer_normals_shade_the_snow_without_rotating_the_substrate() {
+    let tilted_n = Vec3::new(0.45, 0.0, 1.0).normalize();
+    let make = |layer_normal: Vec3| {
+        let mut s = sample();
+        s.base.color = Vec3::new(0.2, 0.5, 0.8);
+        s.base.specular_roughness = 0.3;
+        s.env0 = snow(0.5, 0.012);
+        s.env0.normal = layer_normal;
+        s.profile = profile::ENV;
+        s
+    };
+    let inherited = make(Vec3::ZERO);
+    let tilted = make(tilted_n);
+    let l = Vec3::new(0.5, 0.0, 0.8).normalize();
+    let v = view(0.55);
+    let ri = layered_reflection(&inherited, l, v);
+    let rt = layered_reflection(&tilted, l, v);
+    assert!(
+        (rt.total() - ri.total()).abs().max_element() > 1e-4,
+        "a snow interface normal changes snow shading: {ri:?} -> {rt:?}"
+    );
+    let qi = layered_indirect(&inherited, v);
+    let qt = layered_indirect(&tilted, v);
+    assert!(
+        (qt.env0.dir - qi.env0.dir).length() > 0.05,
+        "the environment specular lobe follows the snow normal: {:?} -> {:?}",
+        qi.env0.dir,
+        qt.env0.dir
+    );
+    // Arbitrary finite nonzero normals are normalized by response code; scaling does not change
+    // the result beyond a few floating-point rounding steps.
+    let scaled = make(tilted_n * 17.0);
+    let rs = layered_reflection(&scaled, l, v);
+    assert_vec_close(rs.total(), rt.total(), 2e-6, "snow normal scale invariance");
 }
 
 #[test]
@@ -353,44 +571,91 @@ fn environment_layer_validation_is_strict_and_unsupported_kinds_fail_loudly() {
     );
     for bad in [-0.1, 1.2, f32::NAN, f32::INFINITY] {
         s.env1 = snow(bad, 0.1);
-        assert!(matches!(
-            validate_environment_layers(&s),
-            Err(EnvironmentLayerError::InvalidCoverage { layer: 1, .. })
-        ), "coverage {bad}");
+        assert!(
+            matches!(
+                validate_environment_layers(&s),
+                Err(EnvironmentLayerError::InvalidCoverage { layer: 1, .. })
+            ),
+            "coverage {bad}"
+        );
     }
     for bad in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
         s.env1 = snow(0.5, 0.1);
         s.env1.color.y = bad;
-        assert!(matches!(
-            validate_environment_layers(&s),
-            Err(EnvironmentLayerError::InvalidColor {
-                layer: 1,
-                channel: 1,
-                ..
-            })
-        ), "colour channel {bad}");
+        assert!(
+            matches!(
+                validate_environment_layers(&s),
+                Err(EnvironmentLayerError::InvalidColor {
+                    layer: 1,
+                    channel: 1,
+                    ..
+                })
+            ),
+            "colour channel {bad}"
+        );
         s.env1 = snow(0.5, 0.1);
         s.env1.roughness = bad;
-        assert!(matches!(
-            validate_environment_layers(&s),
-            Err(EnvironmentLayerError::InvalidRoughness { layer: 1, .. })
-        ), "roughness {bad}");
+        assert!(
+            matches!(
+                validate_environment_layers(&s),
+                Err(EnvironmentLayerError::InvalidRoughness { layer: 1, .. })
+            ),
+            "roughness {bad}"
+        );
     }
     for bad in [0.8, 2.1, f32::NAN, f32::INFINITY] {
         s.env1 = snow(0.5, 0.1);
         s.env1.ior = bad;
-        assert!(matches!(
-            validate_environment_layers(&s),
-            Err(EnvironmentLayerError::InvalidIor { layer: 1, .. })
-        ), "ior {bad}");
+        assert!(
+            matches!(
+                validate_environment_layers(&s),
+                Err(EnvironmentLayerError::InvalidIor { layer: 1, .. })
+            ),
+            "ior {bad}"
+        );
     }
     for bad in [0.0, -0.1, f32::NAN, f32::INFINITY] {
         s.env1 = snow(0.5, bad);
-        assert!(matches!(
-            validate_environment_layers(&s),
-            Err(EnvironmentLayerError::InvalidThickness { layer: 1, .. })
-        ), "thickness {bad}");
+        assert!(
+            matches!(
+                validate_environment_layers(&s),
+                Err(EnvironmentLayerError::InvalidThickness { layer: 1, .. })
+            ),
+            "thickness {bad}"
+        );
     }
+    for bad in [0.0, -0.1, f32::NAN, f32::INFINITY] {
+        s.env1 = snow(0.5, 0.1);
+        s.env1.scattering = bad;
+        assert!(
+            matches!(
+                validate_environment_layers(&s),
+                Err(EnvironmentLayerError::InvalidScattering { layer: 1, .. })
+            ),
+            "scattering {bad}"
+        );
+    }
+    for bad in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
+        s.env1 = snow(0.5, 0.1);
+        s.env1.forward = bad;
+        assert!(
+            matches!(
+                validate_environment_layers(&s),
+                Err(EnvironmentLayerError::InvalidForward { layer: 1, .. })
+            ),
+            "forward {bad}"
+        );
+    }
+    s.env1 = snow(0.5, 0.1);
+    s.env1.normal = Vec3::new(0.0, f32::NAN, 1.0);
+    assert!(matches!(
+        validate_environment_layers(&s),
+        Err(EnvironmentLayerError::InvalidNormal {
+            layer: 1,
+            channel: 1,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -462,7 +727,9 @@ fn env_none_leaves_every_layer_behaviour_bit_exactly_unchanged() {
         ior: 1.7,
         thickness: 2.0,
         normal: Vec3::ZERO,
+        volume_normal: Vec3::ZERO,
         scattering: 300.0,
+        grain_forward: 0.0,
         forward: 0.0,
     };
     s.env1 = s.env0;
@@ -624,7 +891,10 @@ fn snow_stays_finite_and_energy_bounded_at_grazing_angles() {
                     s.profile = profile::ENV;
                     let a = albedo_coarse(&s, view(n_dot_v));
                     worst = worst.max(a.max_element());
-                    assert!(a.is_finite() && a.min_element() >= 0.0 && a.max_element() <= 1.04, "coloured snow {snow_color} thickness {thickness} roughness {roughness} n.v {n_dot_v}: {a}");
+                    assert!(
+                        a.is_finite() && a.min_element() >= 0.0 && a.max_element() <= 1.04,
+                        "coloured snow {snow_color} thickness {thickness} roughness {roughness} n.v {n_dot_v}: {a}"
+                    );
                 }
             }
         }
@@ -646,7 +916,10 @@ fn snow_stays_finite_and_energy_bounded_at_grazing_angles() {
             s.profile = profile::COAT | profile::FUZZ | profile::ENV;
             let a = albedo_coarse(&s, view(n_dot_v));
             worst = worst.max(a.max_element());
-            assert!(a.max_element() <= 1.04, "snow with coat {coat} fuzz {fuzz} n.v {n_dot_v}: {a}");
+            assert!(
+                a.max_element() <= 1.04,
+                "snow with coat {coat} fuzz {fuzz} n.v {n_dot_v}: {a}"
+            );
         }
     }
     let mut worst_film = 0.0f32;
@@ -661,7 +934,10 @@ fn snow_stays_finite_and_energy_bounded_at_grazing_angles() {
         s.profile = profile::THIN_FILM | profile::ENV;
         let a = albedo_coarse(&s, view(n_dot_v));
         worst_film = worst_film.max(a.max_element());
-        assert!(a.is_finite() && a.min_element() >= 0.0 && a.max_element() <= 1.2, "snow with thin film n.v {n_dot_v}: {a}");
+        assert!(
+            a.is_finite() && a.min_element() >= 0.0 && a.max_element() <= 1.2,
+            "snow with thin film n.v {n_dot_v}: {a}"
+        );
     }
     eprintln!("snow grazing furnace: worst albedo {worst:.4}, with a thin film {worst_film:.4}");
 }
@@ -723,8 +999,18 @@ fn snow_is_over_coat_and_thin_film_but_under_fuzz() {
     lower_red.env0.color = Vec3::new(0.9, 0.05, 0.05);
     let direct_upper = layered_reflection(&upper_only, l, v);
     let direct_lower_red = layered_reflection(&lower_red, l, v);
-    assert_vec_close(direct_lower_red.diffuse, direct_upper.diffuse, 1e-5, "direct env ordering diffuse");
-    assert_vec_close(direct_lower_red.specular, direct_upper.specular, 1e-5, "direct env ordering specular");
+    assert_vec_close(
+        direct_lower_red.diffuse,
+        direct_upper.diffuse,
+        1e-5,
+        "direct env ordering diffuse",
+    );
+    assert_vec_close(
+        direct_lower_red.specular,
+        direct_upper.specular,
+        1e-5,
+        "direct env ordering specular",
+    );
 }
 
 #[test]
@@ -821,7 +1107,14 @@ fn indirect_materials() -> Vec<(&'static str, SurfaceSample)> {
     for r in [0.1, 0.5] {
         let mut s = base(Vec3::ONE, r);
         s.base.metalness = 1.0;
-        out.push((if r < 0.2 { "white metal r0.1" } else { "white metal r0.5" }, s));
+        out.push((
+            if r < 0.2 {
+                "white metal r0.1"
+            } else {
+                "white metal r0.5"
+            },
+            s,
+        ));
     }
     let mut s = base(Vec3::splat(0.8), 0.4);
     s.coat.weight = 1.0;
@@ -934,7 +1227,10 @@ const INDIRECT_TOLERANCE: [(&str, f32, f32); 18] = [
 fn indirect_weights_sum_to_the_directional_albedo() {
     let mut worst_all = 0.0f32;
     for (name, s) in indirect_materials() {
-        let &(_, tol_mid, tol_grazing) = INDIRECT_TOLERANCE.iter().find(|t| t.0 == name).unwrap_or_else(|| panic!("no tolerance for {name}"));
+        let &(_, tol_mid, tol_grazing) = INDIRECT_TOLERANCE
+            .iter()
+            .find(|t| t.0 == name)
+            .unwrap_or_else(|| panic!("no tolerance for {name}"));
         let mut worst = (0.0f32, 0.0f32, Vec3::ZERO, Vec3::ZERO);
         for n_dot_v in INDIRECT_VIEWS {
             let v = view(n_dot_v);
@@ -942,12 +1238,18 @@ fn indirect_weights_sum_to_the_directional_albedo() {
             let indirect = indirect_sum(&layered_indirect(&s, v));
             let err = (indirect - direct).abs().max_element();
             let tol = if n_dot_v < 0.2 { tol_grazing } else { tol_mid };
-            assert!(err <= tol, "{name} n.v {n_dot_v}: indirect {indirect} vs integral {direct}, error {err} > {tol}");
+            assert!(
+                err <= tol,
+                "{name} n.v {n_dot_v}: indirect {indirect} vs integral {direct}, error {err} > {tol}"
+            );
             if err > worst.0 {
                 worst = (err, n_dot_v, direct, indirect);
             }
         }
-        eprintln!("{name:<32} worst |indirect - integral| = {:.4} at n.v {} (integral {:?}, indirect {:?})", worst.0, worst.1, worst.2, worst.3);
+        eprintln!(
+            "{name:<32} worst |indirect - integral| = {:.4} at n.v {} (integral {:?}, indirect {:?})",
+            worst.0, worst.1, worst.2, worst.3
+        );
         worst_all = worst_all.max(worst.0);
     }
     eprintln!("indirect: worst over all = {worst_all:.4}");
@@ -996,13 +1298,16 @@ fn indirect_weights_never_sum_past_one_for_white_colours() {
                                         s.fuzz.color = Vec3::ONE;
                                         s.fuzz.roughness = 0.5;
                                         s.thin_film.weight = film;
-                                        s.profile = profile::COAT | profile::FUZZ | profile::THIN_FILM;
+                                        s.profile =
+                                            profile::COAT | profile::FUZZ | profile::THIN_FILM;
                                         let q = layered_indirect(&s, view(n_dot_v));
                                         let total = q.albedo().max_element();
                                         count += 1;
                                         if film > 0.0 {
                                             if total > worst_film {
-                                                film_at = format!("coat {coat} fuzz {fuzz} metal {metal} ss {subsurface} r {roughness} cr {coat_roughness} an {anisotropy} n.v {n_dot_v}");
+                                                film_at = format!(
+                                                    "coat {coat} fuzz {fuzz} metal {metal} ss {subsurface} r {roughness} cr {coat_roughness} an {anisotropy} n.v {n_dot_v}"
+                                                );
                                             }
                                             worst_film = worst_film.max(total);
                                             if anisotropy == 0.0 {
@@ -1012,10 +1317,23 @@ fn indirect_weights_never_sum_past_one_for_white_colours() {
                                             worst = worst.max(total);
                                         }
                                         let bound = if film > 0.0 { FILM_BOUND } else { 1.03 };
-                                        assert!(total <= bound, "coat {coat} fuzz {fuzz} metal {metal} film {film} ss {subsurface} r {roughness} cr {coat_roughness} an {anisotropy} n.v {n_dot_v}: {total}");
-                                        for lobe in [q.diffuse, q.fuzz, q.specular, q.coat, q.env0, q.env1] {
-                                            assert!(lobe.weight.min_element() >= 0.0 && lobe.weight.is_finite() && lobe.dir.is_finite(), "{lobe:?}");
-                                            assert!((lobe.dir.length() - 1.0).abs() < 1e-4, "{lobe:?}");
+                                        assert!(
+                                            total <= bound,
+                                            "coat {coat} fuzz {fuzz} metal {metal} film {film} ss {subsurface} r {roughness} cr {coat_roughness} an {anisotropy} n.v {n_dot_v}: {total}"
+                                        );
+                                        for lobe in
+                                            [q.diffuse, q.fuzz, q.specular, q.coat, q.env0, q.env1]
+                                        {
+                                            assert!(
+                                                lobe.weight.min_element() >= 0.0
+                                                    && lobe.weight.is_finite()
+                                                    && lobe.dir.is_finite(),
+                                                "{lobe:?}"
+                                            );
+                                            assert!(
+                                                (lobe.dir.length() - 1.0).abs() < 1e-4,
+                                                "{lobe:?}"
+                                            );
                                         }
                                     }
                                 }
@@ -1026,7 +1344,9 @@ fn indirect_weights_never_sum_past_one_for_white_colours() {
             }
         }
     }
-    eprintln!("indirect, white, {count} combinations: largest sum of weights = {worst:.4} without a film, {worst_film:.4} with the default film at n.v >= 0.3 ({worst_film_iso:.4} without anisotropy; worst: {film_at})");
+    eprintln!(
+        "indirect, white, {count} combinations: largest sum of weights = {worst:.4} without a film, {worst_film:.4} with the default film at n.v >= 0.3 ({worst_film_iso:.4} without anisotropy; worst: {film_at})"
+    );
 }
 
 #[test]
@@ -1110,13 +1430,18 @@ fn indirect_snow_weights_stay_energy_bounded_across_coverage_depth_and_grazing_v
                         let total = q.albedo().max_element();
                         worst_with_film = worst_with_film.max(total);
                         film_count += 1;
-                        assert!(total <= FILM_BOUND, "snow over thin film coverage {coverage} thickness {thickness} roughness {snow_roughness} anisotropy {anisotropy} n.v {n_dot_v}: {total}");
+                        assert!(
+                            total <= FILM_BOUND,
+                            "snow over thin film coverage {coverage} thickness {thickness} roughness {snow_roughness} anisotropy {anisotropy} n.v {n_dot_v}: {total}"
+                        );
                     }
                 }
             }
         }
     }
-    eprintln!("indirect snow, white, {count} combinations: largest sum of weights = {worst:.4}; {film_count} thin-film combinations reach {worst_with_film:.4}");
+    eprintln!(
+        "indirect snow, white, {count} combinations: largest sum of weights = {worst:.4}; {film_count} thin-film combinations reach {worst_with_film:.4}"
+    );
     assert!(worst <= 1.03);
     assert!(worst_with_film <= FILM_BOUND);
 }
@@ -1143,14 +1468,20 @@ fn indirect_profile_bits_gate_layers_and_absent_layers_weigh_nothing() {
     s.profile = profile::COAT;
     let q = layered_indirect(&s, v);
     assert!(q.coat.weight.x > 0.0 && q.fuzz.weight == Vec3::ZERO);
-    assert!(q.diffuse.weight.x < gated.diffuse.weight.x, "the coat takes some of the light that reached the base");
+    assert!(
+        q.diffuse.weight.x < gated.diffuse.weight.x,
+        "the coat takes some of the light that reached the base"
+    );
     s.profile = profile::FUZZ;
     let q = layered_indirect(&s, v);
     assert!(q.fuzz.weight.x > 0.0 && q.coat.weight == Vec3::ZERO);
     s.profile = profile::THIN_FILM;
     let q = layered_indirect(&s, v);
     assert!(q.coat.weight == Vec3::ZERO && q.fuzz.weight == Vec3::ZERO);
-    assert_ne!(q.specular.weight, gated.specular.weight, "the film changes the specular colour");
+    assert_ne!(
+        q.specular.weight, gated.specular.weight,
+        "the film changes the specular colour"
+    );
     // Bits set, weights zero: nothing from the layer, nothing taken from the rest.
     s.profile = profile::COAT | profile::FUZZ | profile::THIN_FILM;
     s.coat.weight = 0.0;
@@ -1181,7 +1512,11 @@ fn indirect_directions_and_roughness_follow_the_lobes() {
     assert_eq!(q.diffuse.dir, N);
     assert_eq!(q.diffuse.roughness, 1.0);
     assert_eq!(q.fuzz.dir, N);
-    assert!((q.specular.dir - mirror).length() < 1e-3, "a near-mirror looks along the mirror direction: {}", q.specular.dir);
+    assert!(
+        (q.specular.dir - mirror).length() < 1e-3,
+        "a near-mirror looks along the mirror direction: {}",
+        q.specular.dir
+    );
     assert_eq!(q.specular.roughness, 0.001);
     // A fully rough lobe looks along the normal.
     s.base.specular_roughness = 1.0;
@@ -1195,16 +1530,79 @@ fn indirect_directions_and_roughness_follow_the_lobes() {
     s.geom.coat_normal = Vec3::new(0.2, 0.0, 1.0).normalize();
     s.profile = profile::COAT;
     let q = layered_indirect(&s, v);
-    assert!(q.specular.roughness > 0.2 && q.specular.roughness <= 1.0, "{}", q.specular.roughness);
+    assert!(
+        q.specular.roughness > 0.2 && q.specular.roughness <= 1.0,
+        "{}",
+        q.specular.roughness
+    );
     assert_eq!(q.coat.roughness, 0.5);
     s.coat.roughness = 0.001;
     let nc = s.geom.coat_normal;
     let mirror_about_coat = 2.0 * nc.dot(v) * nc - v;
     let q = layered_indirect(&s, v);
-    assert!((q.coat.dir - mirror_about_coat).length() < 1e-3, "{} vs {mirror_about_coat}", q.coat.dir);
+    assert!(
+        (q.coat.dir - mirror_about_coat).length() < 1e-3,
+        "{} vs {mirror_about_coat}",
+        q.coat.dir
+    );
     // A view from behind sees the other side: normals flip toward the viewer.
     let mut back = sample();
     back.geom.normal = -N;
     back.geom.coat_normal = -N;
     assert_eq!(layered_indirect(&back, v).diffuse.dir, N);
+}
+
+// Buried limestone bedding punched dark stripes through sunlit alpine snow.
+#[test]
+fn snow_and_rock_have_independent_shading_horizons() {
+    let mut s = sample();
+    let l = Vec3::new(1.0, 0.0, 0.25).normalize();
+    let away = Vec3::new(-1.0, 0.0, 1.0).normalize();
+    s.geom.tangent = Vec3::Y;
+    s.profile = profile::ENV;
+    s.env0 = snow(1.0, 5.0);
+    s.env0.normal = Vec3::Z;
+    let lit = layered_reflection(&s, l, Vec3::Z).total();
+    assert!(lit.min_element() > 0.01);
+    s.geom.normal = away;
+    let covered = layered_reflection(&s, l, Vec3::Z).total();
+    assert_vec_close(covered, lit, 1e-5, "buried substrate");
+    s.env0.coverage = 0.5;
+    assert_vec_close(
+        layered_reflection(&s, l, Vec3::Z).total(),
+        lit * 0.5,
+        1e-5,
+        "half covered",
+    );
+    s.geom.normal = Vec3::Z;
+    s.env0.normal = away;
+    s.env0.coverage = 1.0;
+    assert_eq!(layered_reflection(&s, l, Vec3::Z).total(), Vec3::ZERO);
+}
+
+#[test]
+fn snow_interface_parallel_to_the_inherited_tangent_remains_finite() {
+    let mut s = sample();
+    s.geom.normal = Vec3::Z;
+    s.geom.tangent = Vec3::X;
+    s.profile = profile::ENV;
+    s.env0 = snow(1.0, 0.02);
+    // Valid environment normals are independent of the substrate frame. Exactly parallel to the
+    // inherited tangent must select the stable fallback tangent rather than normalize zero.
+    s.env0.normal = Vec3::X;
+    let l = Vec3::new(0.8, 0.0, 0.6).normalize();
+    let v = Vec3::new(0.7, 0.0, 0.7).normalize();
+    let direct = layered_reflection(&s, l, v);
+    assert!(direct.total().is_finite(), "direct {direct:?}");
+    let indirect = layered_indirect(&s, v);
+    for lobe in [
+        indirect.diffuse,
+        indirect.fuzz,
+        indirect.specular,
+        indirect.coat,
+        indirect.env0,
+        indirect.env1,
+    ] {
+        assert!(lobe.weight.is_finite() && lobe.dir.is_finite(), "{lobe:?}");
+    }
 }

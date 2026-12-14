@@ -108,6 +108,9 @@ pub struct CullOutput {
     /// The frame table as uploaded (`array<FrameEntry>`, row-major by camera view), for vertex
     /// shaders that place items with it.
     pub frames: BufferRes,
+    /// The batches as uploaded (`array<Batch>` with bases filled in), for passes that build
+    /// their own draws from them (`Binner`).
+    pub batches: BufferRes,
     /// The persistent visibility-bit buffer while two-phase occlusion is active. It is a
     /// bitset in `(hiz * item_count + item)` order, one bit per item and participant. Exposed
     /// for tests and diagnostics; drawing passes do not need it.
@@ -634,6 +637,7 @@ impl Culler {
             args,
             visible,
             frames,
+            batches,
             visibility: bits,
             frame_count: frame.frame_count,
             batch_count: self.params.batch_count,

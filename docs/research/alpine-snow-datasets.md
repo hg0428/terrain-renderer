@@ -9,6 +9,17 @@ panorama vertical slice. It is a plan, not a download: nothing here fetches bulk
 recipe names exact sources, licenses, and commands so acquisition can start once the user
 approves the location and the download budget.
 
+**Validation status, 2026-12-12: the validation-scale build-out of this plan has been executed
+and measured — see [`docs/research/alpine-validation-report.md`](alpine-validation-report.md).**
+The three access paths are verified live, the tiered raster stack around Säntis is built, the
+coverage proof, datum analysis, boundary continuity and the end-to-end cook all have measured
+numbers, and the reference-photo camera-fit machinery exists (identification inconclusive for
+documented photogrammetric reasons). Where this plan's predictions and the measurements differ,
+the validation report's numbers are the ones to trust; notable refinements: the swissALTI3D
+reprojection transfer tax is ~18x output bytes, the stride-1 ETOPO OpenDAP transfer would be
+~940 MB so the fileServer netcdf (~395 MB) is the better production path, and the zone B/C
+blend requirement is measured at ±10 m per 1 km of blend width in steep terrain.
+
 ## 1. What the scene needs from data
 
 The reference (`reference-images/snow-covered-alpine-ridge-panorama.png`) has no usable metadata,
@@ -127,6 +138,28 @@ resampled bilinearly or by block-averaging; block-averaging is the physically co
 coverage fraction and is what the far-field aggregate expects.
 
 ## 4. Snow cover and snow depth
+
+**Superseded in part, 2026-12-13.** The [snow plan](../plans/snow-panorama.md#snow-across-scales-2026-12-13) now derives snow from climate forcing and terrain with the same code on any body. Satellite snow cover below is validation for the coarse cook (snow sequence C), never an input, and no snow depth is taken from data. The "Key finding" paragraph at the end of this section describes the earlier approach.
+
+### 4.1 Climate forcing for the Säntis, acquired 2026-12-13
+
+The forcing file for snow sequence C. It stands in for climate fields planet-core will later produce procedurally, so it must contain nothing the procedural path cannot supply. Stored in `target/climate/saentis/` (not tracked); 14 files, 67,438,627 bytes, SHA-256 per file in `target/climate/saentis/SHA256SUMS`. Licence CC BY, notice `Source: MeteoSwiss`.
+
+| Files | Content | Source |
+|---|---|---|
+| `grid/*_ch01r*.nc` (5 files, 5.0 MB each) | Monthly normals 1991–2020 on the 1 km LV95 grid (370 × 240 cells, all of Switzerland): mean, minimum and maximum air temperature, precipitation, relative sunshine | [ch.meteoschweiz.ogd-climate-normals-grid](https://data.geo.admin.ch/api/stac/v1/collections/ch.meteoschweiz.ogd-climate-normals-grid) |
+| `grid/*sisaveragem0420*.nc` (1.2 MB) | Monthly surface solar irradiance, 2004–2020 average, 0.0208° grid | same collection |
+| `station/ogd-smn_sae_d_historical.csv`, `_m.csv` | Säntis summit (SAE, 2,502 m), daily from 1882 and monthly: temperature, humidity, wind speed and direction, precipitation, global radiation | [ch.meteoschweiz.ogd-smn, item sae](https://data.geo.admin.ch/api/stac/v1/collections/ch.meteoschweiz.ogd-smn/items/sae) |
+| `station/ogd-smn_sae_h_historical_{1990..2020}-*.csv` (4 files) | Säntis hourly, 1990 to 2025 | same item |
+| `station/ogd-smn_meta_*.csv` | Parameter and station descriptions | ch.meteoschweiz.ogd-smn |
+
+What the files show, measured 2026-12-13 over 1991–2020:
+
+- **The grid needs downscaling.** The 1 km cell containing the summit gives January −5.1 °C and 176 mm. The summit station gives −6.7 °C and 268 mm. The cell averages lower ground, so a forcing grid must be carried to fine elevation by a lapse rate and an orographic precipitation function, which is exactly what planet-core's downscaling has to do.
+- **Wind during snowfall is strongly westerly.** Of 261,466 valid hours, 31,151 had precipitation above 0.2 mm with air below 0.5 °C. In those hours wind came from the west 64% of the time, northwest 13% and southwest 12%, against 39%, 6% and 22% over all hours. Median speed 6.4 m/s, 90th percentile 15.3 m/s.
+- **Summit climate.** Monthly mean temperature runs from −7.4 °C in February to 6.9 °C in August. Station precipitation is 176–294 mm every month. Gauges catch too little snow in strong wind, so treat mountain precipitation as a lower bound.
+- **No snow depth.** The Säntis automatic snow-depth column (`htoautd0`, `htoauths`) is empty in every file, and the homogeneous series (`ogd-nbcn`) has none. A point check of accumulation needs another source, such as the SLF stations below.
+- **Coverage stops at the border.** Austria, Germany, Liechtenstein and Lake Constance in the 100 km view are outside the grid. Extend the forcing there by its change with elevation and label that part extrapolated.
 
 | Dataset | Resolution / extent | License | Role for us | Source |
 |---|---|---|---|---|
@@ -346,6 +379,7 @@ verbatim with `sha256: null` rather than triggering a full download.
 | ESA WorldCover (if used) | `© ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium` |
 | ERA5-Land (calibration only) | `contains modified Copernicus Climate Change Service information [year]` + CDS citation |
 | SLF IMIS (calibration only) | Source reference to WSL Institute for Snow and Avalanche Research SLF, www.slf.ch |
+| MeteoSwiss climate normals and SwissMetNet (forcing input, §4.1) | `Source: MeteoSwiss` (CC BY) |
 
 Cooked derivatives are permissible for every row above — none of the licenses forbids
 redistribution of modified data, and all attribution obligations are notice-style. The single

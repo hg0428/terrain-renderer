@@ -72,7 +72,7 @@ pub enum IndexFormat {
 ///
 /// Nothing runs until it is passed to `Device::submit`; dropping it discards the work.
 pub struct Encoder {
-    raw: wgpu::CommandEncoder,
+    pub(crate) raw: wgpu::CommandEncoder,
     device: Device,
     tables: wgpu::BindGroup,
     belt: Option<crate::staging::Belt>,
@@ -213,6 +213,43 @@ impl Encoder {
     /// violation is reported by `take_errors` (wgpu validation).
     pub fn copy_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
         self.raw.copy_buffer_to_buffer(src.raw(), src_offset, dst.raw(), dst_offset, size);
+    }
+
+    /// Copies mip 0 of a 2D texture into a same-size, same-format 2D texture.
+    /// `src` needs `COPY_SRC` and `dst` needs `COPY_DST`.
+    pub fn copy_texture(&mut self, src: &Texture, dst: &Texture) -> Result<()> {
+        if !src.usage().contains(crate::TextureUsage::COPY_SRC) {
+            return Err(Error::Invalid("copy_texture: source has no COPY_SRC usage".into()));
+        }
+        if !dst.usage().contains(crate::TextureUsage::COPY_DST) {
+            return Err(Error::Invalid("copy_texture: destination has no COPY_DST usage".into()));
+        }
+        if src.inner.width != dst.inner.width
+            || src.inner.height != dst.inner.height
+            || src.format() != dst.format()
+        {
+            return Err(Error::Invalid("copy_texture: size or format mismatch".into()));
+        }
+        self.raw.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src.raw(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: dst.raw(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: src.inner.width,
+                height: src.inner.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(())
     }
 
     /// Copies mip `mip` of a 2D texture into `dst` with rows padded to 256 bytes. Returns the

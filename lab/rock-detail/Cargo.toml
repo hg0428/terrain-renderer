@@ -1,0 +1,23 @@
+# Standalone workspace table so `lab/rock-detail` builds and runs today without editing the root
+# `Cargo.toml`. At Barrier B, remove `[workspace]` and add `"lab/rock-detail"` to root members.
+[workspace]
+
+[package]
+name = "rock-detail"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Phase 4.1 lab: pure 3D procedural vs. hex-tiled rock micro-detail and directional horizon micro-shadowing on M3 Max."
+
+[[bin]]
+name = "rock-detail"
+path = "src/main.rs"
+
+[dependencies]
+# Strictly through `gpu` / `render-core` (never `wgpu` directly, no `gpu/interop`).
+gpu = { path = "../../crates/gpu" }
+render-core = { path = "../../crates/render-core" }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = "0.34.3"
+image = { version = "0.25.10", default-features = false, features = ["png"] }

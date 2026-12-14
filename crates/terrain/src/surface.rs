@@ -21,15 +21,22 @@ pub struct SnowState {
 impl SnowState {
     /// No snow or residual optical state.
     pub const BARE: Self = Self {
-        depth_m: 0.0, density_kg_m3: 0.0, grain_radius_m: 0.0, crust: 0.0,
+        depth_m: 0.0,
+        density_kg_m3: 0.0,
+        grain_radius_m: 0.0,
+        crust: 0.0,
     };
 
     /// Whether the column has a consistent physical state.
     pub fn is_valid(self) -> bool {
-        self == Self::BARE || (self.depth_m.is_finite() && self.depth_m > 0.0
-            && self.density_kg_m3.is_finite() && self.density_kg_m3 > 0.0
-            && self.grain_radius_m.is_finite() && self.grain_radius_m > 0.0
-            && (0.0..=1.0).contains(&self.crust))
+        self == Self::BARE
+            || (self.depth_m.is_finite()
+                && self.depth_m > 0.0
+                && self.density_kg_m3.is_finite()
+                && self.density_kg_m3 > 0.0
+                && self.grain_radius_m.is_finite()
+                && self.grain_radius_m > 0.0
+                && (0.0..=1.0).contains(&self.crust))
     }
 }
 
@@ -45,7 +52,10 @@ pub struct TerrainSurface {
 impl TerrainSurface {
     /// An exposed point, including an elevation-only asset sample.
     pub fn bare(ground_m: f32) -> Self {
-        Self { ground_m, snow: SnowState::BARE }
+        Self {
+            ground_m,
+            snow: SnowState::BARE,
+        }
     }
 
     /// The elevation seen by geometry, shadows and terrain queries.
@@ -60,7 +70,8 @@ impl TerrainSurface {
 
     /// Reject invalid ground even if snow would bring it above the body's centre.
     pub fn is_valid(self, layout: Layout) -> bool {
-        self.snow.is_valid() && self.ground_m.is_finite()
+        self.snow.is_valid()
+            && self.ground_m.is_finite()
             && layout.radius() + f64::from(self.ground_m) > 0.0
             && (layout.radius() + self.height_m()).is_finite()
     }

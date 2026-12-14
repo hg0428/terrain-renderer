@@ -107,7 +107,11 @@ pub fn layered_snow_rt(color: Vec3, thickness: f32) -> SnowRadiativeTransfer {
 }
 
 /// `layered_snow_rt` with an explicit transport scattering coefficient in inverse metres.
-pub fn layered_snow_rt_scattering(color: Vec3, thickness: f32, scattering: f32) -> SnowRadiativeTransfer {
+pub fn layered_snow_rt_scattering(
+    color: Vec3,
+    thickness: f32,
+    scattering: f32,
+) -> SnowRadiativeTransfer {
     let r = snow_rt_channel(color.x, thickness, scattering);
     let g = snow_rt_channel(color.y, thickness, scattering);
     let b = snow_rt_channel(color.z, thickness, scattering);
@@ -129,11 +133,30 @@ struct SnowDirect {
 }
 
 fn snow_layer_normal(n: Vec3, v: Vec3, e: &EnvLayer) -> Vec3 {
-    if e.normal.dot(e.normal) > 1e-12 { forward(e.normal.normalize(), v) } else { n }
+    if e.normal.dot(e.normal) > 1e-12 {
+        forward(e.normal.normalize(), v)
+    } else {
+        n
+    }
+}
+
+fn snow_volume_normal(interface: Vec3, v: Vec3, e: &EnvLayer) -> Vec3 {
+    if e.volume_normal.length_squared() > 1e-12 {
+        forward(e.volume_normal.normalize(), v)
+    } else {
+        interface
+    }
 }
 
 fn snow_direct(n: Vec3, x: Vec3, l: Vec3, v: Vec3, e: &EnvLayer) -> SnowDirect {
     let ns = snow_layer_normal(n, v, e);
+    if ns.dot(l) <= 0.0 {
+        return SnowDirect {
+            diffuse: Vec3::ZERO,
+            specular: Vec3::ZERO,
+            throughput: Vec3::ZERO,
+        };
+    }
     let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
     let boundary = layered_dielectric(
         ns,
@@ -147,13 +170,14 @@ fn snow_direct(n: Vec3, x: Vec3, l: Vec3, v: Vec3, e: &EnvLayer) -> SnowDirect {
         0.0,
         1.0,
     );
-    let body = layered_oren_nayar(ns, l, v, 1.0, rt.reflectance, 0.0);
+    let nv = snow_volume_normal(ns, v, e);
+    let body = layered_oren_nayar(nv, l, v, 1.0, rt.reflectance, 0.0);
     // First-order forward redistribution in the tangent plane. The subtracted product makes the
     // correction exactly reciprocal in l and v; its cosine-weighted hemispherical mean is zero,
     // so volume energy is redistributed rather than created. Positive tangent correlation is the
     // back side of the illumination path, hence the minus sign for a forward-scattering medium.
-    let tangent_dot = (l.dot(v) - ns.dot(l) * ns.dot(v)).clamp(-1.0, 1.0);
-    let forward_shape = 1.0 - e.forward * tangent_dot;
+    let tangent_dot = (l.dot(v) - nv.dot(l) * nv.dot(v)).clamp(-1.0, 1.0);
+    let forward_shape = 1.0 - (e.forward + e.grain_forward) * tangent_dot;
     SnowDirect {
         diffuse: body.response * boundary.throughput * forward_shape,
         specular: boundary.response,
@@ -180,9 +204,11 @@ fn valid_snow_contract(e: &EnvLayer) -> bool {
         && e.thickness.is_finite()
         && e.thickness > 0.0
         && e.normal.to_array().into_iter().all(f32::is_finite)
+        && e.volume_normal.to_array().into_iter().all(f32::is_finite)
         && e.scattering.is_finite()
         && e.scattering > 0.0
         && valid_unit(e.forward)
+        && (e.forward + e.grain_forward).abs() <= 1.0
 }
 
 /// Applies one environment layer over `under`. Coverage is horizontal area mixing, so the result
@@ -223,7 +249,22 @@ fn forward(n: Vec3, v: Vec3) -> Vec3 {
     if n.dot(v) < 0.0 { -n } else { n }
 }
 
-const NONE: LayerBsdf = LayerBsdf { response: Vec3::ZERO, throughput: Vec3::ONE };
+// Environment interface normals are independent of the substrate frame. When the inherited
+// tangent is parallel to such a normal, choose any stable perpendicular tangent rather than
+// normalizing a zero vector.
+fn tangent_x(n: Vec3, x_in: Vec3) -> Vec3 {
+    let projected = x_in - x_in.dot(n) * n;
+    if projected.length_squared() > 1e-12 {
+        projected.normalize()
+    } else {
+        mx_orthonormal_basis(n).x_axis
+    }
+}
+
+const NONE: LayerBsdf = LayerBsdf {
+    response: Vec3::ZERO,
+    throughput: Vec3::ONE,
+};
 
 /// Height-correlated Smith G2 for anisotropic GGX (Heitz 2014); mirrors the WGSL, whose
 /// comment gives the deviation from MaterialX. `lt`, `vt`: l and v in the tangent frame.
@@ -236,7 +277,18 @@ pub fn layered_smith_g2(lt: Vec3, vt: Vec3, n_dot_l: f32, n_dot_v: f32, alpha: V
 
 /// `layered_dielectric`.
 #[allow(clippy::too_many_arguments)]
-pub fn layered_dielectric(n: Vec3, x_in: Vec3, l: Vec3, v: Vec3, weight: f32, tint: Vec3, ior: f32, roughness: Vec2, tf_thickness: f32, tf_ior: f32) -> LayerBsdf {
+pub fn layered_dielectric(
+    n: Vec3,
+    x_in: Vec3,
+    l: Vec3,
+    v: Vec3,
+    weight: f32,
+    tint: Vec3,
+    ior: f32,
+    roughness: Vec2,
+    tf_thickness: f32,
+    tf_ior: f32,
+) -> LayerBsdf {
     if weight < MX_FLOAT_EPS {
         return NONE;
     }
@@ -245,7 +297,7 @@ pub fn layered_dielectric(n: Vec3, x_in: Vec3, l: Vec3, v: Vec3, weight: f32, ti
     let f0 = mx_ior_to_f0(ior);
     let alpha = roughness.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE);
     let avg_alpha = mx_average_alpha(alpha);
-    let x = (x_in - x_in.dot(n) * n).normalize();
+    let x = tangent_x(n, x_in);
     let y = n.cross(x);
     let h = (l + v).normalize();
     let n_dot_l = n.dot(l).clamp(MX_FLOAT_EPS, 1.0);
@@ -253,10 +305,19 @@ pub fn layered_dielectric(n: Vec3, x_in: Vec3, l: Vec3, v: Vec3, weight: f32, ti
     let ht = Vec3::new(h.dot(x), h.dot(y), h.dot(n));
     let f = mx_compute_fresnel(v_dot_h, &fd);
     let d = mx_ggx_ndf(ht, alpha);
-    let g = layered_smith_g2(Vec3::new(l.dot(x), l.dot(y), 0.0), Vec3::new(v.dot(x), v.dot(y), 0.0), n_dot_l, n_dot_v, alpha);
+    let g = layered_smith_g2(
+        Vec3::new(l.dot(x), l.dot(y), 0.0),
+        Vec3::new(v.dot(x), v.dot(y), 0.0),
+        n_dot_l,
+        n_dot_v,
+        alpha,
+    );
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, &fd);
     let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, Vec3::splat(f0), Vec3::ONE) * comp;
-    LayerBsdf { response: d * f * g * comp * tint.max(Vec3::ZERO) * weight / (4.0 * n_dot_v), throughput: Vec3::ONE - dir_albedo * weight }
+    LayerBsdf {
+        response: d * f * g * comp * tint.max(Vec3::ZERO) * weight / (4.0 * n_dot_v),
+        throughput: Vec3::ONE - dir_albedo * weight,
+    }
 }
 
 /// `layered_schlick`.
@@ -279,11 +340,15 @@ pub fn layered_schlick(
         return NONE;
     }
     let n_dot_v = n.dot(v).clamp(MX_FLOAT_EPS, 1.0);
-    let (c0, c82, c90) = (color0.max(Vec3::ZERO), color82.max(Vec3::ZERO), color90.max(Vec3::ZERO));
+    let (c0, c82, c90) = (
+        color0.max(Vec3::ZERO),
+        color82.max(Vec3::ZERO),
+        color90.max(Vec3::ZERO),
+    );
     let fd = mx_init_fresnel_schlick(c0, c82, c90, exponent, tf_thickness, tf_ior);
     let alpha = roughness.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE);
     let avg_alpha = mx_average_alpha(alpha);
-    let x = (x_in - x_in.dot(n) * n).normalize();
+    let x = tangent_x(n, x_in);
     let y = n.cross(x);
     let h = (l + v).normalize();
     let n_dot_l = n.dot(l).clamp(MX_FLOAT_EPS, 1.0);
@@ -291,27 +356,56 @@ pub fn layered_schlick(
     let ht = Vec3::new(h.dot(x), h.dot(y), h.dot(n));
     let f = mx_compute_fresnel(v_dot_h, &fd);
     let d = mx_ggx_ndf(ht, alpha);
-    let g = layered_smith_g2(Vec3::new(l.dot(x), l.dot(y), 0.0), Vec3::new(v.dot(x), v.dot(y), 0.0), n_dot_l, n_dot_v, alpha);
+    let g = layered_smith_g2(
+        Vec3::new(l.dot(x), l.dot(y), 0.0),
+        Vec3::new(v.dot(x), v.dot(y), 0.0),
+        n_dot_l,
+        n_dot_v,
+        alpha,
+    );
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, &fd);
     let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, c0, c90) * comp;
     let avg_dir_albedo = dir_albedo.dot(Vec3::splat(1.0 / 3.0));
-    LayerBsdf { response: d * f * g * comp * weight / (4.0 * n_dot_v), throughput: Vec3::splat(1.0 - avg_dir_albedo * weight) }
+    LayerBsdf {
+        response: d * f * g * comp * weight / (4.0 * n_dot_v),
+        throughput: Vec3::splat(1.0 - avg_dir_albedo * weight),
+    }
 }
 
 /// `layered_oren_nayar`.
-pub fn layered_oren_nayar(n: Vec3, l: Vec3, v: Vec3, weight: f32, color: Vec3, roughness: f32) -> LayerBsdf {
+pub fn layered_oren_nayar(
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+    weight: f32,
+    color: Vec3,
+    roughness: f32,
+) -> LayerBsdf {
     if weight < MX_FLOAT_EPS {
-        return LayerBsdf { response: Vec3::ZERO, throughput: Vec3::splat(1.0 - weight) };
+        return LayerBsdf {
+            response: Vec3::ZERO,
+            throughput: Vec3::splat(1.0 - weight),
+        };
     }
     let n_dot_v = n.dot(v).clamp(MX_FLOAT_EPS, 1.0);
     let n_dot_l = n.dot(l).clamp(MX_FLOAT_EPS, 1.0);
     let l_dot_v = l.dot(v).clamp(-1.0, 1.0); // signed, unlike MaterialX (see the shader)
     let diffuse = mx_oren_nayar_compensated_diffuse(n_dot_v, n_dot_l, l_dot_v, roughness, color);
-    LayerBsdf { response: diffuse * weight * n_dot_l * MX_PI_INV, throughput: Vec3::splat(1.0 - weight) }
+    LayerBsdf {
+        response: diffuse * weight * n_dot_l * MX_PI_INV,
+        throughput: Vec3::splat(1.0 - weight),
+    }
 }
 
 /// `layered_sheen`.
-pub fn layered_sheen(n: Vec3, l: Vec3, v: Vec3, weight: f32, color: Vec3, roughness: f32) -> LayerBsdf {
+pub fn layered_sheen(
+    n: Vec3,
+    l: Vec3,
+    v: Vec3,
+    weight: f32,
+    color: Vec3,
+    roughness: f32,
+) -> LayerBsdf {
     if weight < MX_FLOAT_EPS {
         return NONE;
     }
@@ -319,13 +413,20 @@ pub fn layered_sheen(n: Vec3, l: Vec3, v: Vec3, weight: f32, color: Vec3, roughn
     let roughness = roughness.clamp(0.01, 1.0);
     let fr = color * mx_zeltner_sheen_brdf(l, v, n, n_dot_v, roughness);
     let dir_albedo = mx_zeltner_sheen_dir_albedo(n_dot_v, roughness);
-    LayerBsdf { response: dir_albedo * fr * weight, throughput: Vec3::splat(1.0 - dir_albedo * weight) }
+    LayerBsdf {
+        response: dir_albedo * fr * weight,
+        throughput: Vec3::splat(1.0 - dir_albedo * weight),
+    }
 }
 
 /// `layered_modulated_eta`.
 pub fn layered_modulated_eta(s: &SurfaceSample, coat_weight: f32) -> f32 {
     let ratio = s.base.specular_ior / s.coat.ior;
-    let ratio_tir_fix = if ratio > 1.0 { ratio } else { s.coat.ior / s.base.specular_ior };
+    let ratio_tir_fix = if ratio > 1.0 {
+        ratio
+    } else {
+        s.coat.ior / s.base.specular_ior
+    };
     let eta_s = s.base.specular_ior + (ratio_tir_fix - s.base.specular_ior) * coat_weight;
     let f0_sqrt = (eta_s - 1.0) / (eta_s + 1.0);
     let scaled_f0 = (s.base.specular_weight * f0_sqrt * f0_sqrt).clamp(0.0, 0.99999);
@@ -358,16 +459,24 @@ pub fn layered_effective_roughness(s: &SurfaceSample, coat_weight: f32) -> f32 {
 pub fn layered_coat_base_tint(s: &SurfaceSample, coat_weight: f32) -> Vec3 {
     let coat_f0 = mx_ior_to_f0(s.coat.ior);
     let k_coat = 1.0 - (1.0 - coat_f0) / (s.coat.ior * s.coat.ior);
-    let e_dielectric = mix3(s.base.color, s.base.subsurface_color, s.base.subsurface_weight);
-    let e_base = mix3(e_dielectric, s.base.color * s.base.specular_weight, s.base.metalness);
+    let e_dielectric = mix3(
+        s.base.color,
+        s.base.subsurface_color,
+        s.base.subsurface_weight,
+    );
+    let e_base = mix3(
+        e_dielectric,
+        s.base.color * s.base.specular_weight,
+        s.base.metalness,
+    );
     let darkening = Vec3::splat(1.0 - k_coat) / (Vec3::ONE - e_base * k_coat);
-    let modulated = mix3(Vec3::ONE, darkening, coat_weight * s.coat.darkening).clamp(Vec3::ZERO, Vec3::ONE);
+    let modulated =
+        mix3(Vec3::ONE, darkening, coat_weight * s.coat.darkening).clamp(Vec3::ZERO, Vec3::ONE);
     let attenuation = mix3(Vec3::ONE, s.coat.color, coat_weight).clamp(Vec3::ZERO, Vec3::ONE);
     modulated * attenuation
 }
 
-/// `layered_reflection`.
-pub fn layered_reflection(s: &SurfaceSample, l: Vec3, v: Vec3) -> LayeredResponse {
+fn substrate_reflection(s: &SurfaceSample, l: Vec3, v: Vec3) -> LayeredResponse {
     let n = forward(s.geom.normal, v);
     if n.dot(l) <= 0.0 {
         return LayeredResponse::default();
@@ -375,35 +484,104 @@ pub fn layered_reflection(s: &SurfaceSample, l: Vec3, v: Vec3) -> LayeredRespons
     let x = s.geom.tangent;
     let has_coat = s.profile & profile::COAT != 0;
     let coat_weight = if has_coat { s.coat.weight } else { 0.0 };
-    let thin_film_weight = if s.profile & profile::THIN_FILM != 0 { s.thin_film.weight } else { 0.0 };
+    let thin_film_weight = if s.profile & profile::THIN_FILM != 0 {
+        s.thin_film.weight
+    } else {
+        0.0
+    };
     let tf_nm = s.thin_film.thickness * 1000.0;
 
-    let main_alpha = openpbr_alpha(layered_effective_roughness(s, coat_weight), s.base.specular_anisotropy);
+    let main_alpha = openpbr_alpha(
+        layered_effective_roughness(s, coat_weight),
+        s.base.specular_anisotropy,
+    );
     let eta = layered_modulated_eta(s, coat_weight);
 
-    let diffuse = layered_oren_nayar(n, l, v, s.base.weight, s.base.color.max(Vec3::ZERO), s.base.diffuse_roughness);
+    let diffuse = layered_oren_nayar(
+        n,
+        l,
+        v,
+        s.base.weight,
+        s.base.color.max(Vec3::ZERO),
+        s.base.diffuse_roughness,
+    );
     let ss_color = s.base.subsurface_color.max(Vec3::ZERO);
-    let mut subsurface = layered_oren_nayar(n, l, v, 1.0, ss_color, s.base.diffuse_roughness).response;
+    let mut subsurface =
+        layered_oren_nayar(n, l, v, 1.0, ss_color, s.base.diffuse_roughness).response;
     if s.geom.thin_walled {
         subsurface *= 1.0 - (0.5 + 0.5 * s.base.subsurface_scatter_anisotropy);
     }
     let opaque = mix3(diffuse.response, subsurface, s.base.subsurface_weight);
     let substrate = opaque * (1.0 - s.base.transmission_weight);
 
-    let mut spec = layered_dielectric(n, x, l, v, 1.0, s.base.specular_color, eta, main_alpha, 0.0, 1.0);
+    let mut spec = layered_dielectric(
+        n,
+        x,
+        l,
+        v,
+        1.0,
+        s.base.specular_color,
+        eta,
+        main_alpha,
+        0.0,
+        1.0,
+    );
     if thin_film_weight > 0.0 {
-        let tf = layered_dielectric(n, x, l, v, 1.0, s.base.specular_color, eta, main_alpha, tf_nm, s.thin_film.ior);
-        spec = LayerBsdf { response: mix3(spec.response, tf.response, thin_film_weight), throughput: mix3(spec.throughput, tf.throughput, thin_film_weight) };
+        let tf = layered_dielectric(
+            n,
+            x,
+            l,
+            v,
+            1.0,
+            s.base.specular_color,
+            eta,
+            main_alpha,
+            tf_nm,
+            s.thin_film.ior,
+        );
+        spec = LayerBsdf {
+            response: mix3(spec.response, tf.response, thin_film_weight),
+            throughput: mix3(spec.throughput, tf.throughput, thin_film_weight),
+        };
     }
     let mut out_diffuse = substrate * spec.throughput;
     let mut out_specular = spec.response;
 
     if s.base.metalness > 0.0 {
         let c0 = s.base.color * s.base.weight;
-        let mut metal = layered_schlick(n, x, l, v, s.base.specular_weight, c0, s.base.specular_color, Vec3::ONE, 5.0, main_alpha, 0.0, 1.0);
+        let mut metal = layered_schlick(
+            n,
+            x,
+            l,
+            v,
+            s.base.specular_weight,
+            c0,
+            s.base.specular_color,
+            Vec3::ONE,
+            5.0,
+            main_alpha,
+            0.0,
+            1.0,
+        );
         if thin_film_weight > 0.0 {
-            let tf = layered_schlick(n, x, l, v, s.base.specular_weight, c0, s.base.specular_color, Vec3::ONE, 5.0, main_alpha, tf_nm, s.thin_film.ior);
-            metal = LayerBsdf { response: mix3(metal.response, tf.response, thin_film_weight), throughput: mix3(metal.throughput, tf.throughput, thin_film_weight) };
+            let tf = layered_schlick(
+                n,
+                x,
+                l,
+                v,
+                s.base.specular_weight,
+                c0,
+                s.base.specular_color,
+                Vec3::ONE,
+                5.0,
+                main_alpha,
+                tf_nm,
+                s.thin_film.ior,
+            );
+            metal = LayerBsdf {
+                response: mix3(metal.response, tf.response, thin_film_weight),
+                throughput: mix3(metal.throughput, tf.throughput, thin_film_weight),
+            };
         }
         out_diffuse *= 1.0 - s.base.metalness;
         out_specular = mix3(out_specular, metal.response, s.base.metalness);
@@ -412,26 +590,65 @@ pub fn layered_reflection(s: &SurfaceSample, l: Vec3, v: Vec3) -> LayeredRespons
     if has_coat {
         let base_tint = layered_coat_base_tint(s, coat_weight);
         let nc = forward(s.geom.coat_normal, v);
-        let coat = layered_dielectric(nc, x, l, v, coat_weight, Vec3::ONE, s.coat.ior, openpbr_alpha(s.coat.roughness, s.coat.anisotropy), 0.0, 1.0);
+        let coat = layered_dielectric(
+            nc,
+            x,
+            l,
+            v,
+            coat_weight,
+            Vec3::ONE,
+            s.coat.ior,
+            openpbr_alpha(s.coat.roughness, s.coat.anisotropy),
+            0.0,
+            1.0,
+        );
         out_diffuse = out_diffuse * base_tint * coat.throughput;
         out_specular = coat.response + out_specular * base_tint * coat.throughput;
     }
 
+    LayeredResponse {
+        diffuse: out_diffuse,
+        specular: out_specular,
+    }
+}
+
+/// Evaluate each interface against its own shading horizon. The caller checks
+/// geometric visibility before evaluating the material.
+pub fn layered_reflection(s: &SurfaceSample, l: Vec3, v: Vec3) -> LayeredResponse {
+    let n = forward(s.geom.normal, v);
+    let x = s.geom.tangent;
+    let base = substrate_reflection(s, l, v);
+    let mut out_diffuse = base.diffuse;
+    let mut out_specular = base.specular;
+
     // Environment layers sit over the coated base and under fuzz (materials.md). `env0` is
     // applied first because it is the lower of the two environment layers; `env1` then covers it.
     if s.profile & profile::ENV != 0 {
-        let env0 = apply_env_direct(LayeredResponse { diffuse: out_diffuse, specular: out_specular }, n, x, l, v, &s.env0);
+        let env0 = apply_env_direct(
+            LayeredResponse {
+                diffuse: out_diffuse,
+                specular: out_specular,
+            },
+            n,
+            x,
+            l,
+            v,
+            &s.env0,
+        );
         let env1 = apply_env_direct(env0, n, x, l, v, &s.env1);
         out_diffuse = env1.diffuse;
         out_specular = env1.specular;
     }
 
-    if s.profile & profile::FUZZ != 0 {
+    if s.profile & profile::FUZZ != 0 && n.dot(l) > 0.0 {
         let fuzz = layered_sheen(n, l, v, s.fuzz.weight, s.fuzz.color, s.fuzz.roughness);
         out_diffuse *= fuzz.throughput;
         out_specular = fuzz.response + out_specular * fuzz.throughput;
     }
-    LayeredResponse { diffuse: out_diffuse, specular: out_specular }
+    LayeredResponse {
+        diffuse: out_diffuse,
+        specular: out_specular,
+    }
 }
 
 // ---- Indirect light from a distant environment (split sum) ---------------------------------
@@ -493,7 +710,16 @@ pub fn layered_dominant_direction(n: Vec3, v: Vec3, alpha: f32) -> Vec3 {
 
 /// `layered_dielectric_indirect`: `response` is the weight, `throughput` as for direct light.
 #[allow(clippy::too_many_arguments)]
-pub fn layered_dielectric_indirect(n: Vec3, v: Vec3, weight: f32, tint: Vec3, ior: f32, roughness: Vec2, tf_thickness: f32, tf_ior: f32) -> LayerBsdf {
+pub fn layered_dielectric_indirect(
+    n: Vec3,
+    v: Vec3,
+    weight: f32,
+    tint: Vec3,
+    ior: f32,
+    roughness: Vec2,
+    tf_thickness: f32,
+    tf_ior: f32,
+) -> LayerBsdf {
     if weight < MX_FLOAT_EPS {
         return NONE;
     }
@@ -504,7 +730,10 @@ pub fn layered_dielectric_indirect(n: Vec3, v: Vec3, weight: f32, tint: Vec3, io
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, &fd);
     let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, Vec3::splat(f0), Vec3::ONE) * comp;
     let fg = mx_ggx_dir_albedo_fd(n_dot_v, avg_alpha, &fd);
-    LayerBsdf { response: fg * comp * tint.max(Vec3::ZERO) * weight, throughput: Vec3::ONE - dir_albedo * weight }
+    LayerBsdf {
+        response: fg * comp * tint.max(Vec3::ZERO) * weight,
+        throughput: Vec3::ONE - dir_albedo * weight,
+    }
 }
 
 /// `layered_schlick_indirect`.
@@ -525,34 +754,62 @@ pub fn layered_schlick_indirect(
         return NONE;
     }
     let n_dot_v = n.dot(v).clamp(MX_FLOAT_EPS, 1.0);
-    let (c0, c82, c90) = (color0.max(Vec3::ZERO), color82.max(Vec3::ZERO), color90.max(Vec3::ZERO));
+    let (c0, c82, c90) = (
+        color0.max(Vec3::ZERO),
+        color82.max(Vec3::ZERO),
+        color90.max(Vec3::ZERO),
+    );
     let fd = mx_init_fresnel_schlick(c0, c82, c90, exponent, tf_thickness, tf_ior);
     let avg_alpha = mx_average_alpha(roughness.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE));
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, &fd);
     let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, c0, c90) * comp;
     let avg_dir_albedo = dir_albedo.dot(Vec3::splat(1.0 / 3.0));
     let fg = mx_ggx_dir_albedo_fd(n_dot_v, avg_alpha, &fd);
-    LayerBsdf { response: fg * comp * weight, throughput: Vec3::splat(1.0 - avg_dir_albedo * weight) }
+    LayerBsdf {
+        response: fg * comp * weight,
+        throughput: Vec3::splat(1.0 - avg_dir_albedo * weight),
+    }
 }
 
 /// `layered_oren_nayar_indirect`.
-pub fn layered_oren_nayar_indirect(n: Vec3, v: Vec3, weight: f32, color: Vec3, roughness: f32) -> LayerBsdf {
+pub fn layered_oren_nayar_indirect(
+    n: Vec3,
+    v: Vec3,
+    weight: f32,
+    color: Vec3,
+    roughness: f32,
+) -> LayerBsdf {
     if weight < MX_FLOAT_EPS {
-        return LayerBsdf { response: Vec3::ZERO, throughput: Vec3::splat(1.0 - weight) };
+        return LayerBsdf {
+            response: Vec3::ZERO,
+            throughput: Vec3::splat(1.0 - weight),
+        };
     }
     let n_dot_v = n.dot(v).clamp(MX_FLOAT_EPS, 1.0);
-    LayerBsdf { response: mx_oren_nayar_compensated_diffuse_dir_albedo(n_dot_v, roughness, color) * weight, throughput: Vec3::splat(1.0 - weight) }
+    LayerBsdf {
+        response: mx_oren_nayar_compensated_diffuse_dir_albedo(n_dot_v, roughness, color) * weight,
+        throughput: Vec3::splat(1.0 - weight),
+    }
 }
 
 /// `layered_sheen_indirect`.
-pub fn layered_sheen_indirect(n: Vec3, v: Vec3, weight: f32, color: Vec3, roughness: f32) -> LayerBsdf {
+pub fn layered_sheen_indirect(
+    n: Vec3,
+    v: Vec3,
+    weight: f32,
+    color: Vec3,
+    roughness: f32,
+) -> LayerBsdf {
     if weight < MX_FLOAT_EPS {
         return NONE;
     }
     let n_dot_v = n.dot(v).clamp(MX_FLOAT_EPS, 1.0);
     let roughness = roughness.clamp(0.01, 1.0);
     let dir_albedo = mx_zeltner_sheen_dir_albedo(n_dot_v, roughness);
-    LayerBsdf { response: color * dir_albedo * weight, throughput: Vec3::splat(1.0 - dir_albedo * weight) }
+    LayerBsdf {
+        response: color * dir_albedo * weight,
+        throughput: Vec3::splat(1.0 - dir_albedo * weight),
+    }
 }
 
 /// The full-coverage snow layer's indirect weights, before horizontal coverage mixing.
@@ -568,7 +825,7 @@ fn snow_indirect(n: Vec3, v: Vec3, e: &EnvLayer) -> SnowIndirect {
     let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
     let alpha = openpbr_alpha(e.roughness, 0.0);
     let boundary = layered_dielectric_indirect(ns, v, 1.0, Vec3::ONE, e.ior, alpha, 0.0, 1.0);
-    let body = layered_oren_nayar_indirect(ns, v, 1.0, rt.reflectance, 0.0);
+    let body = layered_oren_nayar_indirect(snow_volume_normal(ns, v, e), v, 1.0, rt.reflectance, 0.0);
     SnowIndirect {
         diffuse: body.response * boundary.throughput,
         specular: boundary.response,
@@ -592,7 +849,8 @@ fn dielectric_interface_throughput(n: Vec3, v: Vec3, ior: f32, roughness: Vec2) 
 fn snow_throughput(n: Vec3, v: Vec3, e: &EnvLayer) -> Vec3 {
     let ns = snow_layer_normal(n, v, e);
     let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
-    rt.transmittance * dielectric_interface_throughput(ns, v, e.ior, openpbr_alpha(e.roughness, 0.0))
+    rt.transmittance
+        * dielectric_interface_throughput(ns, v, e.ior, openpbr_alpha(e.roughness, 0.0))
 }
 
 /// `layered_environment_transmission`: the factor by which emission under the environment layers
@@ -663,35 +921,90 @@ pub fn layered_indirect(s: &SurfaceSample, v: Vec3) -> IndirectQuery {
     let n = forward(s.geom.normal, v);
     let has_coat = s.profile & profile::COAT != 0;
     let coat_weight = if has_coat { s.coat.weight } else { 0.0 };
-    let thin_film_weight = if s.profile & profile::THIN_FILM != 0 { s.thin_film.weight } else { 0.0 };
+    let thin_film_weight = if s.profile & profile::THIN_FILM != 0 {
+        s.thin_film.weight
+    } else {
+        0.0
+    };
     let tf_nm = s.thin_film.thickness * 1000.0;
 
     let effective_roughness = layered_effective_roughness(s, coat_weight);
     let main_alpha = openpbr_alpha(effective_roughness, s.base.specular_anisotropy);
     let eta = layered_modulated_eta(s, coat_weight);
 
-    let diffuse = layered_oren_nayar_indirect(n, v, s.base.weight, s.base.color.max(Vec3::ZERO), s.base.diffuse_roughness);
-    let mut subsurface = layered_oren_nayar_indirect(n, v, 1.0, s.base.subsurface_color.max(Vec3::ZERO), s.base.diffuse_roughness).response;
+    let diffuse = layered_oren_nayar_indirect(
+        n,
+        v,
+        s.base.weight,
+        s.base.color.max(Vec3::ZERO),
+        s.base.diffuse_roughness,
+    );
+    let mut subsurface = layered_oren_nayar_indirect(
+        n,
+        v,
+        1.0,
+        s.base.subsurface_color.max(Vec3::ZERO),
+        s.base.diffuse_roughness,
+    )
+    .response;
     if s.geom.thin_walled {
         subsurface *= 1.0 - (0.5 + 0.5 * s.base.subsurface_scatter_anisotropy);
     }
     let opaque = mix3(diffuse.response, subsurface, s.base.subsurface_weight);
     let substrate = opaque * (1.0 - s.base.transmission_weight);
 
-    let mut spec = layered_dielectric_indirect(n, v, 1.0, s.base.specular_color, eta, main_alpha, 0.0, 1.0);
+    let mut spec =
+        layered_dielectric_indirect(n, v, 1.0, s.base.specular_color, eta, main_alpha, 0.0, 1.0);
     if thin_film_weight > 0.0 {
-        let tf = layered_dielectric_indirect(n, v, 1.0, s.base.specular_color, eta, main_alpha, tf_nm, s.thin_film.ior);
-        spec = LayerBsdf { response: mix3(spec.response, tf.response, thin_film_weight), throughput: mix3(spec.throughput, tf.throughput, thin_film_weight) };
+        let tf = layered_dielectric_indirect(
+            n,
+            v,
+            1.0,
+            s.base.specular_color,
+            eta,
+            main_alpha,
+            tf_nm,
+            s.thin_film.ior,
+        );
+        spec = LayerBsdf {
+            response: mix3(spec.response, tf.response, thin_film_weight),
+            throughput: mix3(spec.throughput, tf.throughput, thin_film_weight),
+        };
     }
     let mut w_diffuse = substrate * spec.throughput;
     let mut w_specular = spec.response;
 
     if s.base.metalness > 0.0 {
         let c0 = s.base.color * s.base.weight;
-        let mut metal = layered_schlick_indirect(n, v, s.base.specular_weight, c0, s.base.specular_color, Vec3::ONE, 5.0, main_alpha, 0.0, 1.0);
+        let mut metal = layered_schlick_indirect(
+            n,
+            v,
+            s.base.specular_weight,
+            c0,
+            s.base.specular_color,
+            Vec3::ONE,
+            5.0,
+            main_alpha,
+            0.0,
+            1.0,
+        );
         if thin_film_weight > 0.0 {
-            let tf = layered_schlick_indirect(n, v, s.base.specular_weight, c0, s.base.specular_color, Vec3::ONE, 5.0, main_alpha, tf_nm, s.thin_film.ior);
-            metal = LayerBsdf { response: mix3(metal.response, tf.response, thin_film_weight), throughput: mix3(metal.throughput, tf.throughput, thin_film_weight) };
+            let tf = layered_schlick_indirect(
+                n,
+                v,
+                s.base.specular_weight,
+                c0,
+                s.base.specular_color,
+                Vec3::ONE,
+                5.0,
+                main_alpha,
+                tf_nm,
+                s.thin_film.ior,
+            );
+            metal = LayerBsdf {
+                response: mix3(metal.response, tf.response, thin_film_weight),
+                throughput: mix3(metal.throughput, tf.throughput, thin_film_weight),
+            };
         }
         w_diffuse *= 1.0 - s.base.metalness;
         w_specular = mix3(w_specular, metal.response, s.base.metalness);
@@ -705,7 +1018,16 @@ pub fn layered_indirect(s: &SurfaceSample, v: Vec3) -> IndirectQuery {
         coat_n = forward(s.geom.coat_normal, v);
         let coat_alpha2 = openpbr_alpha(s.coat.roughness, s.coat.anisotropy);
         coat_alpha = mx_average_alpha(coat_alpha2.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE));
-        let coat = layered_dielectric_indirect(coat_n, v, coat_weight, Vec3::ONE, s.coat.ior, coat_alpha2, 0.0, 1.0);
+        let coat = layered_dielectric_indirect(
+            coat_n,
+            v,
+            coat_weight,
+            Vec3::ONE,
+            s.coat.ior,
+            coat_alpha2,
+            0.0,
+            1.0,
+        );
         w_diffuse = w_diffuse * base_tint * coat.throughput;
         w_specular = w_specular * base_tint * coat.throughput;
         w_coat = coat.response;
@@ -717,7 +1039,13 @@ pub fn layered_indirect(s: &SurfaceSample, v: Vec3) -> IndirectQuery {
     let mut w_env0 = Vec3::ZERO;
     let mut w_env1 = Vec3::ZERO;
     if s.profile & profile::ENV != 0 {
-        let mut w = IndirectWeights { diffuse: w_diffuse, specular: w_specular, coat: w_coat, env0: Vec3::ZERO, env1: Vec3::ZERO };
+        let mut w = IndirectWeights {
+            diffuse: w_diffuse,
+            specular: w_specular,
+            coat: w_coat,
+            env0: Vec3::ZERO,
+            env1: Vec3::ZERO,
+        };
         w = apply_env_indirect(w, n, v, &s.env0, 0);
         w = apply_env_indirect(w, n, v, &s.env1, 1);
         w_diffuse = w.diffuse;
@@ -753,12 +1081,42 @@ pub fn layered_indirect(s: &SurfaceSample, v: Vec3) -> IndirectQuery {
 
     let main_avg_alpha = mx_average_alpha(main_alpha.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE));
     IndirectQuery {
-        diffuse: IndirectLobe { weight: w_diffuse, roughness: 1.0, dir: n, _pad: 0.0 },
-        fuzz: IndirectLobe { weight: w_fuzz, roughness: 1.0, dir: n, _pad: 0.0 },
-        specular: IndirectLobe { weight: w_specular, roughness: effective_roughness, dir: layered_dominant_direction(n, v, main_avg_alpha), _pad: 0.0 },
-        coat: IndirectLobe { weight: w_coat, roughness: s.coat.roughness, dir: layered_dominant_direction(coat_n, v, coat_alpha), _pad: 0.0 },
-        env0: IndirectLobe { weight: w_env0, roughness: env0_roughness, dir: env0_dir, _pad: 0.0 },
-        env1: IndirectLobe { weight: w_env1, roughness: env1_roughness, dir: env1_dir, _pad: 0.0 },
+        diffuse: IndirectLobe {
+            weight: w_diffuse,
+            roughness: 1.0,
+            dir: n,
+            _pad: 0.0,
+        },
+        fuzz: IndirectLobe {
+            weight: w_fuzz,
+            roughness: 1.0,
+            dir: n,
+            _pad: 0.0,
+        },
+        specular: IndirectLobe {
+            weight: w_specular,
+            roughness: effective_roughness,
+            dir: layered_dominant_direction(n, v, main_avg_alpha),
+            _pad: 0.0,
+        },
+        coat: IndirectLobe {
+            weight: w_coat,
+            roughness: s.coat.roughness,
+            dir: layered_dominant_direction(coat_n, v, coat_alpha),
+            _pad: 0.0,
+        },
+        env0: IndirectLobe {
+            weight: w_env0,
+            roughness: env0_roughness,
+            dir: env0_dir,
+            _pad: 0.0,
+        },
+        env1: IndirectLobe {
+            weight: w_env1,
+            roughness: env1_roughness,
+            dir: env1_dir,
+            _pad: 0.0,
+        },
     }
 }
 
@@ -770,7 +1128,8 @@ pub fn layered_emission(s: &SurfaceSample, v: Vec3) -> Vec3 {
         let nc = forward(s.geom.coat_normal, v);
         let n_dot_v = nc.dot(v).clamp(MX_FLOAT_EPS, 1.0);
         let coat_f0 = mx_ior_to_f0(s.coat.ior);
-        let coated = s.emission * s.coat.color * mx_fresnel_schlick_exp(n_dot_v, 1.0 - coat_f0, 0.0, 5.0);
+        let coated =
+            s.emission * s.coat.color * mx_fresnel_schlick_exp(n_dot_v, 1.0 - coat_f0, 0.0, 5.0);
         emitted = mix3(uncoated, coated, s.coat.weight);
     }
     emitted * layered_environment_transmission(s, v)

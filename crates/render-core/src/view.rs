@@ -186,6 +186,27 @@ pub struct ViewInfo {
     /// Frames this view has been drawn, counting from 0; restarts after a cut. Zero in
     /// deterministic mode (decision 0007 §2).
     pub temporal_index: u32,
+    /// Sub-pixel projection jitter this frame, in pixels (`[-0.5, 0.5)`). Zero when disabled.
+    pub jitter: [f32; 2],
+    /// Sub-pixel projection jitter last frame, in pixels. Equal to `jitter` without history.
+    pub previous_jitter: [f32; 2],
+}
+
+/// 16-sample Halton(2, 3) sub-pixel jitter centered in `[-0.5, 0.5)` pixels.
+pub fn halton_jitter(temporal_index: u32) -> [f32; 2] {
+    fn halton(mut i: u32, base: u32) -> f32 {
+        let mut f = 1.0_f32;
+        let mut r = 0.0_f32;
+        let inv = 1.0 / base as f32;
+        while i > 0 {
+            f *= inv;
+            r += f * (i % base) as f32;
+            i /= base;
+        }
+        r
+    }
+    let sample = (temporal_index % 16) + 1;
+    [halton(sample, 2) - 0.5, halton(sample, 3) - 0.5]
 }
 
 impl ViewInfo {

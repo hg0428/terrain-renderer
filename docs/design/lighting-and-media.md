@@ -47,7 +47,7 @@ Per-tile horizon-angle maps over the heightfield plus the aggregate canopy heigh
 | Texel size | 16 to 128 m | Stored only where it earns the memory |
 | Bytes per tile | about 256 KB for a 128x128 tile | 128 x 128 x 16 x 1 byte |
 | Global pyramid | always resident, coarse | Size not given in the sources |
-| Tap cost | 0.3 ms or less in total [plan §8 gives 0.5 ms for all heightfield tracing] | Bounded by the sliced provider budget |
+| Tap cost | 0.3 ms or less in total (plan §8). Measured 2026-12-12: sky lookup about 0.02 ms, sun refinement 0.62 ms best case ([foundations §13](../foundations.md#13-measurements-this-design-rests-on)) | Bounded by the sliced provider budget |
 
 A search inside one tile loses exactly the cross-tile shadows this exists for. The search walks the global coarse pyramid. Horizon-only is occlusion, not GI. Add one horizon-weighted coarse-albedo bounce tap, or do not call it GI. Plan 4.4 now says the pages are a cached product of the heightfield tracing backend, refined per tile on the GPU. The old text said the provider generates them. Both are drafts. With hardware ray query, high tiers could trace instead of read the cache, pending the ray-query lab result.
 
@@ -67,7 +67,7 @@ One volume, extending the aerial-perspective froxels. Never a second one.
 | Depth source | downsample, then dilate | Stops leaks at silhouettes |
 | Sun march | half resolution (960x540), about 24 steps, blue-noise jitter from the frame seed | Reads the cascades, cloud transmittance and froxel extinction, so mist shadows itself |
 | Multiple scattering | two-octave approximation on the optical depth (Wrenninge, as in Frostbite) | Not a path trace |
-| Budget | 2.5 ms for the whole pass [3.5 ms] | Mid and low grids were 2.0 and 0.8 ms |
+| Budget | 2.5 ms for the whole pass as this sketch's aim; plan §8 allows 3.5 ms | Mid and low grids were 2.0 and 0.8 ms |
 
 **Valley fog.** Density from simulator humidity and temperature and height above terrain (elevation minus terrain elevation), integrated analytically in the aerial-perspective step. It covers layered-ridge haze. It is not steam or shafts, and it is the fallback row in plan 4.5.
 
@@ -122,5 +122,5 @@ Gate: one regression image of twilight sky colour at sun elevations from -2 to +
 | No hardware ray tracing, since wgpu ray query was experimental with open Metal bugs | Ray query may serve through the one tracing interface (plan 4.5), pending the ray-query lab result. Probes use whichever backend the interface offers |
 | Per-tier numbers (low, mid, high grids and budgets; low-tier horizon only; low-iGPU proxy gates) | High-tier number kept, lower numbers noted as fallbacks. No low tier is chosen |
 | Bit-exact repeats, 20 of 20 gates, mutation checks, float-atomic rejection as a stand-alone reason | Gone. Gates are pictures and measured numbers in the explorer |
-| Old budgets: horizon 0.3 ms, volumetrics 3.5 ms | Plan §8 wins: 0.5 ms heightfield tracing, 2.5 ms volumetrics. GI 3.0 and clouds 2.5 agree |
+| Old budgets: horizon 0.3 ms, volumetrics 3.5 ms | Plan §8 holds: 0.3 ms far shadows and sky visibility, 3.5 ms volumetrics. GI 3.0 and clouds 2.5 agree |
 | CPU path tracer as the GI reference | The GPU path tracer (plan 4.6) |

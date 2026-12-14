@@ -53,10 +53,12 @@
 
 #![warn(missing_docs)]
 
+pub mod bin;
 mod culler;
 pub mod gpu;
 mod hiz;
 
+pub use bin::{BIN_PASSES, BinFrame, BinOutput, Binner};
 pub use culler::{
     CullFrame, CullOcclusion, CullOutput, CullPyramid, Culler, DRAW_ARGS_SIZE, PASSES,
     VISIBILITY_BITS_KEY,
@@ -69,6 +71,9 @@ pub use hiz::{HIZ_KEY, HiZ, HiZBuild, HiZDepth, HiZPyramid, mip_chain_len};
 
 /// The WGSL module `cull::cull`.
 pub const WGSL: &str = include_str!("cull.wesl");
+
+/// The WGSL module `cull::bin`.
+pub const BIN_WGSL: &str = include_str!("bin.wesl");
 
 /// The WGSL module `cull::hiz`.
 pub const HIZ_WGSL: &str = include_str!("hiz.wesl");

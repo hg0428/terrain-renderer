@@ -20,8 +20,8 @@ A crate depends only on crates at its own level or below. `cargo run -p check-la
 | 0 | `host`, `precision`, `determinism`, `lod`, `shaders` | No GPU dependency. Host traits, exact positions, time and seeds, quadtree selection, the shader library |
 | 1 | `gpu` | The only crate that calls wgpu |
 | 2 | `graph` | Render graph |
-| 3 | `render-core`, `material`, `lighting`, `cull` | The renderer, OpenPBR materials, lights and shadows and atmospheres, GPU culling |
-| 4 | `mesh`, `terrain`, `sky`, `post` | Features |
+| 3 | `render-core`, `material`, `lighting`, `cull`, `trace` | The renderer, OpenPBR materials, lights and shadows and atmospheres, GPU culling, hardware ray query and the reference path tracer |
+| 4 | `mesh`, `terrain`, `sky`, `post`, `snow` | Features and offline snow cooking against terrain |
 | Beside | `apps/explorer`, `lab/*`, `tools/check-layers`, `tools/conformance` | The app, experiments, tools |
 
 Planned and not built: a GPU scene layer, a provider layer, virtual geometry, an asset cooker, and the features in [plan.md §5](plan.md#5-slices).

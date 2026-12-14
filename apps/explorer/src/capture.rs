@@ -15,7 +15,7 @@ use render_core::{CpuTimes, FrameReport, Projection, SpaceId, Target, determinis
 use serde::Serialize;
 
 use crate::planet::{PlanetScene, TerrainView};
-use crate::preview::{CAPTURE_FORMAT, Frame, PreviewRenderer};
+use crate::preview::{CAPTURE_FORMAT, Frame, PreviewRenderer, capture_formats};
 use crate::scene::Scene;
 use crate::{Options, World, alloc};
 
@@ -54,6 +54,8 @@ struct TerrainReportMetadata {
     cost_triangles: u64,
     selected_error_pixels: f64,
     declined_splits: usize,
+    draw_limited: bool,
+    triangle_limited: bool,
     drawn_error_pixels: f64,
     balance_coarsened: usize,
     balance_loss_levels: u8,
@@ -90,6 +92,8 @@ impl From<terrain::TerrainReport> for TerrainReportMetadata {
             cost_triangles: report.cost_triangles,
             selected_error_pixels: report.selected_error_pixels,
             declined_splits: report.declined_splits,
+            draw_limited: report.draw_limited,
+            triangle_limited: report.triangle_limited,
             drawn_error_pixels: report.drawn_error_pixels,
             balance_coarsened: report.balance_coarsened,
             balance_loss_levels: report.balance_loss_levels,
@@ -221,10 +225,9 @@ fn assess_terrain(
             detail: format!("{} splits declined to preserve complete terrain coverage", report.declined_splits),
         });
     }
-    // Only the mesh byte budget is adjustable in Explorer.
     let settings = terrain::TerrainSettings::default();
-    let draw_budget_hit = report.cost_draws >= settings.selection.draw.draws;
-    let triangle_budget_hit = report.cost_triangles >= settings.selection.draw.triangles;
+    let draw_budget_hit = report.draw_limited;
+    let triangle_budget_hit = report.triangle_limited;
     if error_is_finite
         && report.drawn_error_pixels > settings.quality.target_pixels
         && (draw_budget_hit || triangle_budget_hit)
@@ -296,6 +299,79 @@ fn assess_terrain(
         drawn_below_selected_depth,
         issues,
     }
+}
+
+/// Reads back the converged reference, writes its linear radiance beside the PNG and checks
+/// that the traced rays saw the triangles the raster drew. A structure that silently misses
+/// every ray (seen on Metal in the ray-query spike) fails here instead of saving a sky-only image.
+fn finish_path_trace(
+    renderer: &PreviewRenderer,
+    device: &Device,
+    settings: trace::PathSettings,
+    shot: &Path,
+    tracing_frames: u32,
+    wall: std::time::Duration,
+) -> Result<PathTraceMetadata, String> {
+    let tracer = renderer.path_tracer().ok_or("path tracer missing")?;
+    let report = tracer.report();
+    let coverage = tracer.read_coverage(device).map_err(|err| err.to_string())?;
+    let image = tracer.read_mean(device).map_err(|err| err.to_string())?;
+    println!(
+        "Path trace: {} paths per pixel, {} triangles, {} restarts, {tracing_frames} frames, {:.1} s",
+        report.samples, report.triangles, report.restarts, wall.as_secs_f64(),
+    );
+    println!(
+        "Path trace coverage: raster geometry {} px, traced hits {} px, disagreeing {} px",
+        coverage.raster, coverage.traced, coverage.disagree,
+    );
+    if coverage.raster == 0 || u64::from(coverage.disagree) * 100 > u64::from(coverage.raster) {
+        return Err(format!(
+            "Traced rays disagree with the raster on {} of {} geometry pixels; the acceleration structure is not the drawn cut",
+            coverage.disagree, coverage.raster,
+        ));
+    }
+    let mut relative: Vec<f32> = image
+        .mean
+        .iter()
+        .zip(&image.std_error)
+        .filter_map(|(m, e)| {
+            let y = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
+            (y > 0.0 && y.is_finite()).then_some(e / y)
+        })
+        .collect();
+    relative.sort_by(f32::total_cmp);
+    let quantile = |q: f64| relative.get(((relative.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(f32::NAN);
+    let (p50, p95) = (quantile(0.5), quantile(0.95));
+    println!("Path trace noise: relative standard error of pixel luminance p50 {p50:.4} p95 {p95:.4}");
+    let radiance = shot.with_extension("pathtrace.f32");
+    let mut bytes = Vec::with_capacity(image.mean.len() * 16);
+    for (m, e) in image.mean.iter().zip(&image.std_error) {
+        for v in [m[0], m[1], m[2], *e] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(&radiance, bytes).map_err(|err| format!("Write {}: {err}", radiance.display()))?;
+    Ok(PathTraceMetadata {
+        samples_per_pixel: report.samples,
+        max_bounces: settings.max_bounces,
+        sky_steps: settings.sky_steps,
+        no_sky: settings.no_sky,
+        no_sun: settings.no_sun,
+        seed: settings.seed,
+        triangles: report.triangles,
+        restarts: report.restarts,
+        tracing_frames,
+        tracing_wall_seconds: wall.as_secs_f64(),
+        coverage: PathCoverageMetadata {
+            raster_geometry_pixels: coverage.raster,
+            traced_hit_pixels: coverage.traced,
+            disagreeing_pixels: coverage.disagree,
+        },
+        relative_std_error_p50: p50,
+        relative_std_error_p95: p95,
+        radiance_file: path_text(&radiance),
+        radiance_layout: "image width x height, row-major from the top, 4 little-endian f32 per pixel: linear RGB radiance in nits (not exposed; 0 where no geometry), standard error of the mean luminance",
+    })
 }
 
 fn terrain_validation_error(validation: &TerrainValidationMetadata) -> Option<String> {
@@ -959,8 +1035,61 @@ struct CaptureMetadata {
     fixture: Option<FixtureCaptureMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     terrain: Option<TerrainCaptureMetadata>,
+    /// Present when surface light is the reference path tracer's, not the raster's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path_trace: Option<PathTraceMetadata>,
+    /// Present with `--linear`: the raster's linear radiance, saved beside the PNG.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    radiance: Option<RadianceMetadata>,
     timing: TimingMetadata,
     provenance: ProvenanceMetadata,
+}
+
+#[derive(Clone, Serialize)]
+struct PathCoverageMetadata {
+    raster_geometry_pixels: u32,
+    traced_hit_pixels: u32,
+    disagreeing_pixels: u32,
+}
+
+#[derive(Clone, Serialize)]
+struct PathTraceMetadata {
+    samples_per_pixel: u32,
+    max_bounces: u32,
+    sky_steps: u32,
+    no_sky: bool,
+    no_sun: bool,
+    seed: u32,
+    triangles: u32,
+    restarts: u32,
+    tracing_frames: u32,
+    tracing_wall_seconds: f64,
+    /// Last frame: raster depth coverage against traced centre rays.
+    coverage: PathCoverageMetadata,
+    /// Standard error of each geometry pixel's mean luminance over that mean.
+    relative_std_error_p50: f32,
+    relative_std_error_p95: f32,
+    /// Raw linear radiance beside the PNG.
+    radiance_file: String,
+    radiance_layout: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+struct RadianceMetadata {
+    file: String,
+    layout: &'static str,
+    /// What the HDR colour buffer was multiplied by; the file has it divided out again.
+    divided_pre_exposure: f32,
+    /// Where in the pipeline the radiance was taken, and what it leaves out.
+    stage: &'static str,
+}
+
+/// The raster's linear radiance, `width * height` RGB triples in nits, as the path tracer's
+/// `.pathtrace.f32` lays it out (the fourth float, an error estimate there, is 0).
+const RADIANCE_LAYOUT: &str = "image width x height, row-major from the top, 4 little-endian f32 per pixel: linear RGB radiance in nits (not exposed), 0";
+
+fn radiance_path(path: &Path) -> PathBuf {
+    path.with_extension("radiance.f32")
 }
 
 fn finite_f32(value: f32, label: &str) -> Result<f32, String> {
@@ -1218,6 +1347,23 @@ struct RenderedCapture {
     gpu_samples: Vec<(u64, f64)>,
     terrain_report: Option<terrain::TerrainReport>,
     evidence: replay::Evidence,
+    path_trace: Option<PathTraceMetadata>,
+    /// `--linear`: RGB nits for every pixel, from [`render_linear_capture`].
+    linear: Option<Vec<f32>>,
+}
+
+/// Renders `frame` once more for `--linear` (see `PreviewRenderer::render_linear`).
+fn render_linear_capture(
+    renderer: &mut PreviewRenderer,
+    world: &World,
+    size: (u32, u32),
+    time: SimTime,
+    frame: Frame,
+) -> Result<Vec<f32>, String> {
+    let pre_exposure = exposure_metadata(world, frame)?.pre_exposure;
+    renderer
+        .render_linear(size, time, frame, pre_exposure)
+        .map_err(|err| err.to_string())
 }
 
 fn build_capture_metadata(
@@ -1231,6 +1377,7 @@ fn build_capture_metadata(
     };
     let camera = camera_metadata(request.frame.camera, ev100, coordinate_frame)?;
     let exposure = exposure_metadata(request.world, request.frame)?;
+    let pre_exposure = exposure.pre_exposure;
     let captured_at_unix_ms = u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1298,7 +1445,7 @@ fn build_capture_metadata(
                         &planet.source_path.join("catalog.json"),
                     )?,
                 },
-                view: planet.view,
+                view: planet.view.clone(),
                 settings: terrain_settings_metadata(planet.settings)?,
                 atmosphere: atmosphere_metadata(planet.atmosphere_medium())?,
                 lighting: terrain_lighting_metadata(planet, request.frame)?,
@@ -1362,6 +1509,13 @@ fn build_capture_metadata(
         },
         fixture,
         terrain,
+        path_trace: rendered.path_trace.clone(),
+        radiance: rendered.linear.as_ref().map(|_| RadianceMetadata {
+            file: path_text(&radiance_path(request.path)),
+            layout: RADIANCE_LAYOUT,
+            divided_pre_exposure: pre_exposure,
+            stage: "scene colour after sky, aerial perspective and surface shading (and temporal resolve, when the raster has it); before bloom, tonemap, sharpening and grading",
+        }),
         timing,
         provenance: ProvenanceMetadata {
             explorer_package: env!("CARGO_PKG_NAME"),
@@ -1402,6 +1556,9 @@ fn save_rendered_capture(
     rendered: &RenderedCapture,
 ) -> Result<CaptureSaveOutcome, String> {
     save_capture(request.path, request.size, &rendered.pixels)?;
+    if let Some(radiance) = &rendered.linear {
+        save_radiance(&radiance_path(request.path), request.size, radiance)?;
+    }
     let metadata = build_capture_metadata(request, rendered)?;
     let terrain_validation = metadata
         .terrain
@@ -1453,6 +1610,8 @@ fn render_offscreen_capture(
         gpu_samples,
         terrain_report,
         evidence,
+        path_trace: None,
+        linear: None,
     })
 }
 
@@ -1471,9 +1630,12 @@ pub(crate) fn capture_frame(
         mode,
         interactive_terrain_failure_events,
     } = context;
-    let rendered = render_offscreen_capture(
+    let mut rendered = render_offscreen_capture(
         device, renderer, size, time, frame, matches!(mode, CaptureMode::Fixed),
     )?;
+    if options.linear {
+        rendered.linear = Some(render_linear_capture(renderer, world, size, time, frame)?);
+    }
     let capture_failures = rendered.terrain_report.map_or(0, |report| report.failures);
     let mut interactive_terrain_failure_events = interactive_terrain_failure_events;
     if let Some(total) = interactive_terrain_failure_events.as_mut() {
@@ -1498,6 +1660,21 @@ pub(crate) fn capture_frame(
     {
         return Err(error);
     }
+    Ok(())
+}
+
+fn save_radiance(path: &Path, size: (u32, u32), rgb: &[f32]) -> Result<(), String> {
+    if rgb.len() != size.0 as usize * size.1 as usize * 3 {
+        return Err(format!("Linear radiance has {} values for {} × {} pixels", rgb.len(), size.0, size.1));
+    }
+    let mut bytes = Vec::with_capacity(rgb.len() / 3 * 16);
+    for texel in rgb.chunks_exact(3) {
+        for v in [texel[0], texel[1], texel[2], 0.0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(path, bytes).map_err(|err| format!("Write {}: {err}", path.display()))?;
+    println!("Saved linear radiance {} ({} × {})", path.display(), size.0, size.1);
     Ok(())
 }
 
@@ -1529,7 +1706,7 @@ pub(crate) fn terrain_capture(
     options: &Options,
 ) -> Result<(), String> {
     let mut renderer =
-        PreviewRenderer::for_planet(device, planet, &[CAPTURE_FORMAT], options.shadows)
+        PreviewRenderer::for_planet(device, planet, capture_formats(options.linear), options.shadows, options.path_trace)
             .map_err(|err| err.to_string())?;
     let (width, height) = options.size;
     let desc = TextureDesc::d2(
@@ -1572,9 +1749,13 @@ pub(crate) fn terrain_capture(
         }
     };
     let mut warmup_end = None;
+    // Path trace: the frame the cut was frozen and exported, and when tracing began.
+    let mut path_start: Option<(u32, std::time::Instant)> = None;
     let mut i = 0u32;
     let (target, final_frame_report, report) = loop {
-        let (phase, yaw) = if let Some(frames) = options.terrain_flight {
+        let (phase, yaw) = if path_start.is_some() {
+            ("path", 0.0)
+        } else if let Some(frames) = options.terrain_flight {
             let t = (f64::from(i) / (f64::from(frames.max(2) - 1) * 0.8)).min(1.0);
             let altitude = 12_000_000.0 * (planet.view.altitude_m / 12_000_000.0).powf(t);
             let pitch = -90.0 + (planet.view.pitch_degrees + 90.0) * t as f32;
@@ -1604,6 +1785,14 @@ pub(crate) fn terrain_capture(
         }
         let terrain = renderer.terrain_report().ok_or("terrain observations missing")?;
         observe_terrain(terrain, allocations);
+        if let (Some(every), Some(end), Some(shot)) = (options.replay_every, warmup_end, &options.shot)
+            && let Some(step) = (i - end as u32).checked_sub(settled)
+            && step % every == 0
+            && path_start.is_none()
+        {
+            let pixels = device.read_texture_rgba8(&target).map_err(|e| e.to_string())?;
+            save_capture(&shot.with_extension(format!("replay-{step:04}.png")), options.size, &pixels)?;
+        }
         cpu_times.push(report.cpu);
         recorder.record(replay::Sample {
             frame: report.frame, phase, yaw_offset_deg: yaw, cpu_ms: report.cpu.into(),
@@ -1617,7 +1806,22 @@ pub(crate) fn terrain_capture(
                 warmup_end = Some(i);
                 settled_frames = (settled != 0).then_some(settled);
             }
-            if let Some(end) = warmup_end {
+            if let Some(path) = options.path_trace {
+                match path_start {
+                    None if warmup_end.is_some() || i >= 360 => {
+                        renderer.start_path_trace().map_err(|err| err.to_string())?;
+                        path_start = Some((i, std::time::Instant::now()));
+                    }
+                    Some(_) if renderer.path_tracer().is_some_and(trace::PathTracer::converged) => {
+                        break (target, report, terrain);
+                    }
+                    Some((start, _)) if i - start > 8 + 2 * path.target_samples.div_ceil(path.samples_per_frame.max(1)) => {
+                        return Err(format!("Path tracer did not reach {} samples: {:?}", path.target_samples,
+                            renderer.path_tracer().map(trace::PathTracer::report)));
+                    }
+                    _ => {}
+                }
+            } else if let Some(end) = warmup_end {
                 if i - end >= settled.checked_add(extra).ok_or("Replay length overflow")? {
                     break (target, report, terrain);
                 }
@@ -1634,6 +1838,13 @@ pub(crate) fn terrain_capture(
     };
     recorder.finish(&renderer, device, options)?;
     let final_frame_index = i - 1;
+    let path_trace = match (options.path_trace, path_start) {
+        (Some(settings), Some((start, began))) => {
+            let shot = options.shot.as_deref().ok_or("--path-trace needs --shot")?;
+            Some(finish_path_trace(&renderer, device, settings, shot, final_frame_index + 1 - start, began.elapsed())?)
+        }
+        _ => None,
+    };
     let mut evidence = recorder.evidence;
     let gpu_samples: Vec<_> = evidence.frames.iter()
         .filter_map(|row| row.gpu_ms.map(|ms| (row.frame, ms))).collect();
@@ -1706,6 +1917,22 @@ pub(crate) fn terrain_capture(
     println!(
         "Terrain replay totals: reads={total_reads} failures={failures} upload_bytes={total_upload_bytes} staged_meshes={total_staged_meshes} peak_stitched={peak_stitched} peak_requests={peak_requests} peak_awaiting_mesh_upload={peak_awaiting_mesh_upload} peak_pending_pages={peak_pending_pages} peak_drawn_error_pixels={peak_drawn_error_pixels:.6}"
     );
+    if let Some(s) = renderer.virtual_shadow_stats().map_err(|e| e.to_string())? {
+        println!(
+            "Virtual shadow pages (last frame): requested={} needed={} resident={} drawn={} pending={} overflow={} free={} level bias={}; since the last of {} resets: peak drawn={} peak pending={}",
+            s.requested,
+            s.needed,
+            s.resident,
+            s.dirty - s.pending.min(s.dirty),
+            s.pending,
+            s.overflow,
+            s.free,
+            s.level_bias,
+            s.resets,
+            s.peak_drawn,
+            s.peak_pending
+        );
+    }
     match run_totals.quiet_frame_allocations {
         Some(quiet) => println!(
             "Heap allocations per quiet frame: least {} median {} worst {} over {} frames",
@@ -1752,6 +1979,8 @@ pub(crate) fn terrain_capture(
             gpu_samples,
             terrain_report: Some(report),
             evidence,
+            path_trace,
+            linear: if options.linear { Some(render_linear_capture(&mut renderer, world, options.size, time, frame)?) } else { None },
         };
         let request = CaptureRequest {
             device,
@@ -1899,7 +2128,8 @@ mod tests {
         let settings = terrain::TerrainSettings::default();
         let report = terrain::TerrainReport {
             declined_splits: 0,
-            cost_draws: settings.selection.draw.draws,
+            cost_draws: settings.selection.draw.draws - 1,
+            draw_limited: true,
             drawn_error_pixels: settings.quality.target_pixels + 0.5,
             ..Default::default()
         };
@@ -2006,6 +2236,8 @@ mod tests {
     fn sample_capture_metadata() -> CaptureMetadata {
         let report = terrain::TerrainReport {
             declined_splits: 0,
+            draw_limited: false,
+            triangle_limited: false,
             drawn: 12,
             deepest: 5,
             selected_deepest: 5,
@@ -2142,6 +2374,8 @@ mod tests {
                 }),
                 validation,
             }),
+            path_trace: None,
+            radiance: None,
             timing: TimingMetadata::new(
                 &[CpuTimes::default()],
                 &[(1, 2.0)],

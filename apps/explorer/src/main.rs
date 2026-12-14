@@ -15,7 +15,7 @@ use capture::{CaptureContext, CaptureMode, capture_frame, terrain_capture};
 use glam::Vec3;
 use gpu::{Device, DeviceDesc, Surface, SurfaceOptions};
 use planet::{PlanetScene, TerrainView};
-use preview::{CAPTURE_FORMAT, Frame, PreviewRenderer};
+use preview::{CAPTURE_FORMAT, Frame, PreviewRenderer, capture_formats};
 use render_core::{Target, determinism::SimTime};
 use scene::Scene;
 use winit::application::ApplicationHandler;
@@ -40,11 +40,21 @@ const USAGE: &str = concat!(
     "explorer [--scene FILE] [--width PIXELS] [--height PIXELS] [--empty] [--no-shadows]\n",
     "Use --shot FILE for a fixed camera or --frames N for a window smoke test.\n",
     "Every saved PNG also writes FILE with its image extension replaced by .capture.json.\n",
-    "Terrain: --terrain DIR [--mesh-mib N] [--terrain-view FILE] [--lod-colors].\n",
+    "Terrain: --terrain DIR [--mesh-mib N] [--terrain-view FILE] [--rock PRESET] [--matte-rock] [--wetness 0..1] [--moss 0..1] [--no-snow] [--lod-colors].\n",
     "Or use --latitude DEG --longitude DEG --altitude-m METRES --pitch DEG for a quick view.\n",
     "Use --terrain-flight N for a headless orbit-to-region replay; add --shot FILE to save its last frame.\n",
     "Use --terrain-replay --shot FILE for a return turn and slow pan. --pass-times extends the diagnostic sample.\n",
-    "Use --max-drawn-error-pixels PIXELS to fail a terrain capture above a screen-error budget.",
+    "Add --replay-every N to also save every Nth frame of the turn and pan as FILE.replay-STEP.png, for reviewing\n",
+    "motion (each save waits for the GPU, so its timings are not budget evidence).\n",
+    "Use --max-drawn-error-pixels PIXELS to fail a terrain capture above a screen-error budget.\n",
+    "Add --path-trace SAMPLES to a terrain --shot for the reference path tracer: the settled cut is frozen,\n",
+    "traced to SAMPLES paths per pixel, and saved with FILE.pathtrace.f32 (linear radiance and error).\n",
+    "Add --linear to a --shot to also save the raster's linear radiance (nits, before bloom and tonemap) as FILE.radiance.f32.\n",
+    "Use --vsm to shadow the sun with virtual shadow maps instead of cascades (planet scenes; the material sandbox has no lighting shadows).\n",
+    "Use --hide-light-terms LIST (direct-diffuse, direct-specular, sky-diffuse, sky-specular, terrain-fill) to leave surface lighting terms out of a terrain capture.\n",
+    "Use --sun-azimuth DEG and --sun-elevation DEG to override a terrain view's sun direction.\n",
+    "Use --snow-form KEY=VALUE,... to give snow surface forms where the terrain carries none: azimuth (degrees from north of the long axis; omit for isotropic), elongation, rms_mm, wavelength_m, hurst, crest (-1..1), presence (0..1], regularity (0..1).\n",
+    "Path options: --path-bounces N (default 6), --path-direct (sun at the first hit only; no sky, which arrives only through bounces), --path-no-sky, --path-no-sun.",
 );
 
 struct Options {
@@ -52,6 +62,8 @@ struct Options {
     terrain: Option<PathBuf>,
     terrain_flight: Option<u32>,
     terrain_replay: bool,
+    /// `--replay-every N`: save every Nth frame of the replay's motion.
+    replay_every: Option<u32>,
     mesh_mib: Option<u32>,
     terrain_view: TerrainView,
     terrain_view_path: Option<PathBuf>,
@@ -63,6 +75,9 @@ struct Options {
     shadows: bool,
     max_drawn_error_pixels: Option<f64>,
     pass_times: bool,
+    path_trace: Option<trace::PathSettings>,
+    /// `--linear`: also save the raster's linear radiance as `FILE.radiance.f32`.
+    linear: bool,
     arguments: Vec<String>,
 }
 
@@ -78,6 +93,7 @@ impl Options {
             terrain: None,
             terrain_flight: None,
             terrain_replay: false,
+            replay_every: None,
             mesh_mib: None,
             terrain_view: TerrainView::default(),
             terrain_view_path: None,
@@ -89,9 +105,24 @@ impl Options {
             shadows: true,
             max_drawn_error_pixels: None,
             pass_times: false,
+            path_trace: None,
+            linear: false,
             arguments: arguments.to_vec(),
         };
+        let mut path = trace::PathSettings::default();
+        let mut path_requested = false;
+        let mut path_modifiers = false;
         let mut terrain_view_path = None::<PathBuf>;
+        let mut rock_override = None::<String>;
+        let mut matte_rock = false;
+        let mut wetness_override = None::<f32>;
+        let mut moss_override = None::<f32>;
+        let mut no_snow = false;
+        let mut hidden_light_terms = 0u32;
+        let mut virtual_shadows = false;
+        let mut snow_form = None::<material::snow::SnowFormGpu>;
+        let mut sun_azimuth = None::<f64>;
+        let mut sun_elevation = None::<f64>;
         let mut has_pose_flags = false;
         let mut args = arguments.iter();
         while let Some(arg) = args.next() {
@@ -104,6 +135,47 @@ impl Options {
                 "--scene" => options.scene = Some(args.next().ok_or_else(value)?.into()),
                 "--terrain" => options.terrain = Some(args.next().ok_or_else(value)?.into()),
                 "--terrain-view" => terrain_view_path = Some(args.next().ok_or_else(value)?.into()),
+                "--rock" => rock_override = Some(args.next().ok_or_else(value)?.clone()),
+                "--matte-rock" => matte_rock = true,
+                "--no-snow" => no_snow = true,
+                "--vsm" => virtual_shadows = true,
+                "--hide-light-terms" => {
+                    for name in args.next().ok_or_else(value)?.split(',') {
+                        hidden_light_terms |= lighting::light_terms::parse(name.trim()).ok_or_else(|| {
+                            format!("--hide-light-terms: unknown term {name:?}; use direct-diffuse, direct-specular, sky-diffuse, sky-specular or terrain-fill")
+                        })?;
+                    }
+                }
+                "--sun-azimuth" | "--sun-elevation" => {
+                    let raw = args.next().ok_or_else(value)?;
+                    let degrees: f64 = raw.parse().map_err(|_| format!("{arg}: {raw:?} is not a number of degrees"))?;
+                    if arg == "--sun-azimuth" { sun_azimuth = Some(degrees) } else { sun_elevation = Some(degrees) }
+                }
+                "--snow-form" => {
+                    snow_form = Some(parse_snow_form(args.next().ok_or_else(value)?)?);
+                }
+                "--wetness" => {
+                    let number = args
+                        .next()
+                        .ok_or_else(value)?
+                        .parse::<f32>()
+                        .map_err(|_| format!("{arg} needs a number in 0..=1"))?;
+                    if !(0.0..=1.0).contains(&number) {
+                        return Err(format!("{arg} must be in 0..=1, got {number}"));
+                    }
+                    wetness_override = Some(number);
+                }
+                "--moss" => {
+                    let number = args
+                        .next()
+                        .ok_or_else(value)?
+                        .parse::<f32>()
+                        .map_err(|_| format!("{arg} needs a number in 0..=1"))?;
+                    if !(0.0..=1.0).contains(&number) {
+                        return Err(format!("{arg} must be in 0..=1, got {number}"));
+                    }
+                    moss_override = Some(number);
+                }
                 "--lod-colors" => options.lod_colors = true,
                 "--terrain-replay" => options.terrain_replay = true,
                 "--pass-times" => options.pass_times = true,
@@ -142,7 +214,7 @@ impl Options {
                     }
                     options.max_drawn_error_pixels = Some(number);
                 }
-                "--mesh-mib" | "--frames" | "--terrain-flight" | "--width" | "--height" => {
+                "--mesh-mib" | "--frames" | "--terrain-flight" | "--width" | "--height" | "--replay-every" => {
                     let number = args
                         .next()
                         .ok_or_else(value)?
@@ -154,14 +226,60 @@ impl Options {
                         "--mesh-mib" => options.mesh_mib = Some(number),
                         "--frames" => options.frames = Some(number),
                         "--terrain-flight" => options.terrain_flight = Some(number),
+                        "--replay-every" => options.replay_every = Some(number),
                         "--width" => options.size.0 = number,
                         _ => options.size.1 = number,
                     }
                 }
+                "--path-trace" | "--path-bounces" => {
+                    let number = args
+                        .next()
+                        .ok_or_else(value)?
+                        .parse::<u32>()
+                        .map_err(|_| format!("{arg} needs an integer"))?;
+                    if arg == "--path-trace" {
+                        if number == 0 {
+                            return Err("--path-trace needs at least one sample".into());
+                        }
+                        path.target_samples = number;
+                        path_requested = true;
+                    } else {
+                        path.max_bounces = number;
+                        path_modifiers = true;
+                    }
+                }
+                "--path-direct" => {
+                    path.max_bounces = 0;
+                    path_modifiers = true;
+                }
+                "--path-no-sky" => {
+                    path.no_sky = true;
+                    path_modifiers = true;
+                }
+                "--path-no-sun" => {
+                    path.no_sun = true;
+                    path_modifiers = true;
+                }
+                "--linear" => options.linear = true,
                 "--empty" => options.empty = true,
                 "--no-shadows" => options.shadows = false,
                 _ => return Err(format!("Unknown option {arg}. Run explorer --help.")),
             }
+        }
+        if options.linear && (options.shot.is_none() || path_requested) {
+            return Err("--linear needs --shot and is the raster capture; --path-trace writes its own radiance.".into());
+        }
+        if path_modifiers && !path_requested {
+            return Err("Path options need --path-trace SAMPLES.".into());
+        }
+        if path_requested {
+            if options.terrain.is_none() || options.shot.is_none() {
+                return Err("--path-trace needs --terrain and --shot.".into());
+            }
+            if options.terrain_replay || options.terrain_flight.is_some() {
+                return Err("--path-trace traces one fixed view; drop --terrain-replay and --terrain-flight.".into());
+            }
+            options.path_trace = Some(path);
         }
         if options.shot.is_some() && options.frames.is_some() {
             return Err(
@@ -175,6 +293,16 @@ impl Options {
             && (options.terrain_flight.is_some()
                 || options.lod_colors
                 || terrain_view_path.is_some()
+                || rock_override.is_some()
+                || matte_rock
+                || wetness_override.is_some()
+                || moss_override.is_some()
+                || no_snow
+                || hidden_light_terms != 0
+                || virtual_shadows
+                || snow_form.is_some()
+                || sun_azimuth.is_some()
+                || sun_elevation.is_some()
                 || has_pose_flags
                 || options.max_drawn_error_pixels.is_some()
                 || options.mesh_mib.is_some()
@@ -187,6 +315,9 @@ impl Options {
         }
         if options.terrain_replay && (options.shot.is_none() || options.terrain_flight.is_some()) {
             return Err("--terrain-replay requires --shot and cannot run with --terrain-flight".into());
+        }
+        if options.replay_every.is_some() && !options.terrain_replay {
+            return Err("--replay-every needs --terrain-replay".into());
         }
         if options.terrain_flight.is_some() && options.frames.is_some() {
             return Err(
@@ -203,6 +334,36 @@ impl Options {
                 .terrain_view
                 .validate()
                 .map_err(|err| format!("{}: {err}", path.display()))?;
+        }
+        if let Some(rock) = rock_override {
+            options.terrain_view.rock = Some(rock);
+            options.terrain_view.validate()?;
+        }
+        if matte_rock {
+            options.terrain_view.matte_rock = true;
+        }
+        if no_snow {
+            options.terrain_view.no_snow = true;
+        }
+        options.terrain_view.hidden_light_terms = hidden_light_terms;
+        options.terrain_view.virtual_shadows = virtual_shadows;
+        options.terrain_view.snow_form = snow_form;
+        if sun_azimuth.is_some() || sun_elevation.is_some() {
+            if let Some(azimuth) = sun_azimuth {
+                options.terrain_view.sun_azimuth_degrees = azimuth.rem_euclid(360.0);
+            }
+            if let Some(elevation) = sun_elevation {
+                options.terrain_view.sun_elevation_degrees = elevation;
+            }
+            options.terrain_view.validate()?;
+        }
+        if let Some(wetness) = wetness_override {
+            options.terrain_view.wetness = wetness;
+            options.terrain_view.validate()?;
+        }
+        if let Some(moss) = moss_override {
+            options.terrain_view.moss = moss;
+            options.terrain_view.validate()?;
         }
         options.terrain_view_path = terrain_view_path;
         Ok(Some(options))
@@ -280,7 +441,7 @@ impl World {
     ) -> Result<PreviewRenderer, String> {
         let renderer = match self {
             Self::Fixtures(scene) => PreviewRenderer::new(device, scene, formats),
-            Self::Planet(planet) => PreviewRenderer::for_planet(device, planet, formats, shadows),
+            Self::Planet(planet) => PreviewRenderer::for_planet(device, planet, formats, shadows, None),
         };
         renderer.map_err(|err| err.to_string())
     }
@@ -591,6 +752,40 @@ impl ApplicationHandler for Explorer {
     }
 }
 
+/// Parses `--snow-form KEY=VALUE,...` into the uniform the terrain shades with.
+fn parse_snow_form(text: &str) -> Result<material::snow::SnowFormGpu, String> {
+    let mut form = material::snow::SnowFormGpu::NONE;
+    form.wavelength_m = 0.3;
+    for pair in text.split(',').filter(|p| !p.trim().is_empty()) {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("--snow-form: {pair:?} is not KEY=VALUE"))?;
+        let number = value
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("--snow-form: {key} needs a number, not {value:?}"))?;
+        if !number.is_finite() {
+            return Err(format!("--snow-form: {key} must be finite"));
+        }
+        match key.trim() {
+            "azimuth" => {
+                let a = number.to_radians();
+                // Material frame: x east, y north, z up.
+                form.axis = [a.sin(), a.cos(), 0.0];
+            }
+            "elongation" if number >= 1.0 => form.elongation = number,
+            "rms_mm" if number >= 0.0 => form.rms_height_m = number * 1e-3,
+            "wavelength_m" if number > 0.0 => form.wavelength_m = number,
+            "hurst" if (0.0..=1.0).contains(&number) => form.hurst = number,
+            "crest" if (-1.0..=1.0).contains(&number) => form.crest = number,
+            "presence" if number > 0.0 && number <= 1.0 => form.presence = number,
+            "regularity" if (0.0..=1.0).contains(&number) => form.regularity = number,
+            other => return Err(format!("--snow-form: {other}={number} is unknown or out of range")),
+        }
+    }
+    Ok(form)
+}
+
 fn run() -> Result<(), String> {
     let Some(options) = Options::parse()? else {
         return Ok(());
@@ -598,7 +793,7 @@ fn run() -> Result<(), String> {
     let world = match options.terrain.as_ref() {
         Some(path) => World::Planet(PlanetScene::load(
             path.clone(),
-            options.terrain_view,
+            options.terrain_view.clone(),
             options.lod_colors,
             options.mesh_mib,
         )?),
@@ -622,7 +817,7 @@ fn run() -> Result<(), String> {
         return terrain_capture(&device, &world, planet, &options);
     }
     if let Some(path) = &options.shot {
-        let mut renderer = world.renderer(&device, &[CAPTURE_FORMAT], options.shadows)?;
+        let mut renderer = world.renderer(&device, capture_formats(options.linear), options.shadows)?;
         let context = CaptureContext {
             device: &device,
             world: &world,

@@ -1,0 +1,77 @@
+{
+  "_comment": "Footprints are horizontal estimates only. Inspect cycles per pixel separately from estimated world frequencies. Compare radiance between renders and display statistics between photos.",
+  "regions": [
+    {
+      "label": "12 photo foreground",
+      "image": "reference-images/real-snow/core-references/12-wind-scoop-around-trees.jpg",
+      "box": [
+        3070,
+        2070,
+        3430,
+        2230
+      ],
+      "footprint_mm": 3,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "12 photo shade",
+      "image": "reference-images/real-snow/core-references/12-wind-scoop-around-trees.jpg",
+      "box": [
+        1060,
+        1660,
+        1420,
+        1820
+      ],
+      "footprint_mm": 4,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "12 study foreground",
+      "image": "target/powder-study/study12.radiance.f32",
+      "box": [
+        1290,
+        944,
+        1442,
+        1012
+      ],
+      "footprint_mm": 3.8,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "12 extra foreground",
+      "image": "target/powder-study/extra12.radiance.f32",
+      "box": [
+        1290,
+        944,
+        1442,
+        1012
+      ],
+      "footprint_mm": 3.8,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "12 study shade",
+      "image": "target/powder-study/study12.radiance.f32",
+      "box": [
+        668,
+        619,
+        820,
+        687
+      ],
+      "footprint_mm": 6.3,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "12 extra shade",
+      "image": "target/powder-study/extra12.radiance.f32",
+      "box": [
+        668,
+        619,
+        820,
+        687
+      ],
+      "footprint_mm": 6.3,
+      "footprint_is_estimate": true
+    }
+  ]
+}

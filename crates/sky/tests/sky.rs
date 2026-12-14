@@ -1423,38 +1423,39 @@ fn sphere_dir_cpu(i: u32, n: u32) -> Vec3 {
     Vec3::new(phi.cos() * radius, y, phi.sin() * radius)
 }
 
-/// CPU mirror of the atmosphere ambient projection: the same Fibonacci directions and the same
-/// no-disc ray march that the sky-view table contains. The environment is in planet axes here, so
-/// the environment/render rotation is identity.
-fn expected_atmosphere_sh(geometry: TestGeometry, sun: Vec3, lux: f32, dirs: u32) -> [[f32; 4]; 9] {
+/// The sky around the camera as `(direction, radiance)` over `dirs` Fibonacci directions, by the
+/// no-disc ray march that the sky-view table contains.
+fn atmosphere_samples(geometry: TestGeometry, sun: Vec3, lux: f32, dirs: u32) -> Vec<(Vec3, Vec3)> {
     let atm = Atmosphere::earth();
     let position = Vec3::new(0.0, 0.0, (RADIUS + geometry.altitude) as f32);
     let up = position.normalize();
     let axes = horizontal_axes_cpu(up);
     let transmittance = &|r, mu| transmittance_lookup(cpu_luts(), &atm, r, mu);
     let multiscattering = &|r, mu| multiscattering_lookup(cpu_luts(), &atm, r, mu);
+    (0..dirs)
+        .map(|i| {
+            let local = sphere_dir_cpu(i, dirs);
+            let world = axes[0] * local.x + up * local.y + axes[1] * local.z;
+            let march = atmosphere_raymarch_with(
+                &atm, position, world, 1e30, sun, Vec3::splat(lux), STEPS, true, transmittance, multiscattering,
+            );
+            (world, march.luminance)
+        })
+        .collect()
+}
+
+/// CPU mirror of the atmosphere ambient projection: the same Fibonacci directions and the same
+/// no-disc ray march that the sky-view table contains. The environment is in planet axes here, so
+/// the environment/render rotation is identity.
+fn expected_atmosphere_sh(geometry: TestGeometry, sun: Vec3, lux: f32, dirs: u32) -> [[f32; 4]; 9] {
     let weight = 4.0 * std::f32::consts::PI / dirs as f32;
     let mut acc = [[0.0f32; 4]; 9];
-    for i in 0..dirs {
-        let local = sphere_dir_cpu(i, dirs);
-        let world = axes[0] * local.x + up * local.y + axes[1] * local.z;
-        let march = atmosphere_raymarch_with(
-            &atm,
-            position,
-            world,
-            1e30,
-            sun,
-            Vec3::splat(lux),
-            STEPS,
-            true,
-            transmittance,
-            multiscattering,
-        );
+    for (world, radiance) in atmosphere_samples(geometry, sun, lux, dirs) {
         let basis = sh_basis_cpu(world);
         for k in 0..9 {
-            acc[k][0] += march.luminance.x * basis[k] * weight;
-            acc[k][1] += march.luminance.y * basis[k] * weight;
-            acc[k][2] += march.luminance.z * basis[k] * weight;
+            acc[k][0] += radiance.x * basis[k] * weight;
+            acc[k][1] += radiance.y * basis[k] * weight;
+            acc[k][2] += radiance.z * basis[k] * weight;
         }
     }
     acc
@@ -1551,6 +1552,40 @@ fn atmosphere_environment_sh_matches_the_sky_projection() {
         worst_radiance < 0.08,
         "atmosphere SH radiance error {worst_radiance}"
     );
+
+    // Catches a wrong or unwritten irradiance table, which diffuse light reads in place of the
+    // SH (the SH gave upward ground 9% too much of a horizon-bright sky, 2026-12-13).
+    let table_offset = lighting::gpu::ENVIRONMENT_IRRADIANCE_OFFSET
+        + slot as u64 * lighting::gpu::ENVIRONMENT_IRRADIANCE_BYTES;
+    let bytes = scene
+        .device
+        .read_buffer(&buffer, table_offset, lighting::gpu::ENVIRONMENT_IRRADIANCE_BYTES)
+        .unwrap();
+    let table: &[[f32; 4]] = bytemuck::cast_slice(&bytes);
+    let up = Vec4::from(table[0]).truncate();
+    let x_axis = Vec4::from(table[1]).truncate();
+    assert!(up.abs_diff_eq(Vec3::Z, 1e-3), "the table's pole is the view's up, got {up}");
+    let sky = atmosphere_samples(GROUND_GEOMETRY, sun_dir.as_vec3(), SUN_LUX as f32, 2048);
+    let mut worst_table = 0.0f32;
+    // Zenith rows 0 (up), 8, 16 (horizontal), 24 and 32 (down), four azimuths each.
+    for row in [0u32, 8, 16, 24, 32] {
+        for column in [0u32, 4, 8, 12] {
+            let theta = std::f32::consts::PI * row as f32 / 32.0;
+            let phi = std::f32::consts::TAU * column as f32 / 16.0;
+            let n = up * theta.cos() + (x_axis * phi.cos() + x_axis.cross(up) * phi.sin()) * theta.sin();
+            let (mut sum, mut weight) = (Vec3::ZERO, 0.0);
+            for (direction, radiance) in &sky {
+                let w = n.dot(*direction).max(0.0);
+                sum += *radiance * w;
+                weight += w;
+            }
+            let want = sum / weight;
+            let got = Vec4::from(table[2 + (row * 16 + column) as usize]).truncate();
+            worst_table = worst_table.max((got - want).abs().max_element() / want.max_element().max(1e-3));
+        }
+    }
+    eprintln!("atmosphere irradiance table error {worst_table:.3e}");
+    assert!(worst_table < 0.03, "irradiance table error {worst_table}");
 
     let _ = scene.render();
     let bytes = scene

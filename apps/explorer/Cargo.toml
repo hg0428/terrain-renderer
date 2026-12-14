@@ -11,12 +11,15 @@ gpu.workspace = true
 render-core.workspace = true
 post.workspace = true
 sky.workspace = true
-terrain.workspace = true
+terrain = { workspace = true, features = ["heightmap"] }
+material.workspace = true
+trace.workspace = true
 lighting.workspace = true
 host.workspace = true
 winit.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
+half.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true

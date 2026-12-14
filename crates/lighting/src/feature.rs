@@ -27,6 +27,8 @@ use crate::gpu::{
 };
 use crate::light::{DirectionalLight, Illuminance, Light, LightId, Source};
 use crate::queue::{LightQueue, LightUpdate};
+use crate::vsm::{self, ClipmapKey, ClipmapPlan, VirtualShadowConfig, VsmParamsGpu};
+use crate::gpu::{VSM_PAGE_ENTRIES, VsmFrame};
 
 /// Mips of the capture cube (256 → 1).
 const CAPTURE_MIPS: u32 = 9;
@@ -139,8 +141,10 @@ pub struct ResolvedLight {
     pub color: [f32; 3],
     /// The light's angular radius as seen from the camera, radians (0 for a point-like light).
     pub angular_radius: f32,
-    /// Shadow cascades, if the light casts shadows.
+    /// Shadow cascades, if the light casts shadows and has no virtual shadow map.
     pub cascades: Option<Cascades>,
+    /// Its virtual shadow map clipmap this frame, if virtual shadows are on.
+    pub vsm: Option<u32>,
     /// Whether `illuminance` is above the atmosphere (a body's intensity): lit passes multiply
     /// it by the view's atmosphere's transmittance at each shaded point.
     pub transmitted: bool,
@@ -183,6 +187,62 @@ pub struct Lighting {
     view_atmospheres: Vec<(ViewId, AtmosphereId)>,
     default_atmosphere: Option<AtmosphereId>,
     atmosphere_bytes: Vec<u8>,
+    hidden_terms: u32,
+    vsm: VsmState,
+    /// The views' binding set, for the virtual shadow passes.
+    vsm_view_set: Option<render_core::gpu::BindingSet>,
+}
+
+/// Virtual shadow maps: configuration, this frame's clipmaps, and what persists between frames.
+#[derive(Debug, Default)]
+struct VsmState {
+    config: Option<VirtualShadowConfig>,
+    /// The configuration the page tables and pool were made for.
+    built_for: Option<VirtualShadowConfig>,
+    plans: Vec<ClipmapPlan>,
+    /// The clipmaps the cached pages were drawn for (as of the last reset): pages stay valid
+    /// only while this frame's keys match these, in order. Compared with the keys at the
+    /// reset, not last frame's, so a slowly turning light can't drift without a redraw.
+    keys: Vec<ClipmapKey>,
+    params: VsmParamsGpu,
+    frame: u32,
+    reset: bool,
+    /// Resets since registration (`VsmStats::resets`).
+    resets: u32,
+    gpu: Option<VsmGpu>,
+    /// This frame's graph resources, from the `Upload` phase.
+    res: Option<VsmRes>,
+    /// Views to mark this frame and their depth.
+    marks: Vec<(u32, TextureRes)>,
+    /// This frame's page rectangles under changed casters (`vsm::invalid_rects`).
+    invalid: Vec<[u32; 4]>,
+    changes: Option<BufferRes>,
+}
+
+#[derive(Debug)]
+struct VsmGpu {
+    params: Buffer,
+    mark: (BindingLayout, ComputePipeline),
+    invalidate: ComputePipeline,
+    /// [`vsm::MAX_INVALID_RECTS`] rectangles.
+    changes: Buffer,
+    alloc_layout: BindingLayout,
+    reset: ComputePipeline,
+    allocate: ComputePipeline,
+    page_layout: BindingLayout,
+    clear: render_core::gpu::RenderPipeline,
+    /// The counter words, copied each frame for [`Lighting::virtual_shadow_stats`].
+    stats: Buffer,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VsmRes {
+    params: BufferRes,
+    table: BufferRes,
+    free: BufferRes,
+    pool: TextureRes,
+    list: Option<BufferRes>,
+    info: Option<BufferRes>,
 }
 
 #[derive(Debug)]
@@ -262,7 +322,43 @@ impl Lighting {
             view_atmospheres: Vec::new(),
             default_atmosphere: None,
             atmosphere_bytes: Vec::new(),
+            hidden_terms: 0,
+            vsm: VsmState::default(),
+            vsm_view_set: None,
         }
+    }
+
+    /// Shadows every shadowed light with virtual shadow maps (`Some`) instead of its cascades
+    /// (`None`, the default). The cascade configuration's `anchor` still names the space the
+    /// page grid is fixed to.
+    pub fn set_virtual_shadows(&mut self, config: Option<VirtualShadowConfig>) -> Result<(), String> {
+        if let Some(c) = &config {
+            c.validate()?;
+        }
+        self.vsm.config = config;
+        Ok(())
+    }
+
+    /// The page counters of the last frame drawn with virtual shadows. Blocks on the GPU: for
+    /// captures and tools, not the interactive loop.
+    pub fn virtual_shadow_stats(&self, device: &Device) -> Result<Option<vsm::VsmStats>, FeatureError> {
+        let Some(gpu) = &self.vsm.gpu else { return Ok(None) };
+        if self.vsm.config.is_none() {
+            return Ok(None);
+        }
+        let bytes = device.read_buffer(&gpu.stats, 0, vsm::COUNTER_WORDS as u64 * 4)?;
+        Ok(Some(vsm::VsmStats { resets: self.vsm.resets, ..vsm::VsmStats::from_words(bytemuck::cast_slice(&bytes)) }))
+    }
+
+    /// The virtual shadow configuration, if virtual shadows are on.
+    pub fn virtual_shadows(&self) -> Option<VirtualShadowConfig> {
+        self.vsm.config
+    }
+
+    /// Leaves the given [`light_terms`](crate::light_terms) out of surface lighting, for
+    /// captures that measure each term on its own. 0 keeps everything.
+    pub fn set_hidden_terms(&mut self, terms: u32) {
+        self.hidden_terms = terms;
     }
 
     /// This frame's shadow maps (also on the blackboard as [`ShadowViews`]).
@@ -531,7 +627,7 @@ impl RenderFeature for Lighting {
     }
 
     fn register(&mut self, ctx: &mut RegisterContext) -> Result<(), FeatureError> {
-        ctx.shaders.add("lighting::lights", crate::gpu::LIGHTS_WGSL);
+        crate::gpu::add_modules(ctx.shaders);
         let gather = ctx.device.create_sampler(&SamplerDesc {
             label: "lighting gather",
             mag: Filter::Nearest,
@@ -540,8 +636,11 @@ impl RenderFeature for Lighting {
             ..Default::default()
         })?;
         ctx.shaders.add("lighting::probe", crate::gpu::PROBE_WGSL);
-        ctx.shaders.add("lighting::atmosphere", crate::gpu::ATMOSPHERE_WGSL);
         ctx.shaders.add("lighting::atmosphere_bake", crate::gpu::ATMOSPHERE_BAKE_WGSL);
+        ctx.shaders.add("lighting::vsm_mark", crate::gpu::VSM_MARK_WGSL);
+        ctx.shaders.add("lighting::vsm_alloc", crate::gpu::VSM_ALLOC_WGSL);
+        ctx.shaders.add("cull::cull", cull::WGSL);
+        ctx.shaders.add("cull::bin", cull::BIN_WGSL);
         let filter = ctx.device.create_sampler(&SamplerDesc {
             label: "lighting filter",
             mag: Filter::Linear,
@@ -588,6 +687,9 @@ impl RenderFeature for Lighting {
         let atmospheres = atmosphere_buffer(ctx.device, ATMOSPHERE_PARAMS_BYTES + 16 * 32)?;
         let bake = bake_pipelines(ctx)?;
         let atm_bake = atm_bake_pipelines(ctx)?;
+        self.vsm.gpu = Some(vsm_pipelines(ctx)?);
+        // A new device has none of the pages.
+        self.vsm.built_for = None;
         self.gpu = Some(GpuState { gather, filter, ranges, records, environments, probes, capture, transmittance, multiscattering, atmospheres, bake, atm_bake });
         for (_, a) in self.atmospheres.iter_mut() {
             a.bake = true;
@@ -599,13 +701,14 @@ impl RenderFeature for Lighting {
                 self.set_environment(id, desc);
             }
         }
-        ctx.build_in(&[Phase::Upload]);
+        ctx.build_in(&[Phase::Upload, Phase::ShadowPages]);
         Ok(())
     }
 
     fn prepare(&mut self, ctx: &mut PrepareContext) -> Result<(), FeatureError> {
         self.apply_updates();
         self.resolved.clear();
+        self.vsm.plans.clear();
         for (v, view) in ctx.views.iter().enumerate() {
             let placement = view.camera.placement;
             for (id, light) in self.lights.iter() {
@@ -617,7 +720,34 @@ impl RenderFeature for Lighting {
                             let local = ctx.spaces.transform_point(placement.space, placement.position, anchor).ok()?;
                             Some(ctx.spaces.rotation_to_root(anchor)? * local)
                         };
-                        let cascades = light.shadows.and_then(|cfg| cascade::build(&cfg, view, toward, anchored(&cfg)?));
+                        // Virtual shadows replace the light's cascades when on and planned.
+                        let record = self.resolved.len() as u32;
+                        let mut vsm_slot = None;
+                        if let (Some(config), Some(cfg)) = (self.vsm.config, light.shadows) {
+                            let anchor = cfg.anchor.unwrap_or(placement.space);
+                            let planned = (|| -> Result<ClipmapPlan, String> {
+                                if self.vsm.plans.len() >= vsm::MAX_CLIPMAPS {
+                                    return Err(format!("more than {} shadowed light views", vsm::MAX_CLIPMAPS));
+                                }
+                                let camera = ctx.spaces.transform_point(placement.space, placement.position, anchor).map_err(|e| e.to_string())?;
+                                let to_render = ctx.spaces.rotation_to_root(anchor).ok_or("the shadow anchor has no rotation to the root")?;
+                                let entry_base = self.vsm.plans.len() as u32 * config.levels * vsm::LEVEL_ENTRIES;
+                                let drawn = self.vsm.keys.iter().find(|k| k.same_source(view.id, id, anchor)).map(|k| k.toward);
+                                vsm::plan(&config, view, v as u32, record, id, anchor, toward, to_render, camera, entry_base, angular_radius, drawn)
+                            })();
+                            match planned {
+                                Ok(p) => {
+                                    vsm_slot = Some(self.vsm.plans.len() as u32);
+                                    self.vsm.plans.push(p);
+                                }
+                                Err(why) => {
+                                    if self.errors.len() < 1024 {
+                                        self.errors.push(format!("light {id:?}, view {v}: virtual shadows off ({why}); using cascades"));
+                                    }
+                                }
+                            }
+                        }
+                        let cascades = if vsm_slot.is_some() { None } else { light.shadows.and_then(|cfg| cascade::build(&cfg, view, toward, anchored(&cfg)?)) };
                         let map_size = light.shadows.map_or(0, |cfg| cfg.map_size.max(1).next_power_of_two());
                         self.resolved.push(ResolvedLight {
                             light: id,
@@ -627,6 +757,7 @@ impl RenderFeature for Lighting {
                             color: light.color,
                             angular_radius: angular_radius as f32,
                             cascades,
+                            vsm: vsm_slot,
                             map_size,
                             transmitted: matches!(light.illuminance, Illuminance::Intensity(_)),
                         });
@@ -674,6 +805,7 @@ impl RenderFeature for Lighting {
         self.write_environments(ctx.spaces);
         self.write_atmospheres(ctx.views, ctx.spaces, ctx.device)?;
         self.write_records(ctx.views.len(), ctx.device)?;
+        self.write_vsm();
         Ok(())
     }
 
@@ -686,18 +818,37 @@ impl RenderFeature for Lighting {
         let transmittance = graph.import_texture(&gpu.transmittance, Import::READ_WRITE);
         let multiscattering = graph.import_texture(&gpu.multiscattering, Import::READ_WRITE);
         let atmospheres = graph.import_buffer(&gpu.atmospheres, Import::READ_WRITE);
+        if ctx.phase == Phase::ShadowPages {
+            self.vsm_view_set = Some(ctx.view_set.clone());
+            return self.build_vsm(graph, ctx);
+        }
+        let vsm = self.import_vsm(graph, ctx)?;
         graph
             .transfer_pass("lighting upload", ctx.owner(PASS_UPLOAD))
             .buffer(ranges, BufferAccess::CopyDst)
             .buffer(records, BufferAccess::CopyDst)
             .buffer(environments, BufferAccess::CopyDst)
             .buffer(atmospheres, BufferAccess::CopyDst)
+            .buffer(vsm.params, BufferAccess::CopyDst)
             .finish()?;
         self.declare_bakes(graph, ctx, environments, probes, transmittance, multiscattering, atmospheres)?;
         // Reversed-Z: 0 is farthest, so an empty map shadows nothing.
         let atlas = graph.create_texture(TextureInfo::d2("shadow atlas", self.atlas_size, self.atlas_size, Format::Depth32Float));
         graph.render_pass("shadow atlas clear", ctx.owner(PASS_CLEAR)).depth(atlas, Attach::Clear(0.0)).finish()?;
-        graph.blackboard().insert(LightingFrame { ranges, records, atlas, atlas_size: self.atlas_size, environments, probes, transmittance, atmospheres, multiscattering });
+        graph.blackboard().insert(LightingFrame {
+            ranges,
+            records,
+            atlas,
+            atlas_size: self.atlas_size,
+            environments,
+            probes,
+            transmittance,
+            atmospheres,
+            multiscattering,
+            vsm_params: vsm.params,
+            vsm_table: vsm.table,
+            vsm_pool: vsm.pool,
+        });
         graph.blackboard().insert(self.ambient);
         graph.blackboard().insert(self.shadow_views);
         Ok(())
@@ -711,6 +862,9 @@ impl RenderFeature for Lighting {
             encoder.upload(&gpu.records, 0, bytemuck::cast_slice(&self.records))?;
             encoder.upload(&gpu.environments, 0, &self.slot_bytes)?;
             encoder.upload(&gpu.atmospheres, 0, &self.atmosphere_bytes)?;
+            if let Some(vsm) = &self.vsm.gpu {
+                encoder.upload(&vsm.params, 0, bytemuck::bytes_of(&self.vsm.params))?;
+            }
             for (slot, sh) in &self.sh_uploads {
                 encoder.upload(&gpu.environments, ENVIRONMENT_SH_OFFSET + *slot as u64 * ENVIRONMENT_SH_BYTES, bytemuck::cast_slice(sh))?;
             }
@@ -720,6 +874,8 @@ impl RenderFeature for Lighting {
                     encoder.upload(&gpu.environments, ENVIRONMENT_BAKE_OFFSET + *slot as u64 * 16, &[0u8; 16])?;
                 }
             }
+        } else if pass >= PASS_VSM {
+            self.execute_vsm(pass, ctx)?;
         } else if pass >= PASS_BAKE {
             let Some(bake) = self.bake_passes.get((pass - PASS_BAKE) as usize) else { return Err("lighting: unknown bake pass".into()) };
             // The atmosphere bakes have their own immediates (`AtmBakeParams`, 16 bytes).
@@ -800,6 +956,219 @@ impl RenderFeature for Lighting {
 const PASS_UPLOAD: u32 = 0;
 const PASS_CLEAR: u32 = 1;
 const PASS_BAKE: u32 = 2;
+/// Virtual shadow passes, above any bake pass number.
+const PASS_VSM: u32 = 1 << 20;
+const PASS_VSM_RESET: u32 = PASS_VSM;
+const PASS_VSM_ALLOCATE: u32 = PASS_VSM + 1;
+const PASS_VSM_CLEAR: u32 = PASS_VSM + 2;
+const PASS_VSM_STATS: u32 = PASS_VSM + 3;
+const PASS_VSM_CHANGES: u32 = PASS_VSM + 4;
+const PASS_VSM_INVALIDATE: u32 = PASS_VSM + 5;
+/// Plus the index into `VsmState::marks`.
+const PASS_VSM_MARK: u32 = PASS_VSM + 16;
+
+const VSM_TABLE_KEY: render_core::graph::PersistentKey = render_core::graph::PersistentKey("vsm page tables");
+const VSM_FREE_KEY: render_core::graph::PersistentKey = render_core::graph::PersistentKey("vsm free pages");
+const VSM_POOL_KEY: render_core::graph::PersistentKey = render_core::graph::PersistentKey("vsm page pool");
+
+impl Lighting {
+    /// The virtual shadow resources for this frame (`Upload` phase): the parameters, and the
+    /// persistent page tables, free-page stack and pool, sized for the configuration.
+    fn import_vsm(&mut self, graph: &mut FrameGraph, ctx: &BuildContext) -> Result<VsmRes, FeatureError> {
+        use render_core::graph::{BufferInfo, Scope};
+        let gpu = self.vsm.gpu.as_ref().ok_or("lighting: not registered")?;
+        let header = self.vsm.params.header;
+        let scope = Scope::Shared(ctx.owner(PASS_VSM).0);
+        let params = graph.import_buffer(&gpu.params, Import::READ_WRITE);
+        let table = graph.persistent_buffer(VSM_TABLE_KEY, scope, BufferInfo { label: "vsm page tables", size: header.entries as u64 * 20 + 16, usage: BufferUsage::STORAGE });
+        let free = graph.persistent_buffer(
+            VSM_FREE_KEY,
+            scope,
+            BufferInfo { label: "vsm free pages", size: (vsm::COUNTER_WORDS + header.pool_pages) as u64 * 4, usage: BufferUsage::STORAGE | BufferUsage::INDIRECT | BufferUsage::COPY_SRC },
+        );
+        let pool = graph.persistent_texture(VSM_POOL_KEY, scope, TextureInfo {
+            usage: render_core::gpu::TextureUsage::SAMPLED | render_core::gpu::TextureUsage::RENDER_TARGET,
+            ..TextureInfo::d2("vsm page pool", header.pool_texels, header.pool_texels, Format::Depth32Float)
+        });
+        // Any of them new (first frame, resized, released) means nothing cached is valid.
+        if !(table.valid && free.valid && pool.valid) {
+            self.vsm.reset = true;
+        }
+        let res = VsmRes { params, table: table.res, free: free.res, pool: pool.res, list: None, info: None };
+        self.vsm.res = Some(res);
+        Ok(res)
+    }
+
+    /// The virtual shadow passes of the `ShadowPages` phase: reset (when needed), mark each
+    /// view's pages from its depth, allocate, clear the listed pages; then publish [`VsmFrame`]
+    /// for the casters.
+    fn build_vsm(&mut self, graph: &mut FrameGraph, ctx: &BuildContext) -> Result<(), FeatureError> {
+        use render_core::graph::BufferInfo;
+        let Some(mut res) = self.vsm.res else { return Ok(()) };
+        if self.vsm.plans.is_empty() {
+            return Ok(());
+        }
+        let max_draws = self.vsm.params.header.max_draws;
+        let list = graph.create_buffer(BufferInfo { label: "vsm page list", size: cull::bin::bin_list_bytes(max_draws), usage: BufferUsage::empty() });
+        let info = graph.create_buffer(BufferInfo { label: "vsm page info", size: max_draws as u64 * 16, usage: BufferUsage::empty() });
+        res.list = Some(list);
+        res.info = Some(info);
+        self.vsm.res = Some(res);
+        self.vsm.marks.clear();
+        for plan in &self.vsm.plans {
+            let view = plan.gpu.view;
+            if self.vsm.marks.iter().any(|(v, _)| *v == view) {
+                continue;
+            }
+            let Some(targets) = ctx.view_targets.get(view as usize) else { continue };
+            self.vsm.marks.push((view, targets.depth));
+        }
+        // Changed casters: their pages are drawn again (all of them past what the table holds).
+        self.vsm.invalid.clear();
+        if self.vsm.params.header.flags & vsm::FLAG_CACHE != 0 && !self.vsm.reset {
+            let changes = graph.board().get::<vsm::ShadowCasterChanges>().unwrap_or_default();
+            let (spheres, all) = changes.spheres();
+            let fits = !all && spheres.iter().all(|s| vsm::invalid_rects(&self.vsm.params, s, &mut self.vsm.invalid));
+            if !fits {
+                self.vsm.reset = true;
+                self.vsm.invalid.clear();
+            }
+        }
+        let gpu = self.vsm.gpu.as_ref().ok_or("lighting: not registered")?;
+        let changes = graph.import_buffer(&gpu.changes, Import::READ_WRITE);
+        if !self.vsm.invalid.is_empty() {
+            graph.transfer_pass("vsm caster changes", ctx.owner(PASS_VSM_CHANGES)).buffer(changes, BufferAccess::CopyDst).finish()?;
+            graph
+                .compute_pass("vsm invalidate", ctx.owner(PASS_VSM_INVALIDATE))
+                .buffer(res.params, BufferAccess::StorageRead)
+                .buffer(res.table, BufferAccess::StorageWrite)
+                .buffer(changes, BufferAccess::StorageRead)
+                .sample(self.vsm.marks.first().ok_or("vsm: no view to mark")?.1)
+                .finish()?;
+        }
+        self.vsm.changes = Some(changes);
+        if self.vsm.reset {
+            self.vsm.resets += 1;
+            graph
+                .compute_pass("vsm reset", ctx.owner(PASS_VSM_RESET))
+                .buffer(res.params, BufferAccess::StorageRead)
+                .buffer(res.table, BufferAccess::StorageWrite)
+                .buffer(res.free, BufferAccess::StorageWrite)
+                .buffer(list, BufferAccess::StorageWrite)
+                .buffer(info, BufferAccess::StorageWrite)
+                .finish()?;
+        }
+        for (k, (_, depth)) in self.vsm.marks.iter().enumerate() {
+            graph
+                .compute_pass("vsm mark", ctx.owner(PASS_VSM_MARK + k as u32))
+                .buffer(res.params, BufferAccess::StorageRead)
+                .buffer(res.table, BufferAccess::StorageWrite)
+                .buffer(changes, BufferAccess::StorageRead)
+                .sample(*depth)
+                .finish()?;
+        }
+        graph
+            .compute_pass("vsm allocate", ctx.owner(PASS_VSM_ALLOCATE))
+            .buffer(res.params, BufferAccess::StorageRead)
+            .buffer(res.table, BufferAccess::StorageWrite)
+            .buffer(res.free, BufferAccess::StorageWrite)
+            .buffer(list, BufferAccess::StorageWrite)
+            .buffer(info, BufferAccess::StorageWrite)
+            .finish()?;
+        graph
+            .render_pass("vsm clear", ctx.owner(PASS_VSM_CLEAR))
+            .buffer(res.params, BufferAccess::StorageRead)
+            .buffer(list, BufferAccess::StorageRead)
+            .buffer(info, BufferAccess::StorageRead)
+            .buffer(res.free, BufferAccess::Indirect)
+            .depth(res.pool, Attach::Keep)
+            .finish()?;
+        let stats = graph.import_buffer(&self.vsm.gpu.as_ref().ok_or("lighting: not registered")?.stats, Import::READ_WRITE);
+        graph
+            .transfer_pass("vsm stats", ctx.owner(PASS_VSM_STATS))
+            .buffer(res.free, BufferAccess::CopySrc)
+            .buffer(stats, BufferAccess::CopyDst)
+            .finish()?;
+        graph.blackboard().insert(VsmFrame { params: res.params, list, info, list_capacity: max_draws, pool: res.pool });
+        Ok(())
+    }
+
+    fn execute_vsm(&self, pass: u32, ctx: &mut PassContext) -> Result<(), FeatureError> {
+        let gpu = self.vsm.gpu.as_ref().ok_or("lighting: not registered")?;
+        let res = self.vsm.res.ok_or("lighting: no virtual shadow resources this frame")?;
+        let (list, info) = (res.list.ok_or("vsm: no page list")?, res.info.ok_or("vsm: no page info")?);
+        let header = self.vsm.params.header;
+        let alloc_set = |ctx: &mut PassContext| {
+            ctx.binding_set(&gpu.alloc_layout, [
+                PassBinding::Buffer(res.params),
+                PassBinding::Buffer(res.table),
+                PassBinding::Buffer(res.free),
+                PassBinding::Buffer(list),
+                PassBinding::Buffer(info),
+            ])
+        };
+        match pass {
+            PASS_VSM_RESET => {
+                let set = alloc_set(ctx)?;
+                let n = header.entries.max(header.pool_pages).max(vsm::COUNTER_WORDS);
+                let cp = ctx.compute()?;
+                cp.set_pipeline(&gpu.reset);
+                cp.set_binding_set(1, &set);
+                cp.dispatch(n.div_ceil(256), 1, 1);
+            }
+            PASS_VSM_ALLOCATE => {
+                let set = alloc_set(ctx)?;
+                let cp = ctx.compute()?;
+                cp.set_pipeline(&gpu.allocate);
+                cp.set_binding_set(1, &set);
+                cp.dispatch(1, 1, 1);
+            }
+            PASS_VSM_CHANGES => {
+                ctx.encoder()?.upload(&gpu.changes, 0, bytemuck::cast_slice(&self.vsm.invalid))?;
+            }
+            PASS_VSM_INVALIDATE => {
+                let changes = self.vsm.changes.ok_or("vsm: no change buffer")?;
+                let depth = self.vsm.marks.first().map(|m| m.1).ok_or("vsm: no view to bind")?;
+                let set = ctx.binding_set(&gpu.mark.0, [PassBinding::Buffer(res.params), PassBinding::Buffer(res.table), PassBinding::SampledTexture(depth), PassBinding::Buffer(changes)])?;
+                let view_set = self.vsm_view_set.as_ref().ok_or("vsm: no view set")?;
+                let cp = ctx.compute()?;
+                cp.set_pipeline(&gpu.invalidate);
+                cp.set_binding_set(1, view_set);
+                cp.set_binding_set(2, &set);
+                cp.dispatch(self.vsm.invalid.len() as u32, 1, 1);
+            }
+            PASS_VSM_STATS => {
+                let free = ctx.buffer(res.free)?.clone();
+                ctx.encoder()?.copy_buffer(&free, 0, &gpu.stats, 0, vsm::COUNTER_WORDS as u64 * 4);
+            }
+            PASS_VSM_CLEAR => {
+                let set = ctx.binding_set(&gpu.page_layout, [PassBinding::Buffer(res.params), PassBinding::Buffer(list), PassBinding::Buffer(info)])?;
+                let free = ctx.buffer(res.free)?.clone();
+                let view_set = self.vsm_view_set.as_ref().ok_or("vsm: no view set")?;
+                let rp = ctx.render()?;
+                rp.set_pipeline(&gpu.clear);
+                rp.set_binding_set(1, view_set);
+                rp.set_binding_set(2, &set);
+                rp.draw_indirect(&free, vsm::CLEAR_ARGS_OFFSET);
+            }
+            p if p >= PASS_VSM_MARK => {
+                let (view, depth) = *self.vsm.marks.get((p - PASS_VSM_MARK) as usize).ok_or("vsm: unknown mark pass")?;
+                let changes = self.vsm.changes.ok_or("vsm: no change buffer")?;
+                let set = ctx.binding_set(&gpu.mark.0, [PassBinding::Buffer(res.params), PassBinding::Buffer(res.table), PassBinding::SampledTexture(depth), PassBinding::Buffer(changes)])?;
+                let view_set = self.vsm_view_set.as_ref().ok_or("vsm: no view set")?;
+                let size = ctx.texture(depth)?.size();
+                let cp = ctx.compute()?;
+                cp.set_pipeline(&gpu.mark.1);
+                cp.set_binding_set(1, view_set);
+                cp.set_binding_set(2, &set);
+                cp.set_immediates(0, bytemuck::bytes_of(&[view, 0u32, 0, 0]));
+                cp.dispatch(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+            }
+            _ => return Err(format!("lighting: no virtual shadow pass {pass}").into()),
+        }
+        Ok(())
+    }
+}
 
 fn sample_source<'a, 'g>(b: render_core::graph::PassBuilder<'a, 'g>, src: BakeSource) -> render_core::graph::PassBuilder<'a, 'g> {
     match src {
@@ -849,6 +1218,55 @@ fn atm_bake_pipelines(ctx: &mut RegisterContext) -> Result<AtmBakeGpu, FeatureEr
     })
 }
 
+fn vsm_pipelines(ctx: &mut RegisterContext) -> Result<VsmGpu, FeatureError> {
+    use render_core::gpu::{Compare, DepthState, Primitive, RenderPipelineDesc};
+    let ro = BindingKind::Storage { read_only: true };
+    let rw = BindingKind::Storage { read_only: false };
+    let depth = BindingKind::Texture { sample: SampleKind::Depth, dimension: TextureDimension::D2 };
+    let mark_shader = ctx.shaders.shader(ctx.device, "lighting vsm mark", &Link::new("lighting::vsm_mark"))?;
+    let alloc_shader = ctx.shaders.shader(ctx.device, "lighting vsm allocate", &Link::new("lighting::vsm_alloc"))?;
+    let page_shader = ctx.shaders.shader(ctx.device, "lighting vsm page", &Link::new("lighting::vsm_page"))?;
+    let mark_layout = ctx.device.create_binding_layout(&BindingLayoutDesc { label: "vsm mark", entries: &[ro, rw, depth, ro] })?;
+    let mark = ctx.device.create_compute_pipeline(&ComputePipelineDesc { label: "vsm mark", shader: &mark_shader, entry: "vsm_mark", sets: &[ctx.view_layout, &mark_layout], immediate_size: 16 })?;
+    let invalidate = ctx.device.create_compute_pipeline(&ComputePipelineDesc { label: "vsm invalidate", shader: &mark_shader, entry: "vsm_invalidate", sets: &[ctx.view_layout, &mark_layout], immediate_size: 16 })?;
+    let changes = ctx.device.create_buffer(&BufferDesc {
+        label: "vsm caster changes",
+        size: vsm::MAX_INVALID_RECTS as u64 * 16,
+        usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        pool: MemoryPool::BUFFERS,
+    })?;
+    let alloc_layout = ctx.device.create_binding_layout(&BindingLayoutDesc { label: "vsm allocate", entries: &[ro, rw, rw, rw, rw] })?;
+    let compute = |label, entry| ctx.device.create_compute_pipeline(&ComputePipelineDesc { label, shader: &alloc_shader, entry, sets: &[&alloc_layout], immediate_size: 0 });
+    let reset = compute("vsm reset", "vsm_reset")?;
+    let allocate = compute("vsm allocate", "vsm_allocate")?;
+    let page_layout = ctx.device.create_binding_layout(&BindingLayoutDesc { label: "vsm page", entries: &VSM_PAGE_ENTRIES })?;
+    let clear = ctx.device.create_render_pipeline(&RenderPipelineDesc {
+        label: "vsm clear",
+        shader: &page_shader,
+        vertex_entry: "vsm_clear_vs",
+        fragment_entry: Some("vsm_clear_fs"),
+        vertex_buffers: &[],
+        targets: &[],
+        depth: Some(DepthState { format: Format::Depth32Float, write: true, compare: Compare::Always }),
+        primitive: Primitive { cull: render_core::gpu::Cull::None, ..Primitive::default() },
+        sets: &[ctx.view_layout, &page_layout],
+        immediate_size: 0,
+    })?;
+    let params = ctx.device.create_buffer(&BufferDesc {
+        label: "vsm params",
+        size: std::mem::size_of::<VsmParamsGpu>() as u64,
+        usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
+        pool: MemoryPool::BUFFERS,
+    })?;
+    let stats = ctx.device.create_buffer(&BufferDesc {
+        label: "vsm stats",
+        size: vsm::COUNTER_WORDS as u64 * 4,
+        usage: BufferUsage::COPY_DST | BufferUsage::COPY_SRC,
+        pool: MemoryPool::BUFFERS,
+    })?;
+    Ok(VsmGpu { params, mark: (mark_layout, mark), invalidate, changes, alloc_layout, reset, allocate, page_layout, clear, stats })
+}
+
 fn atmosphere_buffer(device: &Device, size: u64) -> Result<Buffer, FeatureError> {
     Ok(device.create_buffer(&BufferDesc {
         label: "lighting atmospheres",
@@ -863,6 +1281,43 @@ fn storage(device: &Device, label: &'static str, size: u64) -> Result<Buffer, Fe
 }
 
 impl Lighting {
+    /// This frame's virtual shadow parameters, and whether every cached page must go: the
+    /// configuration, the clipmaps or a light's direction in its anchor changed.
+    fn write_vsm(&mut self) {
+        let v = &mut self.vsm;
+        let config = v.config.unwrap_or(VirtualShadowConfig { levels: 1, pool_size: vsm::PAGE, ..VirtualShadowConfig::default() });
+        let keys_same = v.keys.len() == v.plans.len() && v.keys.iter().zip(&v.plans).all(|(a, b)| a.same_pages(&b.key));
+        v.reset = v.built_for != Some(config) || !keys_same;
+        v.built_for = Some(config);
+        if v.reset {
+            v.keys.clear();
+            v.keys.extend(v.plans.iter().map(|p| p.key));
+        }
+        v.frame = v.frame.wrapping_add(1);
+        let row = config.pool_size / vsm::PAGE;
+        v.params.header = vsm::VsmHeaderGpu {
+            clipmap_count: v.plans.len() as u32,
+            pool_pages: row * row,
+            pool_row: row,
+            pool_texels: config.pool_size,
+            frame: v.frame,
+            retain: config.retain_frames,
+            max_draws: config.max_draws,
+            flags: if config.cache { vsm::FLAG_CACHE } else { 0 },
+            entries: if v.config.is_some() { Self::vsm_entries(&config) } else { 0 },
+            pad: [0; 3],
+        };
+        for (slot, plan) in v.params.clipmaps.iter_mut().zip(v.plans.iter().map(Some).chain(std::iter::repeat(None))) {
+            *slot = plan.map_or_else(Default::default, |p| p.gpu);
+        }
+    }
+
+    /// Page-table entries the configuration needs (every clipmap slot, so the table never
+    /// changes size with the number of shadowed lights).
+    fn vsm_entries(config: &VirtualShadowConfig) -> u32 {
+        if config.levels == 0 { 0 } else { vsm::MAX_CLIPMAPS as u32 * config.levels * vsm::LEVEL_ENTRIES }
+    }
+
     /// Builds this frame's records, ranges and shadow views from `resolved`, packing every
     /// cascade into the atlas, and grows the buffers to fit.
     fn write_records(&mut self, view_count: usize, device: &Device) -> Result<(), FeatureError> {
@@ -892,6 +1347,7 @@ impl Lighting {
         let gpu_filter = gpu.filter.id().index();
         header.filter_sampler = gpu_filter;
         header.probe_mips = PROBE_MIPS;
+        header.hidden_terms = self.hidden_terms;
         let mut ranges = std::mem::take(&mut self.view_ranges);
         ranges.resize(view_count, [0, 0, NO_ENVIRONMENT, 0]);
         let mut next_rect = 0;
@@ -910,7 +1366,8 @@ impl Lighting {
                 illuminance: [r.color[0] * lux, r.color[1] * lux, r.color[2] * lux],
                 cascade_count: 0,
                 flags: if r.transmitted { LIGHT_TRANSMITTED } else { 0 },
-                pad: [0; 3],
+                vsm: r.vsm.unwrap_or(vsm::NO_CLIPMAP),
+                pad: [0; 2],
                 cascades: Default::default(),
             };
             if let Some(c) = &r.cascades {
@@ -928,6 +1385,9 @@ impl Lighting {
                         rect: *rect,
                         clip_from_render: cascade.clip_from_render,
                         texel_size: cascade.texel_size,
+                        toward: r.toward,
+                        angular_radius: r.angular_radius,
+                        far_m: cascade.far,
                     });
                     if !pushed {
                         // No caster will draw it: the record must not sample it.
@@ -1013,7 +1473,8 @@ impl Lighting {
                 env_from_render: [row(0), row(1), row(2)],
                 probe: state.probe.map_or(-1, |p| p as i32),
                 intensity: state.desc.intensity,
-                pad: [0; 2],
+                irradiance_table: u32::from(matches!(state.desc.radiance, Radiance::Atmosphere)),
+                pad: 0,
             };
             if let Some(sh) = state.sh.take() {
                 self.sh_uploads.push((state.slot, sh));

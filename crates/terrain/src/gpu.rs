@@ -4,9 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use foldhash::{HashMap, HashMapExt};
 use lod::{Budget, TileKey};
 use render_core::FeatureError;
-use render_core::gpu::{
-    Buffer, BufferDesc, BufferUsage, Device, Encoder, IndexFormat, MemoryPool,
-};
+use render_core::gpu::{Buffer, BufferDesc, BufferUsage, Device, Encoder, IndexFormat, MemoryPool};
 use render_core::precision::{FrameView, GpuPos};
 
 use crate::borders::Borders;
@@ -29,10 +27,28 @@ fn packed_high(p: GpuPos) -> Result<u32, FeatureError> {
     Ok(x + RADIX * (y + RADIX * z))
 }
 
+const PACKED_SNOW_BYTES: usize = 8;
+
+fn pack_snow_state(s: SnowState) -> [u32; 2] {
+    if s.depth_m <= 0.0 {
+        return [0.0f32.to_bits(), 0];
+    }
+    let density = ((s.density_kg_m3 / 917.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let grain = ((s.grain_radius_m / 0.01).clamp(0.0, 1.0).sqrt() * 255.0 + 0.5) as u32;
+    let crust = (s.crust.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let packed = (density & 0xff) | ((grain & 0xff) << 8) | ((crust & 0xff) << 16);
+    [s.depth_m.to_bits(), packed]
+}
+
 fn stride(layout: Layout, compact: bool) -> usize {
     let position = if compact { 16 } else { size_of::<GpuPos>() };
-    position + size_of::<f32>()
-        + if layout.has_snow_state() { size_of::<SnowState>() } else { 0 }
+    position
+        + size_of::<f32>()
+        + if layout.has_snow_state() {
+            PACKED_SNOW_BYTES
+        } else {
+            0
+        }
 }
 
 #[repr(C)]
@@ -43,9 +59,12 @@ pub(crate) struct DrawParams {
     pub(crate) light: u32,
     pub(crate) cascade: u32,
     pub(crate) diagnostic_level: u32,
+    pub(crate) origin: GpuPos,
+    pub(crate) radius_m: f32,
+    pub(crate) pocket_depth_m: f32,
 }
 
-const _: () = assert!(size_of::<DrawParams>() == 96);
+const _: () = assert!(size_of::<DrawParams>() == 128);
 
 #[derive(Clone, Copy, Debug)]
 struct Slot {
@@ -88,7 +107,9 @@ impl IndexScratch {
             Self::Short(data) => {
                 data.clear();
                 emit_triangles(layout, mask, |triangle| {
-                    data.extend_from_slice(&triangle.map(|i| u16::try_from(i).expect("patch-local index")));
+                    data.extend_from_slice(
+                        &triangle.map(|i| u16::try_from(i).expect("patch-local index")),
+                    );
                 });
                 // A stitch can remove an odd number of triangles. Align the queue
                 // write to four bytes without extending the indexed draw range.
@@ -184,7 +205,8 @@ impl Meshes {
         let indices = device.create_buffer(&BufferDesc {
             label: "terrain transition indices",
             size: index_bytes,
-            usage: BufferUsage::INDEX | BufferUsage::COPY_DST,
+            // STORAGE: the trace export reads the same index patterns the raster draws.
+            usage: BufferUsage::INDEX | BufferUsage::STORAGE | BufferUsage::COPY_DST,
             pool: POOL,
         })?;
         let mut resident = HashMap::with_capacity(capacity as usize);
@@ -193,13 +215,14 @@ impl Meshes {
         let mut borders = Borders::new(quads as usize + 1, capacity as usize);
         for (i, &key) in asset.roots().iter().enumerate() {
             staging.clear();
-            encode_patch(asset.root(key.face()), compact, &mut staging, &mut positions)?;
+            encode_patch(
+                asset.root(key.face()),
+                compact,
+                &mut staging,
+                &mut positions,
+            )?;
             borders.cache(i as u32, &positions);
-            device.write_buffer(
-                &pages,
-                i as u64 * tile_bytes,
-                &staging,
-            );
+            device.write_buffer(&pages, i as u64 * tile_bytes, &staging);
             resident.insert(
                 key,
                 Slot {
@@ -212,7 +235,11 @@ impl Meshes {
         let mut levels = [0; TileKey::MAX_LEVEL as usize + 1];
         levels[0] = resident.len();
         Ok(Self {
-            pages, boundary, borders, positions, compact,
+            pages,
+            boundary,
+            borders,
+            positions,
+            compact,
             indices,
             index_scratch,
             patterns: HashMap::new(),
@@ -316,11 +343,15 @@ impl Meshes {
             .clone()
     }
 
-    pub(crate) fn prepare_cut(&mut self, tiles: &[crate::StitchedTile]) -> Result<(), FeatureError> {
+    pub(crate) fn prepare_cut(
+        &mut self,
+        tiles: &[crate::StitchedTile],
+    ) -> Result<(), FeatureError> {
         if tiles.iter().any(|t| !self.contains(t.key)) {
             return Err("terrain fallback ancestor was not resident".into());
         }
-        self.borders.prepare(tiles.iter().map(|t| self.resident[&t.key].index));
+        self.borders
+            .prepare(tiles.iter().map(|t| self.resident[&t.key].index));
         Ok(())
     }
 
@@ -363,9 +394,10 @@ impl Meshes {
         if needed == 0 {
             return;
         }
-        self.victims.extend(self.resident.iter().filter_map(|(&key, slot)| {
-            (key.level() != 0 && slot.last_use < frame).then_some((slot.last_use, key))
-        }));
+        self.victims
+            .extend(self.resident.iter().filter_map(|(&key, slot)| {
+                (key.level() != 0 && slot.last_use < frame).then_some((slot.last_use, key))
+            }));
         if needed < self.victims.len() {
             self.victims.select_nth_unstable(needed);
             self.victims.truncate(needed);
@@ -388,7 +420,8 @@ impl Meshes {
             }
         };
         let mark = self.staging.len();
-        if let Err(err) = encode_patch(patch, self.compact, &mut self.staging, &mut self.positions) {
+        if let Err(err) = encode_patch(patch, self.compact, &mut self.staging, &mut self.positions)
+        {
             self.staging.truncate(mark);
             self.free.push(slot);
             return Err(err);
@@ -431,7 +464,10 @@ impl Meshes {
 }
 
 fn encode_patch(
-    patch: Patch<'_>, compact: bool, target: &mut Vec<u8>, positions: &mut Vec<GpuPos>,
+    patch: Patch<'_>,
+    compact: bool,
+    target: &mut Vec<u8>,
+    positions: &mut Vec<GpuPos>,
 ) -> Result<(), FeatureError> {
     let layout = patch.layout();
     positions.clear();
@@ -452,7 +488,10 @@ fn encode_patch(
     }
     target.extend_from_slice(bytemuck::cast_slice(patch.heights()));
     if let Some(columns) = patch.snow_columns() {
-        target.extend_from_slice(bytemuck::cast_slice(columns));
+        for &col in columns {
+            let packed = pack_snow_state(col);
+            target.extend_from_slice(bytemuck::cast_slice(&packed));
+        }
     }
     Ok(())
 }
@@ -483,12 +522,21 @@ mod tests {
     fn compact_positions_keep_the_full_low_word_and_reject_out_of_range_cells() {
         let half = RADIX as i32 / 2;
         for high in [-half, -1, 0, half - 1] {
-            let p = GpuPos { hi: [high; 3], lo: [0, u32::MAX, 7] };
+            let p = GpuPos {
+                hi: [high; 3],
+                lo: [0, u32::MAX, 7],
+            };
             let code = packed_high(p).unwrap();
             assert_eq!(code, (high + half) as u32 * (1 + RADIX + RADIX * RADIX));
         }
         for high in [-half - 1, half] {
-            assert!(packed_high(GpuPos { hi: [high, 0, 0], lo: [0; 3] }).is_err());
+            assert!(
+                packed_high(GpuPos {
+                    hi: [high, 0, 0],
+                    lo: [0; 3]
+                })
+                .is_err()
+            );
         }
         let (small, _a) = root_only_asset(Layout::new(1000.0, 2).unwrap());
         let (large, _b) = root_only_asset(Layout::new(80_000_000.0, 2).unwrap());
@@ -504,9 +552,14 @@ mod tests {
             for (i, p) in positions.iter().enumerate() {
                 let end = (i + 1) * step;
                 assert_eq!(&bytes[end - 12..end], bytemuck::bytes_of(&p.lo));
-                if !compact { assert_eq!(&bytes[i * step..end], bytemuck::bytes_of(p)); }
+                if !compact {
+                    assert_eq!(&bytes[i * step..end], bytemuck::bytes_of(p));
+                }
             }
-            assert_eq!(&bytes[positions.len() * step..], bytemuck::cast_slice::<_, u8>(patch.heights()));
+            assert_eq!(
+                &bytes[positions.len() * step..],
+                bytemuck::cast_slice::<_, u8>(patch.heights())
+            );
         }
     }
 
@@ -544,7 +597,13 @@ mod tests {
                 assert_eq!(bytes.len() % 4, 0);
                 if stride == 2 {
                     let packed: &[u16] = bytemuck::cast_slice(bytes);
-                    assert!(packed[..count as usize].iter().copied().map(u32::from).eq(expected));
+                    assert!(
+                        packed[..count as usize]
+                            .iter()
+                            .copied()
+                            .map(u32::from)
+                            .eq(expected)
+                    );
                 } else {
                     assert_eq!(bytes, bytemuck::cast_slice::<_, u8>(&expected));
                 }

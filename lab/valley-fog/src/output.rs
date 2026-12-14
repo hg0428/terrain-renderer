@@ -7,9 +7,18 @@ use shaders::color::tonemap::{Operator, srgb_encode};
 
 /// Writes linear RGB radiance (nits) as a tone-mapped PNG. Exposure multiplies radiance before
 /// the AgX display transform, matching the renderer's colour contract.
-pub fn write_png(path: &Path, pixels: &[Vec3], width: u32, height: u32, exposure: f32) -> std::io::Result<()> {
+pub fn write_png(
+    path: &Path,
+    pixels: &[Vec3],
+    width: u32,
+    height: u32,
+    exposure: f32,
+) -> std::io::Result<()> {
     if pixels.len() != (width * height) as usize {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "pixel count does not match dimensions"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pixel count does not match dimensions",
+        ));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -21,7 +30,8 @@ pub fn write_png(path: &Path, pixels: &[Vec3], width: u32, height: u32, exposure
         bytes.push((mapped.y.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         bytes.push((mapped.z.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
     }
-    image::save_buffer(path, &bytes, width, height, image::ColorType::Rgb8).map_err(std::io::Error::other)
+    image::save_buffer(path, &bytes, width, height, image::ColorType::Rgb8)
+        .map_err(std::io::Error::other)
 }
 
 /// Error statistics in exposure-scaled linear units. The relative denominator has an absolute
@@ -80,23 +90,48 @@ pub fn image_errors(reference: &[Vec3], test: &[Vec3], exposure: f32) -> Vec<f64
 }
 
 /// Aggregate statistics for an error field.
-pub fn error_stats(mut errors: Vec<f64>, reference: &[Vec3], test: &[Vec3], exposure: f32) -> ErrorStats {
+pub fn error_stats(
+    mut errors: Vec<f64>,
+    reference: &[Vec3],
+    test: &[Vec3],
+    exposure: f32,
+) -> ErrorStats {
     errors.sort_by(f64::total_cmp);
     let mean = errors.iter().sum::<f64>() / errors.len().max(1) as f64;
-    let p95 = if errors.is_empty() { 0.0 } else { errors[((errors.len() - 1) * 95) / 100] };
+    let p95 = if errors.is_empty() {
+        0.0
+    } else {
+        errors[((errors.len() - 1) * 95) / 100]
+    };
     let max = errors.last().copied().unwrap_or(0.0);
     let abs_sum: f64 = reference
         .iter()
         .zip(test)
         .map(|(&r, &t)| {
-            ((t.x - r.x).abs().max((t.y - r.y).abs()).max((t.z - r.z).abs()) * exposure) as f64
+            ((t.x - r.x)
+                .abs()
+                .max((t.y - r.y).abs())
+                .max((t.z - r.z).abs())
+                * exposure) as f64
         })
         .sum();
-    ErrorStats { mean, p95, max, mean_absolute: abs_sum / errors.len().max(1) as f64, pixels: errors.len() }
+    ErrorStats {
+        mean,
+        p95,
+        max,
+        mean_absolute: abs_sum / errors.len().max(1) as f64,
+        pixels: errors.len(),
+    }
 }
 
 /// The highest-error pixels, useful because a single aggregate hides silhouette versus volume errors.
-pub fn worst_pixels(reference: &[Vec3], test: &[Vec3], errors: &[f64], width: u32, count: usize) -> Vec<PixelError> {
+pub fn worst_pixels(
+    reference: &[Vec3],
+    test: &[Vec3],
+    errors: &[f64],
+    width: u32,
+    count: usize,
+) -> Vec<PixelError> {
     let mut order: Vec<usize> = (0..errors.len()).collect();
     order.sort_by(|&a, &b| errors[b].total_cmp(&errors[a]));
     order
@@ -114,9 +149,17 @@ pub fn worst_pixels(reference: &[Vec3], test: &[Vec3], errors: &[f64], width: u3
 
 /// Writes a reproducible relative-error heat map. Black is zero, blue/cyan/yellow/white span
 /// 0..1 on a fourth-root scale so both small integration error and rare silhouette failures are visible.
-pub fn write_error_png(path: &Path, errors: &[f64], width: u32, height: u32) -> std::io::Result<()> {
+pub fn write_error_png(
+    path: &Path,
+    errors: &[f64],
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
     if errors.len() != (width * height) as usize {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "error count does not match dimensions"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "error count does not match dimensions",
+        ));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -136,5 +179,49 @@ pub fn write_error_png(path: &Path, errors: &[f64], width: u32, height: u32) -> 
         bytes.push((g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         bytes.push((b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
     }
-    image::save_buffer(path, &bytes, width, height, image::ColorType::Rgb8).map_err(std::io::Error::other)
+    image::save_buffer(path, &bytes, width, height, image::ColorType::Rgb8)
+        .map_err(std::io::Error::other)
+}
+
+/// Error statistics over a selected subset. `keep` is indexed by pixel and typically separates
+/// rays terminated by opaque terrain from rays that leave the demo heightfield.
+pub fn error_stats_subset(
+    errors: &[f64],
+    reference: &[Vec3],
+    test: &[Vec3],
+    exposure: f32,
+    keep: impl Fn(usize) -> bool,
+) -> ErrorStats {
+    let mut selected = Vec::new();
+    let mut abs_sum = 0.0;
+    let mut count = 0usize;
+    for (i, &e) in errors.iter().enumerate() {
+        if !keep(i) {
+            continue;
+        }
+        selected.push(e);
+        count += 1;
+        let r = reference[i];
+        let t = test[i];
+        abs_sum += ((t.x - r.x)
+            .abs()
+            .max((t.y - r.y).abs())
+            .max((t.z - r.z).abs())
+            * exposure) as f64;
+    }
+    selected.sort_by(f64::total_cmp);
+    let mean = selected.iter().sum::<f64>() / selected.len().max(1) as f64;
+    let p95 = if selected.is_empty() {
+        0.0
+    } else {
+        selected[((selected.len() - 1) * 95) / 100]
+    };
+    let max = selected.last().copied().unwrap_or(0.0);
+    ErrorStats {
+        mean,
+        p95,
+        max,
+        mean_absolute: abs_sum / count.max(1) as f64,
+        pixels: count,
+    }
 }

@@ -7,7 +7,13 @@
 
 #![warn(missing_docs)]
 
+mod bloom;
+mod ssao;
+mod taa;
 mod tonemap;
 
+pub use bloom::{Bloom, BloomSettings};
 pub use render_core::shaders::color::tonemap::Operator;
+pub use ssao::Ssao;
+pub use taa::Taa;
 pub use tonemap::{Display, Tonemap};

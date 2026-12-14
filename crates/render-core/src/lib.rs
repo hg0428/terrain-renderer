@@ -48,7 +48,10 @@ mod renderer;
 pub mod space;
 mod view;
 
-pub use feature::{BuildContext, FeatureError, FrameInfo, Phase, PrepareContext, RegisterContext, RenderFeature, ViewTargets};
+pub use feature::{
+    BuildContext, FeatureError, FrameInfo, IndirectOcclusion, MAX_OCCLUSION_VIEWS, Phase,
+    PrepareContext, RegisterContext, RenderFeature, ViewTargets,
+};
 pub use handle::{Allocator, Id, Slots};
 pub use queue::{UpdateQueue, Updates};
 /// The crates render-core's API is made of, re-exported so a feature uses the same versions.

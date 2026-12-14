@@ -6,14 +6,16 @@ use glam::{DMat3, DQuat, DVec3};
 use host::StdIo;
 use lighting::{CascadeConfig, DirectionalLight, Illuminance, Lighting, Source};
 use render_core::determinism::{Seed, SimTime};
-use render_core::gpu::{Device, DeviceDesc, Format, MemoryPool, TextureDesc, TextureUsage};
+use render_core::gpu::{Device, DeviceDesc, Features, Format, MemoryPool, TextureDesc, TextureUsage};
 use render_core::graph::{Attach, FrameGraph, PassContext};
 use render_core::precision::Pose;
 use render_core::{
     BuildContext, Camera, FeatureError, FrameDesc, Phase, Placement, Projection, RegisterContext,
     RenderFeature, Renderer, RendererDesc, SpaceDesc, SpaceMotion, Target, ViewDesc,
 };
-use terrain::{ElevationAsset, Layout, PlanetTerrain, TerrainSettings, SnowState, TerrainSurface, cook};
+use terrain::{
+    ElevationAsset, Layout, PlanetTerrain, SnowState, TerrainSettings, TerrainSurface, cook,
+};
 
 struct Temp(PathBuf);
 
@@ -24,22 +26,34 @@ impl Drop for Temp {
 }
 
 fn elevation_asset(state: Option<SnowState>) -> (Arc<ElevationAsset>, Temp) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let temporary =
-        Temp(std::env::temp_dir().join(format!("terrain-render-{}-{stamp}", std::process::id())));
+    let temporary = Temp(std::env::temp_dir().join(format!(
+        "terrain-render-{}-{stamp}-{seq}",
+        std::process::id()
+    )));
     std::fs::create_dir(&temporary.0).unwrap();
     let directory = temporary.0.join("elevation");
     let layout = Layout::new(150_000.0, 8).unwrap();
     let height = |dir: DVec3| 750.0 * (13.0 * dir.x).sin() * (9.0 * dir.y + dir.z * 14.0).sin();
     if let Some(snow) = state {
-        cook::bake_surface(&directory, layout, 3, |dir| TerrainSurface {
-            // Above the legacy snow line. Authored bare columns must still expose rock.
-            ground_m: 5000.0 + height(dir) as f32,
-            snow,
-        }, |_| true).unwrap();
+        cook::bake_surface(
+            &directory,
+            layout,
+            3,
+            |dir| TerrainSurface {
+                // Above the legacy snow line. Authored bare columns must still expose rock.
+                ground_m: 5000.0 + height(dir) as f32,
+                snow,
+            },
+            |_| true,
+        )
+        .unwrap();
     } else {
         cook::bake(&directory, layout, 3, height, |_| true).unwrap();
     }
@@ -80,24 +94,55 @@ impl RenderFeature for Abort {
 
 #[test]
 fn staged_uploads_are_committed_only_after_submit_and_moving_stitched_views_have_no_holes() {
-    render_crossing(None);
+    render_crossing(None, false);
 }
 
 // A changed vertex stride must preserve seams and deliver authored depth to the lit material.
 #[test]
 fn snow_survives_abandoned_uploads_and_stitched_draws() {
-    let bare = render_crossing(Some(SnowState::BARE));
-    let snow = render_crossing(Some(SnowState {
-        depth_m: 1.25, density_kg_m3: 300.0, grain_radius_m: 0.0003, crust: 0.25,
-    }));
+    let bare = render_crossing(Some(SnowState::BARE), true);
+    let snow = render_crossing(
+        Some(SnowState {
+            depth_m: 1.25,
+            density_kg_m3: 300.0,
+            grain_radius_m: 0.0003,
+            crust: 0.25,
+        }),
+        true,
+    );
     let mean_green = |pixels: &[u8]| {
         pixels.chunks_exact(4).map(|p| f64::from(p[1])).sum::<f64>() / (pixels.len() / 4) as f64
     };
-    assert!(mean_green(&snow) > mean_green(&bare) + 20.0,
-        "authored snow should cover the rocky terrain");
+    assert!(
+        mean_green(&snow) > mean_green(&bare) + 20.0,
+        "authored snow should cover the rocky terrain"
+    );
 }
 
-fn render_crossing(state: Option<SnowState>) -> Vec<u8> {
+// An unconfigured regional frame used to drop all optics and paint a depth ramp.
+#[test]
+fn grain_changes_authored_snow_even_without_a_detail_region() {
+    let draw = |grain_radius_m| {
+        render_crossing(
+            Some(SnowState {
+                depth_m: 0.012,
+                density_kg_m3: 350.0,
+                grain_radius_m,
+                crust: 0.2,
+            }),
+            false,
+        )
+    };
+    let fine = draw(0.00015);
+    let coarse = draw(0.0015);
+    let sum = |pixels: &[u8]| pixels.chunks_exact(4).map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(
+        sum(&fine) > sum(&coarse),
+        "fine grains scatter more light in a thin layer"
+    );
+}
+
+fn render_crossing(state: Option<SnowState>, alpine: bool) -> Vec<u8> {
     let (asset, _archive) = elevation_asset(state);
     let device =
         Device::new(&DeviceDesc::default()).expect("GPU with the common renderer features");
@@ -120,12 +165,22 @@ fn render_crossing(state: Option<SnowState>) -> Vec<u8> {
         shadows: Some(CascadeConfig::default()),
     });
     core.add_feature(lighting).unwrap();
-    let settings = TerrainSettings {
+    let mut settings = TerrainSettings {
         upload_bytes: (asset.layout().patch_len() * if state.is_some() { 36 } else { 20 }) as u64,
         ..TerrainSettings::default()
     };
+    // A GPU-resident cut larger than the CPU cache used to stall at full occupancy.
+    if state.is_none() {
+        settings.heights.height_bytes = asset.layout().patch_len() * 4 * (6 + 4 * 3);
+    }
     let radius = asset.layout().radius();
     let mut feature = PlanetTerrain::new(space, asset, settings);
+    if alpine {
+        let origin = DVec3::new(1.0, 1.0, 0.06).normalize() * radius;
+        feature
+            .set_alpine_region(origin, radius as f32, 0.065)
+            .unwrap();
+    }
     feature.diagnostic_levels = true;
     let terrain = core.add_feature(feature).unwrap();
     let format = Format::Rgba8UnormSrgb;
@@ -156,7 +211,8 @@ fn render_crossing(state: Option<SnowState>) -> Vec<u8> {
                 camera: Camera {
                     placement: Placement {
                         space,
-                        position: radial * (radius + if state.is_some() { 14_000.0 } else { 9_000.0 }),
+                        position: radial
+                            * (radius + if state.is_some() { 14_000.0 } else { 9_000.0 }),
                         rotation: DQuat::from_mat3(&DMat3::from_cols(right, up, radial)),
                     },
                     projection: Projection::Perspective {
@@ -231,6 +287,12 @@ fn render_crossing(state: Option<SnowState>) -> Vec<u8> {
         "the frame path must exercise an exact multi-level seam"
     );
     let report = core.feature(terrain).unwrap().report();
+    if state.is_none() {
+        assert!(
+            report.resident > 6 + 4 * 3,
+            "GPU cut must outgrow the three CPU pages"
+        );
+    }
     assert!(report.deepest >= 2);
     assert!(report.resident_deepest >= report.deepest);
     assert!(report.drawn_error_pixels >= report.selected_error_pixels);
@@ -250,4 +312,193 @@ fn render_crossing(state: Option<SnowState>) -> Vec<u8> {
         "shared direct lighting should illuminate the terrain"
     );
     pixels
+}
+
+// Guards the reference tracer's input: the export must be the drawn cut (every patch, the
+// raster's own stitched index patterns, vertices where the vertex stage puts them), and a
+// frozen cut must not change while the camera moves.
+#[test]
+fn trace_export_is_the_drawn_cut_and_a_frozen_cut_stays() {
+    let state = SnowState {
+        depth_m: 1.25,
+        density_kg_m3: 300.0,
+        grain_radius_m: 0.0003,
+        crust: 0.25,
+    };
+    let (asset, _archive) = elevation_asset(Some(state));
+    let layout = asset.layout();
+    let radius = layout.radius();
+    let device = Device::new(&DeviceDesc::default()).expect("GPU with the common renderer features");
+    let mut core = Renderer::new(&device, RendererDesc::default()).unwrap();
+    let queue = core.queue();
+    let space = queue.create_space(SpaceDesc {
+        label: "planet".into(),
+        parent: None,
+        motion: SpaceMotion::Fixed(Pose::WORLD),
+    });
+    let view = queue.create_view();
+    let lighting = Lighting::with_atlas(512);
+    lighting.queue().create(DirectionalLight {
+        source: Source::Direction { space, toward: DVec3::new(1.0, 1.2, 1.5) },
+        illuminance: Illuminance::Lux(90_000.0),
+        color: [1.0; 3],
+        shadows: Some(CascadeConfig::default()),
+    });
+    core.add_feature(lighting).unwrap();
+    let settings = TerrainSettings {
+        upload_bytes: (layout.patch_len() * 36 * 4) as u64,
+        ..TerrainSettings::default()
+    };
+    let mut feature = PlanetTerrain::new(space, asset, settings);
+    feature
+        .set_alpine_region(DVec3::new(1.0, 1.0, 0.06).normalize() * radius, radius as f32, 0.065)
+        .unwrap();
+    let terrain = core.add_feature(feature).unwrap();
+    let path = if device.caps().features.contains(Features::RAY_QUERY) {
+        Some(core.add_feature(trace::PathTracer::new(trace::PathSettings {
+            samples_per_frame: 1,
+            target_samples: 4,
+            max_bounces: 1,
+            sky_steps: 1,
+            ..trace::PathSettings::default()
+        })).unwrap())
+    } else {
+        None
+    };
+    let format = Format::Rgba8UnormSrgb;
+    core.add_feature(post::Tonemap::new(&[format], post::Display::default())).unwrap();
+    let target = device
+        .create_texture(&TextureDesc::d2(
+            "trace export capture",
+            192,
+            120,
+            format,
+            TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+            MemoryPool::TARGETS,
+        ))
+        .unwrap();
+    let camera_at = |offset: f64| {
+        let radial = DVec3::new(1.0 + offset, 1.0 - offset, 0.06).normalize();
+        let right = DVec3::Z.cross(radial).normalize();
+        let up = radial.cross(right);
+        (radial * (radius + 14_000.0), DQuat::from_mat3(&DMat3::from_cols(right, up, radial)))
+    };
+    let draw = |core: &mut Renderer, idx: u32, offset: f64| {
+        let (position, rotation) = camera_at(offset);
+        core.render(&FrameDesc {
+            time: SimTime(f64::from(idx) / 60.0),
+            seed: Seed(0),
+            views: &[ViewDesc {
+                view,
+                camera: Camera {
+                    placement: Placement { space, position, rotation },
+                    projection: Projection::Perspective { fov_y: 54_f32.to_radians(), near: 1.0 },
+                    ev100: 14.0,
+                },
+                target: Target::Texture(&target),
+                viewport: None,
+                layers: !0,
+            }],
+        })
+    };
+    for i in 0..48 {
+        let rendered = draw(&mut core, i, f64::from(i) * 0.0015 - 0.045).unwrap();
+        assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+    }
+    let held = core.feature(terrain).unwrap().report();
+    assert!(held.stitched > 0 && held.deepest >= 2, "the cut must be mixed resolution");
+
+    // Freeze, move the camera, and export from the new position.
+    core.feature_mut(terrain).unwrap().set_frozen(true);
+    for i in 48..60 {
+        let rendered = draw(&mut core, i, 0.03).unwrap();
+        assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+    }
+    core.feature_mut(terrain).unwrap().request_trace_export(0);
+    let exported = draw(&mut core, 60, 0.03).unwrap();
+    assert_eq!(exported.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+    let frozen = core.feature(terrain).unwrap().report();
+    assert_eq!((frozen.drawn, frozen.resident, frozen.deepest), (held.drawn, held.resident, held.deepest));
+    assert_eq!(frozen.staged_meshes, 0, "a frozen cut stages nothing");
+
+    let geometry = core.feature(terrain).unwrap().trace_geometry().expect("an exported cut");
+    let (vertices, attributes, indices) = (&geometry.vertices, &geometry.attributes, &geometry.indices);
+    let points = (layout.quads() as usize + 1).pow(2);
+    assert_eq!(geometry.vertex_count as usize, held.drawn * points, "every drawn patch is exported");
+    assert!(geometry.triangle_count as u64 <= held.cost_triangles, "stitching only removes triangles");
+    eprintln!(
+        "trace export: {} patches, {} vertices, {} triangles (draw cost {})",
+        held.drawn, geometry.vertex_count, geometry.triangle_count, held.cost_triangles
+    );
+
+    let floats = |bytes: Vec<u8>| bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect::<Vec<_>>();
+    let n = geometry.vertex_count as usize;
+    let positions = floats(device.read_buffer(vertices, 0, n as u64 * 12).unwrap());
+    let attrs = floats(device.read_buffer(attributes, 0, n as u64 * 64).unwrap());
+    let triangles = device.read_buffer(indices, 0, u64::from(geometry.triangle_count) * 12).unwrap();
+    let triangles: Vec<u32> = triangles.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+
+    // Positions are camera relative in world axes: add the camera to get body coordinates, whose
+    // distance from the centre is the sphere plus the separately stored ground plus snow depth.
+    let (camera, _) = camera_at(0.03);
+    let (mut worst, mut farthest) = (0.0f64, 0.0f64);
+    for v in 0..n {
+        let r = DVec3::new(positions[3 * v].into(), positions[3 * v + 1].into(), positions[3 * v + 2].into());
+        farthest = farthest.max(r.length());
+        let p = camera + r;
+        let (height, depth) = (f64::from(attrs[16 * v + 3]), f64::from(attrs[16 * v + 4]));
+        worst = worst.max((p.length() - radius - height - depth).abs());
+        let radial = DVec3::new(attrs[16 * v].into(), attrs[16 * v + 1].into(), attrs[16 * v + 2].into());
+        assert!((radial.length() - 1.0).abs() < 1e-5 && radial.dot(p.normalize()) > 0.999, "radial of vertex {v}");
+    }
+    // Camera-relative f32 positions carry a few spacings at the farthest vertex.
+    let tolerance = 4.0 * f64::from(f32::EPSILON) * farthest;
+    eprintln!("trace export: worst |p| - (R + ground + snow) = {worst:.5} m (tolerance {tolerance:.5}) over {n} vertices");
+    assert!(worst < tolerance, "exported positions disagree with the resident pages by {worst} m");
+
+    // Every patch's triangles are one of the raster's stitch patterns, rebased to its own vertices.
+    let mut patterns = std::collections::HashSet::new();
+    let levels = layout.quads().trailing_zeros() as u8;
+    for code in 0..(u32::from(levels) + 1).pow(4) {
+        let mut mask = terrain::EdgeMask::default();
+        for (k, edge) in lod::Edge::ALL.into_iter().enumerate() {
+            let d = (code / (u32::from(levels) + 1).pow(k as u32)) % (u32::from(levels) + 1);
+            mask = mask.with_difference(edge, d as u8);
+        }
+        patterns.insert(terrain::patch_indices(layout, mask));
+    }
+    let mut per_patch = vec![Vec::new(); held.drawn];
+    for &index in &triangles {
+        assert!((index as usize) < n);
+        per_patch[index as usize / points].push(index % points as u32);
+    }
+    for (p, local) in per_patch.iter().enumerate() {
+        assert!(patterns.contains(local), "patch {p} indices are not a raster index pattern");
+    }
+    assert_eq!(per_patch.iter().map(Vec::len).sum::<usize>(), triangles.len());
+
+    // Guards the production terrain `trace::hit` micro-relief surface link: a descriptor or
+    // interface mismatch fails pipeline creation here rather than first in an explorer capture.
+    if let Some(path) = path {
+        core.feature_mut(path).unwrap().set_geometry(geometry.clone());
+        for i in 61..69 {
+            let rendered = draw(&mut core, i, 0.03).unwrap();
+            assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+        }
+        let tracer = core.feature(path).unwrap();
+        let report = tracer.report();
+        assert_eq!(report.samples, 4);
+        assert_eq!(report.triangles, geometry.triangle_count);
+        let coverage = tracer.read_coverage(&device).unwrap();
+        assert!(coverage.traced > 0, "the acceleration structure missed every primary ray");
+        assert!(
+            u64::from(coverage.disagree) * 100 <= u64::from(coverage.raster),
+            "traced coverage disagrees with the raster: {coverage:?}"
+        );
+        let image = tracer.read_mean(&device).unwrap();
+        assert!(
+            image.mean.iter().any(|m| 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2] > 0.0),
+            "the traced production terrain surface shaded no light"
+        );
+    }
 }

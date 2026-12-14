@@ -29,6 +29,9 @@ bitflags::bitflags! {
         const COPY_DST = 1 << 6;
         /// CPU-readable after a copy (readback). Only combinable with `COPY_DST`.
         const MAP_READ = 1 << 7;
+        /// Vertex or index data a bottom-level acceleration structure is built from
+        /// (`Encoder::build_blas`). Needs `Features::RAY_QUERY`.
+        const BLAS_INPUT = 1 << 8;
     }
 }
 
@@ -44,6 +47,7 @@ impl BufferUsage {
             (BufferUsage::COPY_SRC, wgpu::BufferUsages::COPY_SRC),
             (BufferUsage::COPY_DST, wgpu::BufferUsages::COPY_DST),
             (BufferUsage::MAP_READ, wgpu::BufferUsages::MAP_READ),
+            (BufferUsage::BLAS_INPUT, wgpu::BufferUsages::BLAS_INPUT),
         ] {
             if self.contains(ours) {
                 u |= w;

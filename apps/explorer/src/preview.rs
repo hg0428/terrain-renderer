@@ -11,7 +11,6 @@ use gpu::{
     Primitive, RenderPass, RenderPipeline, RenderPipelineDesc, SampleKind, Shader, StepMode,
     TextureDimension, VertexAttribute, VertexFormat, VertexLayout,
 };
-#[cfg(test)]
 use gpu::{TextureDesc, TextureUsage};
 use render_core::determinism::{Seed, SimTime};
 use render_core::graph::{
@@ -29,6 +28,13 @@ use crate::camera::Camera;
 use crate::scene::{Lighting, MeshKind, Object, Scene};
 
 pub const CAPTURE_FORMAT: Format = Format::Rgba8UnormSrgb;
+/// The target of `--linear`: the view's HDR colour as the renderer holds it (same format).
+pub const LINEAR_FORMAT: Format = ViewTargets::COLOR;
+
+/// The target formats a capture renderer serves; `--linear` adds one more tonemap pipeline set.
+pub fn capture_formats(linear: bool) -> &'static [Format] {
+    if linear { &[CAPTURE_FORMAT, LINEAR_FORMAT] } else { &[CAPTURE_FORMAT] }
+}
 const DEPTH_FORMAT: Format = ViewTargets::DEPTH;
 const SHADOW_SIZE: u32 = 1536;
 
@@ -654,6 +660,7 @@ enum RenderContent {
     Fixtures(FeatureId<FixtureFeature>),
     Planet {
         terrain: FeatureId<terrain::PlanetTerrain>,
+        lighting: FeatureId<lighting::Lighting>,
         lights: lighting::LightQueue,
         sun: lighting::LightId,
         star: SpaceId,
@@ -663,6 +670,10 @@ enum RenderContent {
         sun_direction: glam::DVec3,
         exposure_ev100: f32,
         applied: (f32, bool),
+        /// The reference path tracer, when this renderer was made for one.
+        path: Option<FeatureId<trace::PathTracer>>,
+        /// Switched off for the linear radiance capture, which is taken before bloom.
+        bloom: FeatureId<post::Bloom>,
     },
 }
 
@@ -672,6 +683,7 @@ pub struct PreviewRenderer {
     space: SpaceId,
     window_view: ViewId,
     capture_view: ViewId,
+    tonemap: FeatureId<post::Tonemap>,
 }
 
 impl PreviewRenderer {
@@ -681,6 +693,7 @@ impl PreviewRenderer {
         let fixtures = core.add_feature(FixtureFeature::new(FixtureData::new(scene)?))?;
         let display = post::Display {
             operator: Some(post::Operator::Exponential),
+            ..post::Display::default()
         };
         Self::finish(
             core,
@@ -696,11 +709,14 @@ impl PreviewRenderer {
         scene: &crate::planet::PlanetScene,
         formats: &[Format],
         shadows: bool,
+        path: Option<trace::PathSettings>,
     ) -> Result<Self, FeatureError> {
         let mut core = Renderer::new(
             device,
             RendererDesc {
                 host: scene.host.clone(),
+                // The path tracer jitters within each pixel itself.
+                temporal_jitter: path.is_none(),
                 ..Default::default()
             },
         )?;
@@ -710,7 +726,11 @@ impl PreviewRenderer {
             parent: Some(space),
             motion: SpaceMotion::Driven(scene.sun_pose(0.0)),
         });
-        let lighting = lighting::Lighting::new();
+        let mut lighting = lighting::Lighting::new();
+        lighting.set_hidden_terms(scene.view.hidden_light_terms);
+        if scene.view.virtual_shadows {
+            lighting.set_virtual_shadows(Some(lighting::VirtualShadowConfig::default())).map_err(FeatureError::from)?;
+        }
         let lights = lighting.queue();
         let base_light = scene.sun(star);
         let mut initial = base_light;
@@ -719,25 +739,70 @@ impl PreviewRenderer {
         }
         let sun = lights.create(initial);
         let atmosphere = lights.create_atmosphere(scene.atmosphere(space));
-        // Skylight for shadowed terrain. The sky feature writes this environment's SH each
-        // frame, without the sun disc. Lighting is registered first so opaque sees it this frame.
+        // Skylight for shadowed terrain, written by the sky feature each frame without the sun
+        // disc. Unscaled: the reference path tracer's sky integral is the target, and no scene
+        // gets a boost of its own. Lighting is registered first so opaque sees it this frame.
         let sky_light = lights.create_environment(lighting::EnvironmentDesc {
             space,
             radiance: lighting::Radiance::Atmosphere,
             intensity: 1.0,
         });
         lights.set_default_environment(Some(sky_light));
-        core.add_feature(lighting)?;
-        core.add_feature(sky::Sky::new())?;
+        let lighting = core.add_feature(lighting)?;
+        let mut sky_settings = sky::SkySettings::default();
+        if let Some(fog) = scene.view.valley_fog {
+            sky_settings.valley_fog = sky::ValleyFog {
+                density: fog.density,
+                top_altitude_m: fog.top_altitude_m,
+                falloff_m: fog.falloff_m,
+                min_distance_m: fog.min_distance_m,
+            };
+        }
+        if let Some(cloud) = scene.view.cloud {
+            sky_settings.cloud_layer = lighting::CloudLayer::from(cloud);
+        }
+        let mut sky_feature = sky::Sky::new();
+        sky_feature.set_settings(sky_settings);
+        core.add_feature(sky_feature)?;
         let mut terrain = terrain::PlanetTerrain::new(
             space,
             scene.asset.clone(),
             scene.settings,
         );
+        if let Some(region) = scene.view.alpine {
+            terrain.set_alpine_region(
+                region.origin(scene.asset.layout().radius()), region.radius_m, region.pocket_depth_m,
+            )?;
+        }
+        if let Some(sky_occ) = &scene.sky_occlusion {
+            terrain.set_sky_occlusion(sky_occ.clone());
+        }
+        let rock = scene
+            .view
+            .rock_descriptor()
+            .map_err(FeatureError::from)?;
+        terrain.set_rock(rock);
+        if let Some(form) = scene.view.snow_form {
+            terrain.set_snow_form(form);
+        }
+        terrain.set_snow_enabled(!scene.view.no_snow);
         terrain.diagnostic_levels = scene.diagnostic_levels;
         let terrain = core.add_feature(terrain)?;
+        // The reference replaces surface shading; screen-space occlusion and temporal
+        // resolve would only blur or darken what it computes. Sky, air, bloom and tonemap
+        // run as for raster.
+        let path = match path {
+            Some(settings) => Some(core.add_feature(trace::PathTracer::new(settings))?),
+            None => {
+                core.add_feature(post::Ssao::default())?;
+                core.add_feature(post::Taa::new())?;
+                None
+            }
+        };
+        let bloom = core.add_feature(post::Bloom::default())?;
         let content = RenderContent::Planet {
             terrain,
+            lighting,
             lights,
             sun,
             star,
@@ -747,8 +812,14 @@ impl PreviewRenderer {
             sun_direction: scene.sun_direction(),
             exposure_ev100: scene.exposure_ev100(),
             applied: (0.0, shadows),
+            path,
+            bloom,
         };
-        Self::finish(core, content, space, formats, post::Display::default())
+        let display = match scene.view.display {
+            crate::planet::TerrainDisplay::Photographic => post::Display::photographic(),
+            crate::planet::TerrainDisplay::Neutral => post::Display::default(),
+        };
+        Self::finish(core, content, space, formats, display)
     }
 
     fn create_space(core: &Renderer, label: &str) -> SpaceId {
@@ -776,13 +847,14 @@ impl PreviewRenderer {
             lights.set_view_atmosphere(window_view, Some(*atmosphere));
             lights.set_view_atmosphere(capture_view, Some(*atmosphere));
         }
-        core.add_feature(post::Tonemap::new(formats, display))?;
+        let tonemap = core.add_feature(post::Tonemap::new(formats, display))?;
         Ok(Self {
             core,
             content,
             space,
             window_view,
             capture_view,
+            tonemap,
         })
     }
 
@@ -807,6 +879,17 @@ impl PreviewRenderer {
             .map(terrain::PlanetTerrain::report)
     }
 
+    /// Virtual shadow page counters of the last frame, when virtual shadows are on. Blocks.
+    pub fn virtual_shadow_stats(&self) -> Result<Option<lighting::VsmStats>, FeatureError> {
+        let RenderContent::Planet { lighting, .. } = self.content else {
+            return Ok(None);
+        };
+        match self.core.feature(lighting) {
+            Some(l) => l.virtual_shadow_stats(self.core.device()),
+            None => Ok(None),
+        }
+    }
+
     pub fn toggle_terrain_diagnostic(&mut self) {
         if let RenderContent::Planet { terrain, .. } = self.content
             && let Some(feature) = self.core.feature_mut(terrain)
@@ -827,6 +910,25 @@ impl PreviewRenderer {
         fixtures.data = data;
         self.reset_history();
         Ok(())
+    }
+
+    /// Freezes the terrain cut and exports it for the path tracer next frame. The camera
+    /// must stay where it is: the export is in this view's render space.
+    pub fn start_path_trace(&mut self) -> Result<(), FeatureError> {
+        let RenderContent::Planet { terrain, path: Some(_), .. } = self.content else {
+            return Err("this renderer has no path tracer".into());
+        };
+        let feature = self.core.feature_mut(terrain).ok_or("terrain feature missing")?;
+        feature.set_frozen(true);
+        feature.request_trace_export(0);
+        Ok(())
+    }
+
+    pub fn path_tracer(&self) -> Option<&trace::PathTracer> {
+        let RenderContent::Planet { path: Some(path), .. } = self.content else {
+            return None;
+        };
+        self.core.feature(path)
     }
 
     pub fn reset_history(&self) {
@@ -890,6 +992,13 @@ impl PreviewRenderer {
                 *exposure_ev100 - frame.exposure_stops
             }
         };
+        // Hand a finished export (recorded and submitted last frame) to the path tracer; it
+        // ignores a generation it already has.
+        if let RenderContent::Planet { terrain, path: Some(path), .. } = self.content
+            && let Some(geometry) = self.core.feature(terrain).and_then(terrain::PlanetTerrain::trace_geometry)
+        {
+            self.core.feature_mut(path).ok_or("path tracer missing")?.set_geometry(geometry);
+        }
         let camera = frame.camera.engine_camera(self.space, ev100);
         let report = self.core.render(&FrameDesc {
             time,
@@ -908,6 +1017,61 @@ impl PreviewRenderer {
             return Err(errors.join("\n").into());
         }
         Ok(report)
+    }
+
+    /// Renders `frame` once more into a float target and returns the scene's linear radiance in
+    /// nits, `size.0 * size.1` RGB triples row-major from the top. Bloom is off and the tonemap
+    /// writes its input unchanged (no curve, sharpening or grading), so this is the view's HDR
+    /// colour divided by `pre_exposure` (`1 / (1.2 * 2^EV100)`; the colour buffer holds
+    /// radiance times it). The renderer must have been made with [`LINEAR_FORMAT`] in its formats.
+    pub fn render_linear(
+        &mut self,
+        size: (u32, u32),
+        time: SimTime,
+        frame: Frame,
+        pre_exposure: f32,
+    ) -> Result<Vec<f32>, FeatureError> {
+        let target = self.core.device().create_texture(&TextureDesc::d2(
+            "explorer linear capture",
+            size.0,
+            size.1,
+            LINEAR_FORMAT,
+            TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC,
+            MemoryPool::TARGETS,
+        ))?;
+        let raw = post::Display { operator: None, sharpen: 0.0, contrast: 1.0, saturation: 1.0 };
+        let (view, tonemap) = (self.capture_view, self.tonemap);
+        self.core.feature_mut(tonemap).ok_or("tonemap feature missing")?.set_view(view, Some(raw));
+        let bloom = match self.content {
+            RenderContent::Planet { bloom, .. } => Some(bloom),
+            RenderContent::Fixtures(_) => None,
+        };
+        let bloom_intensity = match bloom {
+            Some(id) => Some(std::mem::replace(
+                &mut self.core.feature_mut(id).ok_or("bloom feature missing")?.settings.intensity,
+                0.0,
+            )),
+            None => None,
+        };
+        let rendered = self.render(Target::Texture(&target), time, frame);
+        // Restore before reporting any error, so the renderer keeps its normal output.
+        if let (Some(id), Some(intensity)) = (bloom, bloom_intensity)
+            && let Some(feature) = self.core.feature_mut(id)
+        {
+            feature.settings.intensity = intensity;
+        }
+        if let Some(feature) = self.core.feature_mut(tonemap) {
+            feature.set_view(view, None);
+        }
+        rendered?;
+        let bytes = self.core.device().read_texture(&target, 0, 0)?;
+        let halves: &[half::f16] = bytemuck::cast_slice(&bytes);
+        let scale = pre_exposure.recip();
+        let mut radiance = Vec::with_capacity(halves.len() / 4 * 3);
+        for texel in halves.chunks_exact(4) {
+            radiance.extend(texel[..3].iter().map(|h| h.to_f32() * scale));
+        }
+        Ok(radiance)
     }
 
     #[cfg(test)]

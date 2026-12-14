@@ -1,0 +1,77 @@
+{
+  "_comment": "Footprints are horizontal estimates only. Inspect cycles per pixel separately from estimated world frequencies. Compare radiance between renders and display statistics between photos.",
+  "regions": [
+    {
+      "label": "09 photo shoulder",
+      "image": "reference-images/real-snow/core-references/09-soft-fresh-drift-mounds.jpg",
+      "box": [
+        2350,
+        1500,
+        2710,
+        1660
+      ],
+      "footprint_mm": 0.4,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "09 photo shade",
+      "image": "reference-images/real-snow/core-references/09-soft-fresh-drift-mounds.jpg",
+      "box": [
+        960,
+        1410,
+        1320,
+        1570
+      ],
+      "footprint_mm": 0.4,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "09 study shoulder",
+      "image": "target/powder-study/study09.radiance.f32",
+      "box": [
+        1250,
+        548,
+        1420,
+        623
+      ],
+      "footprint_mm": 0.61,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "09 extra shoulder",
+      "image": "target/powder-study/extra09.radiance.f32",
+      "box": [
+        1250,
+        548,
+        1420,
+        623
+      ],
+      "footprint_mm": 0.61,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "09 study shade",
+      "image": "target/powder-study/study09.radiance.f32",
+      "box": [
+        270,
+        620,
+        440,
+        695
+      ],
+      "footprint_mm": 0.65,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "09 extra shade",
+      "image": "target/powder-study/extra09.radiance.f32",
+      "box": [
+        270,
+        620,
+        440,
+        695
+      ],
+      "footprint_mm": 0.65,
+      "footprint_is_estimate": true
+    }
+  ]
+}

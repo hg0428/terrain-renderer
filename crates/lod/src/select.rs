@@ -168,6 +168,10 @@ pub struct Selection<K> {
     pub replacements: Vec<K>,
     /// Refinements declined because their complete group would exceed residency.
     pub declined: usize,
+    /// At least one complete split exceeded the draw record limit.
+    pub draw_limited: bool,
+    /// At least one complete split exceeded the triangle limit.
+    pub triangle_limited: bool,
     /// Resident draw set in key order. A parent and its descendants never occur together.
     pub draws: Vec<Draw<K>>,
     /// Work to queue, up to the frame's request budget.
@@ -217,6 +221,12 @@ impl<K: fmt::Debug> fmt::Display for SelectionError<K> {
 
 impl<K: fmt::Debug> std::error::Error for SelectionError<K> {}
 
+struct FrontierEntry<K> {
+    draw: Draw<K>,
+    // Taken on enqueue. A pending or declined group must never be inspected twice.
+    unqueued_cost: Option<DrawCost>,
+}
+
 #[derive(Clone, Copy)]
 struct Candidate<K> {
     draw: Draw<K>,
@@ -263,7 +273,8 @@ pub struct Selector<K> {
     seen: HashSet<K>,
     queue: BinaryHeap<Candidate<K>>,
     requests: BinaryHeap<Reverse<RankedRequest<K>>>,
-    frontier: Vec<Option<Draw<K>>>,
+    frontier: Vec<Option<FrontierEntry<K>>>,
+    support: HashSet<K>,
     children: Vec<Child<K>>,
     selection: Selection<K>,
 }
@@ -277,10 +288,13 @@ impl<K: Ord> Default for Selector<K> {
             queue: BinaryHeap::new(),
             requests: BinaryHeap::new(),
             frontier: Vec::new(),
+            support: HashSet::new(),
             children: Vec::new(),
             selection: Selection {
                 replacements: Vec::new(),
                 declined: 0,
+                draw_limited: false,
+                triangle_limited: false,
                 draws: Vec::new(),
                 requests: Vec::new(),
                 cost: DrawCost::default(),
@@ -307,7 +321,22 @@ impl<K: Copy + Hash + Ord> Selector<K> {
         source: &impl Source<K>,
         quality: Quality,
         budget: Budget,
+        project: impl FnMut(K, &Node) -> Option<f64>,
+    ) -> Result<&Selection<K>, SelectionError<K>> {
+        self.select_with_support(source, quality, budget, project, |_, _| {})
+    }
+
+    /// After projected-error refinement, inspect each distinct visible cut (unordered)
+    /// and nominate low-error draws whose children would support neighboring detail.
+    /// The last inspection sees the returned cut, even at the check limit. Nominations
+    /// share all budgets with ordinary splits and may fail, so callers still need fallback.
+    pub fn select_with_support(
+        &mut self,
+        source: &impl Source<K>,
+        quality: Quality,
+        budget: Budget,
         mut project: impl FnMut(K, &Node) -> Option<f64>,
+        mut inspect_cut: impl FnMut(&[Draw<K>], &mut dyn FnMut(K)),
     ) -> Result<&Selection<K>, SelectionError<K>> {
         if !quality.target_pixels.is_finite()
             || quality.target_pixels <= 0.0
@@ -322,6 +351,8 @@ impl<K: Copy + Hash + Ord> Selector<K> {
         self.frontier.clear();
         self.selection.replacements.clear();
         self.selection.declined = 0;
+        self.selection.draw_limited = false;
+        self.selection.triangle_limited = false;
         self.selection.draws.clear();
         self.selection.requests.clear();
         self.selection.cost = DrawCost::default();
@@ -344,16 +375,47 @@ impl<K: Copy + Hash + Ord> Selector<K> {
             return Err(SelectionError::InsufficientRootBudget(self.selection.cost));
         }
 
-        for _ in 0..budget.checks {
-            let Some(parent) = self.queue.pop() else {
+        let mut remaining = budget.checks;
+        let mut inspected_splits = None;
+        loop {
+            while remaining > 0 {
+                let Some(parent) = self.queue.pop() else {
+                    break;
+                };
+                remaining -= 1;
+                self.consider(source, parent, quality, budget, &mut project)?;
+            }
+            if inspected_splits == Some(self.split_now.len()) {
                 break;
-            };
-            self.consider(source, parent, quality, budget, &mut project)?;
+            }
+            inspected_splits = Some(self.split_now.len());
+            self.selection.draws.clear();
+            self.selection
+                .draws
+                .extend(self.frontier.iter().flatten().map(|entry| entry.draw));
+            self.support.clear();
+            inspect_cut(&self.selection.draws, &mut |key| {
+                self.support.insert(key);
+            });
+            if remaining == 0 || self.support.is_empty() {
+                break;
+            }
+            for (slot, entry) in self.frontier.iter_mut().enumerate() {
+                let Some(entry) = entry else { continue };
+                if self.support.contains(&entry.draw.key)
+                    && let Some(cost) = entry.unqueued_cost.take()
+                {
+                    self.queue.push(Candidate {
+                        draw: entry.draw,
+                        cost,
+                        slot,
+                    });
+                }
+            }
+            if self.queue.is_empty() {
+                break;
+            }
         }
-
-        self.selection
-            .draws
-            .extend(self.frontier.iter().flatten().copied());
         self.selection.draws.sort_unstable_by_key(|draw| draw.key);
         while let Some(Reverse(request)) = self.requests.pop() {
             self.selection.requests.push(request.0);
@@ -396,12 +458,15 @@ impl<K: Copy + Hash + Ord> Selector<K> {
             error_pixels,
         };
         let slot = self.frontier.len();
-        self.frontier.push(Some(draw));
         let threshold = if self.split_last_frame.contains(&child.key) {
             quality.target_pixels * (1.0 - quality.hysteresis)
         } else {
             quality.target_pixels
         };
+        self.frontier.push(Some(FrontierEntry {
+            draw,
+            unqueued_cost: (error_pixels <= threshold).then_some(child.cost),
+        }));
         if error_pixels > threshold {
             self.queue.push(Candidate {
                 draw,
@@ -430,14 +495,26 @@ impl<K: Copy + Hash + Ord> Selector<K> {
             }
             self.children.push(child);
         }
-        if self.children.is_empty() || !improved_cost.fits(budget.draw) {
+        if self.children.is_empty() {
+            return Ok(());
+        }
+        if !improved_cost.fits(budget.draw) {
+            self.selection.draw_limited |= improved_cost.draws > budget.draw.draws;
+            self.selection.triangle_limited |= improved_cost.triangles > budget.draw.triangles;
             return Ok(());
         }
 
-        if self.children.iter().any(|child| child.residency == Residency::Unavailable) {
+        if self
+            .children
+            .iter()
+            .any(|child| child.residency == Residency::Unavailable)
+        {
             return Ok(());
         }
-        let ready = self.children.iter().all(|child| child.residency == Residency::Ready);
+        let ready = self
+            .children
+            .iter()
+            .all(|child| child.residency == Residency::Ready);
         if !ready && budget.requests == 0 {
             return Ok(());
         }
@@ -458,7 +535,10 @@ impl<K: Copy + Hash + Ord> Selector<K> {
             // cannot complete this frame. Reserving it would displace a usable
             // split during a turn. Keep pending and partially admitted groups
             // protected, including any siblings outside the frustum.
-            let mut reserved = self.children.iter().any(|c| c.residency == Residency::Pending);
+            let mut reserved = self
+                .children
+                .iter()
+                .any(|c| c.residency == Residency::Pending);
             for child in self
                 .children
                 .iter()

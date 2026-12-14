@@ -183,7 +183,7 @@ impl ViewBindings {
                 viewport: [v.viewport.x as f32, v.viewport.y as f32, v.viewport.width as f32, v.viewport.height as f32],
                 render_size: [w, h, 1.0 / w, 1.0 / h],
                 exposure: [v.pre_exposure, v.previous_pre_exposure, v.camera.ev100, 0.0],
-                jitter: [0.0; 4],
+                jitter: [v.jitter[0], v.jitter[1], v.previous_jitter[0], v.previous_jitter[1]],
                 ids: [v.temporal_index, flags, v.layers, v.id.index()],
                 seed: frame.seed.random(TAG_VIEW, v.id.index(), 0),
             });

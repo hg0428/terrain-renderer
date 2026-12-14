@@ -227,6 +227,8 @@ mod tests {
             format: render_core::gpu::Format::Rgba8Unorm,
             layers: !0,
             temporal_index: 0,
+            jitter: [0.0; 2],
+            previous_jitter: [0.0; 2],
         }
     }
 

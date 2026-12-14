@@ -4,6 +4,7 @@
 use crate::device::Device;
 use crate::error::{Error, Result};
 use crate::format::{Format, SampleKind};
+use crate::accel::Tlas;
 use crate::resource::{Buffer, BufferUsage, Sampler, TextureDimension, TextureView};
 
 /// Highest pass-set group index callers may use: groups 1 to 3, after the bindless group 0.
@@ -57,6 +58,9 @@ pub enum BindingKind {
     },
     /// A `sampler_comparison` (shadow maps), filled with a [`crate::ComparisonSampler`].
     ComparisonSampler,
+    /// An `acceleration_structure` (ray query), filled with a [`crate::Tlas`]. Compute and
+    /// fragment shaders only. Needs `Features::RAY_QUERY`; the layout is refused without it.
+    AccelerationStructure,
 }
 
 /// Describes a pass-set layout for `Device::create_binding_layout`.
@@ -120,6 +124,9 @@ pub enum Binding<'a> {
     Sampler(&'a Sampler),
     /// A comparison sampler, for a `ComparisonSampler` binding.
     ComparisonSampler(&'a crate::ComparisonSampler),
+    /// A top-level acceleration structure, for an `AccelerationStructure` binding. The set keeps
+    /// it alive; rebuilding or refilling the TLAS later needs no new set.
+    AccelerationStructure(&'a Tlas),
 }
 
 /// A filled pass set. Cheap to clone; keeps its resources alive while any clone exists.
@@ -141,6 +148,9 @@ fn view_dimension(d: TextureDimension) -> wgpu::TextureViewDimension {
 /// Every stage, except that writable storage is not visible to vertex shaders (that needs
 /// `VERTEX_WRITABLE_STORAGE`, which `gpu` does not request).
 fn visibility(kind: BindingKind) -> wgpu::ShaderStages {
+    if kind == BindingKind::AccelerationStructure {
+        return wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE;
+    }
     let writable = matches!(
         kind,
         BindingKind::Storage { read_only: false }
@@ -158,6 +168,9 @@ impl Device {
     /// with `Error::Creation` if wgpu rejects it (e.g. a storage format or access the device
     /// does not support), or `Error::DeviceLost`.
     pub fn create_binding_layout(&self, desc: &BindingLayoutDesc) -> Result<BindingLayout> {
+        if desc.entries.contains(&BindingKind::AccelerationStructure) && !self.shared.caps.features.contains(crate::Features::RAY_QUERY) {
+            return Err(Error::Invalid(format!("binding layout '{}': AccelerationStructure needs Features::RAY_QUERY, which this device lacks", desc.label)));
+        }
         let entries: Vec<wgpu::BindGroupLayoutEntry> = desc
             .entries
             .iter()
@@ -202,6 +215,7 @@ impl Device {
                         wgpu::SamplerBindingType::NonFiltering
                     }),
                     BindingKind::ComparisonSampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    BindingKind::AccelerationStructure => wgpu::BindingType::AccelerationStructure { vertex_return: false },
                 },
             })
             .collect();
@@ -232,6 +246,7 @@ impl Device {
                 (BindingKind::StorageTexture { dimension, format, .. }, Binding::Texture(v)) => v.dimension == *dimension && v.format == *format && v.mips == 1,
                 (BindingKind::Sampler { .. }, Binding::Sampler(_)) => true,
                 (BindingKind::ComparisonSampler, Binding::ComparisonSampler(_)) => true,
+                (BindingKind::AccelerationStructure, Binding::AccelerationStructure(_)) => true,
                 _ => false,
             };
             if !ok {
@@ -256,6 +271,7 @@ impl Device {
                     Binding::Texture(view) => wgpu::BindingResource::TextureView(&view.raw),
                     Binding::Sampler(sampler) => wgpu::BindingResource::Sampler(sampler.raw()),
                     Binding::ComparisonSampler(sampler) => wgpu::BindingResource::Sampler(&sampler.raw),
+                    Binding::AccelerationStructure(tlas) => tlas.raw.as_binding(),
                 },
             })
             .collect();

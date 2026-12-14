@@ -26,7 +26,8 @@ pub(crate) struct Borders {
 
 // Clockwise perimeter, starting at (0,0), each corner exactly once.
 fn perimeter(q: usize) -> impl Iterator<Item = (usize, usize)> {
-    (0..q).map(|x| (x, 0))
+    (0..q)
+        .map(|x| (x, 0))
         .chain((0..q).map(move |y| (q, y)))
         .chain((1..=q).rev().map(move |x| (x, q)))
         .chain((1..=q).rev().map(|y| (0, y)))
@@ -35,7 +36,11 @@ fn perimeter(q: usize) -> impl Iterator<Item = (usize, usize)> {
 fn pack(n: Vec3) -> u32 {
     let p = n / n.abs().element_sum().max(1e-20);
     let fold = |x: f32, y: f32| {
-        let v = if p.z < 0.0 { (1.0 - y.abs()).copysign(x) } else { x };
+        let v = if p.z < 0.0 {
+            (1.0 - y.abs()).copysign(x)
+        } else {
+            x
+        };
         (v * 32767.0).round() as i16 as u16 as u32
     };
     fold(p.x, p.y) | (fold(p.y, p.x) << 16)
@@ -46,11 +51,14 @@ const END: u32 = u32::MAX;
 impl Borders {
     pub fn new(side: usize, slots: usize) -> Self {
         Self {
-            side, points: vec![Point::default(); slots * 4 * (side - 1)],
+            side,
+            points: vec![Point::default(); slots * 4 * (side - 1)],
             heads: HashMap::default(),
-            active: vec![false; slots], wanted: vec![false; slots],
+            active: vec![false; slots],
+            wanted: vec![false; slots],
             words: vec![0; slots * 4 * (side - 1)],
-            dirty: vec![false; slots], ranges: Vec::new(),
+            dirty: vec![false; slots],
+            ranges: Vec::new(),
         }
     }
 
@@ -66,12 +74,25 @@ impl Borders {
             let u = diff(at((x + 1).min(q), y), at(x.saturating_sub(1), y));
             let v = diff(at(x, (y + 1).min(q)), at(x, y.saturating_sub(1)));
             let up = position.to_f64().as_vec3().normalize_or_zero();
-            let mut n = u.normalize_or_zero().cross(v.normalize_or_zero()).normalize_or_zero();
-            if n.dot(up) < 0.0 { n = -n; }
-            if n == Vec3::ZERO { n = up; }
+            let mut n = u
+                .normalize_or_zero()
+                .cross(v.normalize_or_zero())
+                .normalize_or_zero();
+            if n.dot(up) < 0.0 {
+                n = -n;
+            }
+            if n == Vec3::ZERO {
+                n = up;
+            }
             // A corner contributes half as much solid angle as a straight edge.
-            if (x == 0 || x == q) && (y == 0 || y == q) { n *= 0.5; }
-            *out = Point { position, contribution: n, next: END };
+            if (x == 0 || x == q) && (y == 0 || y == q) {
+                n *= 0.5;
+            }
+            *out = Point {
+                position,
+                contribution: n,
+                next: END,
+            };
         }
     }
 
@@ -83,7 +104,10 @@ impl Borders {
             self.points[index as usize].next = self.heads.insert(p.position, index).unwrap_or(END);
             index
         } else {
-            let first = self.heads.get_mut(&p.position).expect("active boundary sample");
+            let first = self
+                .heads
+                .get_mut(&p.position)
+                .expect("active boundary sample");
             if *first == index {
                 *first = p.next;
             } else {
@@ -119,7 +143,9 @@ impl Borders {
 
     pub fn prepare(&mut self, slots: impl Iterator<Item = u32>) {
         self.wanted.fill(false);
-        for slot in slots { self.wanted[slot as usize] = true; }
+        for slot in slots {
+            self.wanted[slot as usize] = true;
+        }
         let len = 4 * (self.side - 1);
         if self.active != self.wanted {
             // Remove all outgoing patches before inserting the new cut.
@@ -139,9 +165,13 @@ impl Borders {
         // updates do not need one staging allocation per affected patch.
         self.ranges.clear();
         for (slot, &dirty) in self.dirty.iter().enumerate() {
-            if !dirty { continue; }
+            if !dirty {
+                continue;
+            }
             let start = slot * len;
-            if let Some(last) = self.ranges.last_mut() && last.end == start {
+            if let Some(last) = self.ranges.last_mut()
+                && last.end == start
+            {
                 last.end += len;
             } else {
                 self.ranges.push(start..start + len);
@@ -150,7 +180,12 @@ impl Borders {
     }
 
     pub fn pending(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        self.ranges.iter().map(|r| ((r.start * 4) as u64, bytemuck::cast_slice(&self.words[r.clone()])))
+        self.ranges.iter().map(|r| {
+            (
+                (r.start * 4) as u64,
+                bytemuck::cast_slice(&self.words[r.clone()]),
+            )
+        })
     }
 
     pub fn commit(&mut self) {
@@ -173,17 +208,22 @@ mod tests {
         let lower = TileKey::new(CubeFace::PosZ, 2, 2, 1).unwrap();
         let cut = [(coarse, 2), (fine, 0), (lower, 1)];
         for (key, slot) in cut {
-            let grid: Vec<_> = (0..25).map(|i| {
-                let d = key.sample(i % 5, i / 5, 4).unwrap();
-                GpuPos::from_f64(d * (1000.0 + 100.0 * (d.y * 13.0).sin())).unwrap()
-            }).collect();
+            let grid: Vec<_> = (0..25)
+                .map(|i| {
+                    let d = key.sample(i % 5, i / 5, 4).unwrap();
+                    GpuPos::from_f64(d * (1000.0 + 100.0 * (d.y * 13.0).sin())).unwrap()
+                })
+                .collect();
             b.cache(slot, &grid);
         }
         b.prepare(cut.into_iter().map(|(_, slot)| slot));
         let first = b.words.clone();
         assert_eq!(first.len(), 3 * 16);
         b.prepare(cut.into_iter().map(|(_, slot)| slot));
-        assert_eq!(b.pending().next().unwrap().1, bytemuck::cast_slice::<_, u8>(&first));
+        assert_eq!(
+            b.pending().next().unwrap().1,
+            bytemuck::cast_slice::<_, u8>(&first)
+        );
         b.commit();
         b.prepare(cut.into_iter().map(|(_, slot)| slot));
         assert!(b.pending().next().is_none());

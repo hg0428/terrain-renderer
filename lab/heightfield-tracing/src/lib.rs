@@ -5,7 +5,7 @@
 //! reference rendering (`render`), and the GPU tap benchmark (`gpu_bench`).
 
 pub mod asset;
+pub mod gpu_bench;
 pub mod heightfield;
 pub mod render;
 pub mod sky;
-pub mod gpu_bench;

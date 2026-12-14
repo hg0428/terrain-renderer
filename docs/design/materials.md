@@ -5,9 +5,10 @@
 ## Built
 
 - **A bounded layer stack.** Every material fills the same surface sample, and lighting consumes only that. The stack follows OpenPBR 1.1: a base that mixes metal, dielectric, subsurface and translucent; then thin film, an absorbing coat, up to two environment layers, and fuzz on top.
+- **Generalized rock plan.** [rock-across-scales.md](rock-across-scales.md) sets out the owner-approved plan for generalized rock geometry, `planet-core` lithology mapping, hybrid micro-detail, cavity/micro-shadow lighting, and environment-layer coupling across all rock types and scales.
 - **Lobes ported from MaterialX**, with energy tested by furnace renders.
 - **Explicit derivatives.** Material code receives values with their screen derivatives and never uses implicit ones.
-- **Snow as the first environment layer.** Snow is a finite Kubelka–Munk scattering slab under a rough dielectric air/ice interface, not a white tint. Coverage is horizontal area coverage with exact linear mixing; depth is physical metres; colour is the optically deep volume albedo. Unsupported environment kinds and malformed active snow are validation errors and render black rather than falling back to another material.
+- **Snow as the first environment layer.** Snow is a finite Kubelka–Munk scattering slab under a rough dielectric air/ice interface, not a white tint. Coverage is horizontal area coverage with exact linear mixing; depth is physical metres; colour is the optically deep volume albedo. The response carries explicit transport scattering, an interface normal and a bounded first-order forward-redistribution strength. Unsupported environment kinds and malformed active snow are validation errors and render black rather than falling back to another material. Reusable procedural limestone/snow material functions exist in `crates/material`. A regional Explorer terrain path now uses them for authored alpine surfaces; final visual acceptance, mesh integration and general material-table dispatch are not complete yet.
 
 ## Direction
 
@@ -22,7 +23,7 @@
 | Layer | Form | Coverage from |
 |---|---|---|
 | Wet film | Thin absorbing coat; darkens porous bases; puddles where thick | Wetness, porosity, flatness |
-| Snow | Scattering slab; filtered glints later | Snow depth, slope, aspect, accumulation state |
+| Snow | Scattering slab; filtered statistical glint/facet response | Snow depth, slope, aspect, accumulation state |
 | Frost | Thin rough scattering layer | Temperature, humidity |
 | Dust, sand | Diffuse or fuzz-like layer | Deposition, upward exposure |
 | Moss, lichen | Fuzz plus diffuse | Moisture, shade |

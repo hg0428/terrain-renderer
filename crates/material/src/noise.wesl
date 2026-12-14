@@ -14,6 +14,18 @@ struct FilteredFbm3 {
 }
 
 const FBM_FOLDED_SLOPE_COEFFICIENT: f32 = 0.35;
+// Largest resolved heightfield slope; keeps procedural normals inside the front hemisphere.
+const MAX_HEIGHTFIELD_SLOPE: f32 = 4.0;
+
+// Reciprocal refined with fused multiply-add in the same sequence as the Rust mirror. Shader
+// division lowering is implementation-specific and noise phase amplifies the difference.
+fn material_refined_reciprocal(x: f32) -> f32 {
+    let y0 = 1.0 / x;
+    let e0 = fma(-x, y0, 1.0);
+    let y1 = fma(y0, e0, y0);
+    let e1 = fma(-x, y1, 1.0);
+    return fma(y1, e1, y1);
+}
 
 fn material_mix1(a: f32, b: f32, t: f32) -> f32 {
     return a * (1.0 - t) + b * t;
@@ -93,6 +105,16 @@ fn material_noise3(p: vec3f, seed: u32) -> Noise3 {
     return Noise3(value, vec3f(gx, gy, gz));
 }
 
+// Sine/cosine of a phase measured in turns, with integer turns removed before the
+// transcendental. Callers keep periodic phases in turns and still multiply derivatives by TAU.
+fn material_periodic_sin_turns(phase: f32) -> f32 {
+    return sin(6.283185307179586 * (phase - floor(phase)));
+}
+
+fn material_periodic_cos_turns(phase: f32) -> f32 {
+    return cos(6.283185307179586 * (phase - floor(phase)));
+}
+
 fn material_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
@@ -103,7 +125,11 @@ fn material_filter_weight(feature_m: f32, footprint_m: f32) -> f32 {
     if footprint_m <= 0.0 {
         return 1.0;
     }
-    return material_smoothstep(1.0, 2.0, feature_m / max(footprint_m, 1e-6));
+    // Reconstruction limit: procedural detail must span several pixels before it can shade
+    // without undersampling moiré. Interpolated lattice noise carries energy above its nominal
+    // wavelength/2, so admitting detail at 1–2 px per wavelength (the previous ramp) froze
+    // swirling nyquist interference patterns into the frame at every distance.
+    return material_smoothstep(2.25, 4.0, feature_m / max(footprint_m, 1e-6));
 }
 
 // Fixed-persistence fractal noise. Removed octaves return their estimated slope variance for
@@ -114,10 +140,15 @@ fn material_filtered_fbm3(p: vec3f, footprint_m: f32, base_scale_m: f32, base_am
     var amplitude = base_amplitude_m;
     for (var i = 0u; i < octaves; i++) {
         let w = material_filter_weight(scale, footprint_m);
-        let n = material_noise3(p / scale, seed + i * 0x9e3779b9u);
-        let centred = n.value * 2.0 - 1.0;
-        out.value += w * amplitude * centred;
-        out.gradient += w * amplitude * 2.0 * n.gradient / scale;
+        if w > 0.0 {
+            // Match the Rust mirror's reciprocal multiplication instead of depending on division lowering.
+            let inv_scale = material_refined_reciprocal(scale);
+            let n = material_noise3(p * inv_scale, seed + i * 0x9e3779b9u);
+            let centred = n.value * 2.0 - 1.0;
+            out.value += w * amplitude * centred;
+            out.gradient += w * amplitude * 2.0 * n.gradient * inv_scale;
+        }
+        // Subpixel octaves still contribute analytic slope energy even when not evaluated.
         let slope = amplitude / scale;
         out.folded_slope_variance += (1.0 - w * w) * slope * slope * FBM_FOLDED_SLOPE_COEFFICIENT;
         scale *= 0.5;

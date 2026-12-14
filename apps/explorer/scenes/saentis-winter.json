@@ -1,0 +1,29 @@
+{
+  "alpine": {
+    "latitude": 47.2494,
+    "longitude": 9.3433,
+    "radius_m": 180000.0,
+    "pocket_depth_m": 0.08
+  },
+  "sky_occlusion_dem": "target/regional-elevation/saentis-mid.f32",
+  "valley_fog": {
+    "density": 0.00022,
+    "top_altitude_m": 1360.0,
+    "falloff_m": 110.0,
+    "min_distance_m": 4500.0
+  },
+  "patch_budget": 3584,
+  "mesh_mib": 80,
+  "shadow_distance_m": 45000.0,
+  "latitude": 47.2485,
+  "longitude": 9.3422,
+  "altitude_m": 2532.0,
+  "heading_degrees": 195.0,
+  "pitch_degrees": -5.2,
+  "vertical_fov_degrees": 38.0,
+  "sun_azimuth_degrees": 136.0,
+  "sun_elevation_degrees": 23.5,
+  "sun_lux": 127500.0,
+  "sun_color": [1.0, 1.0, 1.0],
+  "exposure_ev100": 13.65
+}

@@ -28,6 +28,14 @@ pub enum Phase {
     Cull,
     /// Shadow maps.
     Shadows,
+    /// Opaque depth prepass.
+    Prepass,
+    /// Shadow pages this frame's depth asks for: marking, allocation and drawing of virtual
+    /// shadow map pages, after the prepass and before anything samples them.
+    ShadowPages,
+    /// Depth-only screen-space helpers (GTAO, screen-space shadows) after depth prepass
+    /// and before opaque shading (foundations §2 pass #7).
+    DepthHelpers,
     /// Opaque geometry: depth, visibility, and (forward path) shading into the view's colour.
     Opaque,
     /// Material resolve from a visibility buffer.
@@ -50,10 +58,13 @@ pub enum Phase {
 
 impl Phase {
     /// Every phase, in frame order.
-    pub const ALL: [Phase; 12] = [
+    pub const ALL: [Phase; 15] = [
         Phase::Upload,
         Phase::Cull,
         Phase::Shadows,
+        Phase::Prepass,
+        Phase::ShadowPages,
+        Phase::DepthHelpers,
         Phase::Opaque,
         Phase::Resolve,
         Phase::Lighting,
@@ -67,6 +78,25 @@ impl Phase {
 
     pub(crate) fn bit(self) -> u16 {
         1 << self as u8
+    }
+}
+
+/// Maximum simultaneous views carried by [`IndirectOcclusion`].
+pub const MAX_OCCLUSION_VIEWS: usize = 8;
+
+/// Full-resolution screen-space indirect ambient occlusion (`R8Unorm`, 1 = unoccluded)
+/// published on the frame-graph blackboard in [`Phase::DepthHelpers`] for opaque passes
+/// to attenuate indirect (environment + bounce) light only — never direct sunlight.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IndirectOcclusion {
+    /// Per-view full-resolution `R8Unorm` indirect occlusion textures, indexed by view order.
+    pub views: [Option<TextureRes>; MAX_OCCLUSION_VIEWS],
+}
+
+impl IndirectOcclusion {
+    /// Returns the indirect occlusion texture for `view`, if one was published this frame.
+    pub fn for_view(&self, view: u32) -> Option<TextureRes> {
+        self.views.get(view as usize).copied().flatten()
     }
 }
 

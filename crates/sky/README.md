@@ -96,7 +96,9 @@ The direct horizon band is the main composite cost. It is configurable, but redu
 
 ## Environment SH and multiple views
 
-`Radiance::Atmosphere` projects the sky-view table to band-2 SH every frame with 128 Fibonacci directions. The sun disc is excluded. There is no prefiltered sky probe, so specular reflections use the same SH approximation.
+`Radiance::Atmosphere` turns the sky-view table into two things every frame. The sun disc is excluded from both.
+- Band-2 SH, from 128 Fibonacci directions. Specular reflections read it; there is no prefiltered sky probe.
+- An irradiance table for diffuse light (`lighting::atmosphere::irradiance_tap`): the cosine-weighted mean radiance for 33 zenith angles by 16 azimuths, from 512 directions that each workgroup samples once. The SH can't serve diffuse light: on the Säntis closeup its upward irradiance is 9% above a direct integral of the same sky, and the table is within 0.1% (compared by the path tracer, 2026-12-13). The `sky ambient` pass went from 0.24 to 0.30 ms median on M3 Max with the table (alternating runs, load average about 30).
 
 Atmospheric sky is position-dependent while environment slots are global. If several views share one atmosphere environment, the contract is explicit: the first such view in frame order owns the projection, and every view sharing the slot uses those coefficients. Create separate environments when independent camera positions matter.
 
@@ -105,7 +107,7 @@ Atmospheric sky is position-dependent while environment slots are global. If sev
 - The atmosphere is spherically symmetric and height-only. There is no weather, fog volume, clouds, terrain shadowing in the sky tables, or spectral rendering.
 - Orbital long-surface paths still have about 2.3% worst reconstruction error at the default volume resolution. Increasing `aerial_size.0` reduces it at linear memory cost; the default 64 columns is the measured balance, not a claim of exactness.
 - The sun −4° terminator sky case has about 3.2% error. Surface paths in the same case are about 0.1%.
-- SH ambient is band-2 and view-position dependent as described above. There is no sky probe bake spread over frames.
+- Ambient light describes the sky at the camera, not at the surface. Specular reflections read band-2 SH, which over-represents a bright horizon. There is no sky probe bake spread over frames.
 - Very grazing, optically extinct channels are numerically ill-conditioned in f32; the conformance suite treats differences below 2e-5 exposure-scaled units as noise rather than hiding that fact.
 - Every view owns independent table layers, so multi-view memory and bake cost scale linearly.
 - A full-resolution opaque input copy remains. Removing it requires a graph/target contract change outside this crate.

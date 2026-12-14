@@ -189,6 +189,22 @@ impl StreamingElevation {
         for request in &selected.requests {
             self.touch_path(request.key);
         }
+        self.dispatch(selected)
+    }
+
+    // The renderer has already copied displayed patches and their ancestors
+    // to independent GPU slots. Retaining them here can pin the entire CPU
+    // cache indefinitely. Only pending uploads still need their CPU source.
+    pub(crate) fn request_uploads(&mut self, selected: &Selection<TileKey>) -> usize {
+        for request in &selected.requests {
+            if let Some(page) = self.pages.get_mut(&request.parent) {
+                page.last_use = self.frame;
+            }
+        }
+        self.dispatch(selected)
+    }
+
+    fn dispatch(&mut self, selected: &Selection<TileKey>) -> usize {
         let mut started = 0;
         for request in &selected.requests {
             if self.pending >= self.budget.in_flight {
@@ -208,7 +224,9 @@ impl StreamingElevation {
             self.pages.insert(
                 parent,
                 Entry {
-                    state: State::Pending { started: self.frame },
+                    state: State::Pending {
+                        started: self.frame,
+                    },
                     last_use: self.frame,
                     path_pinned: 0,
                 },
@@ -279,7 +297,9 @@ impl StreamingElevation {
         let candidate = self
             .pages
             .iter()
-            .filter(|(_, page)| page.last_use < self.frame && !matches!(page.state, State::Pending { .. }))
+            .filter(|(_, page)| {
+                page.last_use < self.frame && !matches!(page.state, State::Pending { .. })
+            })
             .min_by_key(|(key, page)| (page.last_use, *key))
             .map(|(&key, _)| key);
         let Some(page) = candidate.and_then(|key| self.pages.remove(&key)) else {

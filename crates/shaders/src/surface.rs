@@ -30,7 +30,11 @@ pub struct Dual3 {
 impl std::ops::Add for Dual2 {
     type Output = Dual2;
     fn add(self, b: Dual2) -> Dual2 {
-        Dual2 { v: self.v + b.v, dx: self.dx + b.dx, dy: self.dy + b.dy }
+        Dual2 {
+            v: self.v + b.v,
+            dx: self.dx + b.dx,
+            dy: self.dy + b.dy,
+        }
     }
 }
 
@@ -38,61 +42,111 @@ impl std::ops::Add for Dual2 {
 impl std::ops::Add for Dual3 {
     type Output = Dual3;
     fn add(self, b: Dual3) -> Dual3 {
-        Dual3 { v: self.v + b.v, dx: self.dx + b.dx, dy: self.dy + b.dy }
+        Dual3 {
+            v: self.v + b.v,
+            dx: self.dx + b.dx,
+            dy: self.dy + b.dy,
+        }
     }
 }
 
 impl Dual2 {
     /// A constant.
     pub fn constant(v: Vec2) -> Self {
-        Dual2 { v, dx: Vec2::ZERO, dy: Vec2::ZERO }
+        Dual2 {
+            v,
+            dx: Vec2::ZERO,
+            dy: Vec2::ZERO,
+        }
     }
     /// `dual2_scale`.
     pub fn scale(self, s: f32) -> Self {
-        Dual2 { v: self.v * s, dx: self.dx * s, dy: self.dy * s }
+        Dual2 {
+            v: self.v * s,
+            dx: self.dx * s,
+            dy: self.dy * s,
+        }
     }
     /// `dual2_scale2`.
     pub fn scale2(self, s: Vec2) -> Self {
-        Dual2 { v: self.v * s, dx: self.dx * s, dy: self.dy * s }
+        Dual2 {
+            v: self.v * s,
+            dx: self.dx * s,
+            dy: self.dy * s,
+        }
     }
     /// `dual2_offset`.
     pub fn offset(self, o: Vec2) -> Self {
-        Dual2 { v: self.v + o, ..self }
+        Dual2 {
+            v: self.v + o,
+            ..self
+        }
     }
     /// `dual2_affine`: `m · a + o`.
     pub fn affine(self, m: Mat2, o: Vec2) -> Self {
-        Dual2 { v: m * self.v + o, dx: m * self.dx, dy: m * self.dy }
+        Dual2 {
+            v: m * self.v + o,
+            dx: m * self.dx,
+            dy: m * self.dy,
+        }
     }
 }
 
 impl Dual3 {
     /// A constant.
     pub fn constant(v: Vec3) -> Self {
-        Dual3 { v, dx: Vec3::ZERO, dy: Vec3::ZERO }
+        Dual3 {
+            v,
+            dx: Vec3::ZERO,
+            dy: Vec3::ZERO,
+        }
     }
     /// `dual3_scale`.
     pub fn scale(self, s: f32) -> Self {
-        Dual3 { v: self.v * s, dx: self.dx * s, dy: self.dy * s }
+        Dual3 {
+            v: self.v * s,
+            dx: self.dx * s,
+            dy: self.dy * s,
+        }
     }
     /// `dual3_offset`.
     pub fn offset(self, o: Vec3) -> Self {
-        Dual3 { v: self.v + o, ..self }
+        Dual3 {
+            v: self.v + o,
+            ..self
+        }
     }
     /// `dual3_transform`.
     pub fn transform(self, m: Mat3) -> Self {
-        Dual3 { v: m * self.v, dx: m * self.dx, dy: m * self.dy }
+        Dual3 {
+            v: m * self.v,
+            dx: m * self.dx,
+            dy: m * self.dy,
+        }
     }
     /// `dual3_yz`: the projection along x.
     pub fn yz(self) -> Dual2 {
-        Dual2 { v: Vec2::new(self.v.y, self.v.z), dx: Vec2::new(self.dx.y, self.dx.z), dy: Vec2::new(self.dy.y, self.dy.z) }
+        Dual2 {
+            v: Vec2::new(self.v.y, self.v.z),
+            dx: Vec2::new(self.dx.y, self.dx.z),
+            dy: Vec2::new(self.dy.y, self.dy.z),
+        }
     }
     /// `dual3_zx`: the projection along y.
     pub fn zx(self) -> Dual2 {
-        Dual2 { v: Vec2::new(self.v.z, self.v.x), dx: Vec2::new(self.dx.z, self.dx.x), dy: Vec2::new(self.dy.z, self.dy.x) }
+        Dual2 {
+            v: Vec2::new(self.v.z, self.v.x),
+            dx: Vec2::new(self.dx.z, self.dx.x),
+            dy: Vec2::new(self.dy.z, self.dy.x),
+        }
     }
     /// `dual3_xy`: the projection along z.
     pub fn xy(self) -> Dual2 {
-        Dual2 { v: self.v.truncate(), dx: self.dx.truncate(), dy: self.dy.truncate() }
+        Dual2 {
+            v: self.v.truncate(),
+            dx: self.dx.truncate(),
+            dy: self.dy.truncate(),
+        }
     }
     /// `dual3_footprint`: the pixel's footprint on the surface, metres.
     pub fn footprint(self) -> f32 {
@@ -215,7 +269,11 @@ pub struct EnvLayer {
     pub ior: f32,
     pub thickness: f32,
     pub normal: Vec3,
+    /// Transport-filtered snow normal. Zero inherits the interface normal.
+    pub volume_normal: Vec3,
     pub scattering: f32,
+    /// Signed angular redistribution from the resolved grain population.
+    pub grain_forward: f32,
     pub forward: f32,
 }
 
@@ -223,11 +281,20 @@ impl EnvLayer {
     /// A snow layer at the reference ice IOR (OpenPBR's snow example uses 1.31), with the
     /// canonical reference transport scattering coefficient and no first-order forward correction.
     pub fn snow(coverage: f32, color: Vec3, roughness: f32, thickness: f32) -> Self {
-        Self::snow_optics(coverage, color, roughness, thickness, Vec3::ZERO, crate::pbr::layered::SNOW_SCATTERING_COEFFICIENT, 0.0)
+        Self::snow_optics(
+            coverage,
+            color,
+            roughness,
+            thickness,
+            Vec3::ZERO,
+            crate::pbr::layered::SNOW_SCATTERING_COEFFICIENT,
+            0.0,
+        )
     }
 
-    /// A snow layer with explicit optical response fields. `normal == Vec3::ZERO` inherits the
-    /// geometry normal; `scattering` is in inverse metres; `forward` is in `[0, 1]`.
+    /// A snow layer with explicit optical response fields. `normal` at or below the reliable
+    /// normalization threshold (squared length 1e-12, including zero) inherits the geometry
+    /// normal; `scattering` is in inverse metres; `forward` is in `[0, 1]`.
     pub fn snow_optics(
         coverage: f32,
         color: Vec3,
@@ -245,7 +312,9 @@ impl EnvLayer {
             ior: 1.31,
             thickness,
             normal,
+            volume_normal: Vec3::ZERO,
             scattering,
+            grain_forward: 0.0,
             forward,
         }
     }
@@ -298,7 +367,7 @@ pub enum EnvironmentLayerError {
         /// The offending value.
         value: f32,
     },
-    /// A snow interface-normal component is NaN or infinite.
+    /// A snow interface or volume normal component is NaN or infinite.
     InvalidNormal {
         /// Zero for `env0`, one for `env1`.
         layer: usize,
@@ -314,7 +383,7 @@ pub enum EnvironmentLayerError {
         /// The offending value.
         value: f32,
     },
-    /// Snow forward redistribution is NaN, infinite, or outside [0, 1].
+    /// Snow forward redistribution or its sum with grain variation is invalid.
     InvalidForward {
         /// Zero for `env0`, one for `env1`.
         layer: usize,
@@ -374,7 +443,7 @@ impl std::fmt::Display for EnvironmentLayerError {
             ),
             EnvironmentLayerError::InvalidForward { layer, value } => write!(
                 f,
-                "env{layer} snow forward redistribution {value} is outside [0, 1] or not finite"
+                "env{layer} snow forward redistribution {value} is outside its valid range or not finite"
             ),
         }
     }
@@ -433,7 +502,13 @@ pub fn validate_environment_layer(
             value: env.thickness,
         });
     }
-    for (channel, value) in env.normal.to_array().into_iter().enumerate() {
+    for (channel, value) in env
+        .normal
+        .to_array()
+        .into_iter()
+        .chain(env.volume_normal.to_array())
+        .enumerate()
+    {
         if !value.is_finite() {
             return Err(EnvironmentLayerError::InvalidNormal {
                 layer,
@@ -448,10 +523,14 @@ pub fn validate_environment_layer(
             value: env.scattering,
         });
     }
-    if !env.forward.is_finite() || !(0.0..=1.0).contains(&env.forward) {
+    if !(0.0..=1.0).contains(&env.forward) {
+        return Err(EnvironmentLayerError::InvalidForward { layer, value: env.forward });
+    }
+    let total_forward = env.forward + env.grain_forward;
+    if !(-1.0..=1.0).contains(&total_forward) {
         return Err(EnvironmentLayerError::InvalidForward {
             layer,
-            value: env.forward,
+            value: total_forward,
         });
     }
     Ok(())
@@ -520,9 +599,29 @@ pub struct SurfaceSample {
 impl SurfaceSample {
     /// `surface_default`: OpenPBR v1.1.2's defaults at a geometry, no optional layers.
     pub fn openpbr_default(position: Vec3, normal: Vec3, tangent: Vec3) -> Self {
-        let env = EnvLayer { kind: env::NONE, coverage: 0.0, color: Vec3::ONE, roughness: 0.0, ior: 1.33, thickness: 0.0, normal: Vec3::ZERO, scattering: crate::pbr::layered::SNOW_SCATTERING_COEFFICIENT, forward: 0.0 };
+        let env = EnvLayer {
+            kind: env::NONE,
+            coverage: 0.0,
+            color: Vec3::ONE,
+            roughness: 0.0,
+            ior: 1.33,
+            thickness: 0.0,
+            normal: Vec3::ZERO,
+            volume_normal: Vec3::ZERO,
+            scattering: crate::pbr::layered::SNOW_SCATTERING_COEFFICIENT,
+            grain_forward: 0.0,
+            forward: 0.0,
+        };
         SurfaceSample {
-            geom: Geometry { position, normal, tangent, geometric_normal: normal, coat_normal: normal, opacity: 1.0, thin_walled: false },
+            geom: Geometry {
+                position,
+                normal,
+                tangent,
+                geometric_normal: normal,
+                coat_normal: normal,
+                opacity: 1.0,
+                thin_walled: false,
+            },
             base: BaseSlab {
                 weight: 1.0,
                 color: Vec3::splat(0.8),
@@ -547,11 +646,26 @@ impl SurfaceSample {
                 subsurface_radius_scale: Vec3::new(1.0, 0.5, 0.25),
                 subsurface_scatter_anisotropy: 0.0,
             },
-            thin_film: ThinFilm { weight: 0.0, thickness: 0.5, ior: 1.4 },
-            coat: Coat { weight: 0.0, color: Vec3::ONE, roughness: 0.0, anisotropy: 0.0, ior: 1.6, darkening: 1.0 },
+            thin_film: ThinFilm {
+                weight: 0.0,
+                thickness: 0.5,
+                ior: 1.4,
+            },
+            coat: Coat {
+                weight: 0.0,
+                color: Vec3::ONE,
+                roughness: 0.0,
+                anisotropy: 0.0,
+                ior: 1.6,
+                darkening: 1.0,
+            },
             env0: env,
             env1: env,
-            fuzz: Fuzz { weight: 0.0, color: Vec3::ONE, roughness: 0.5 },
+            fuzz: Fuzz {
+                weight: 0.0,
+                color: Vec3::ONE,
+                roughness: 0.5,
+            },
             emission: Vec3::ZERO,
             ids: SampleIds::default(),
             profile: 0,

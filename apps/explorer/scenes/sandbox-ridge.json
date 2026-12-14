@@ -1,0 +1,29 @@
+{
+  "alpine": {
+    "latitude": 46.85,
+    "longitude": 8.1,
+    "radius_m": 30000.0,
+    "pocket_depth_m": 0.08
+  },
+  "sky_occlusion_dem": "target/sandbox/rasters/mid.f32",
+  "patch_budget": 1792,
+  "mesh_mib": 48,
+  "shadow_distance_m": 30000.0,
+  "first_shadow_split_m": 60.0,
+  "sun_azimuth_degrees": 140.0,
+  "sun_elevation_degrees": 22.0,
+  "sun_lux": 127500.0,
+  "sun_color": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "exposure_ev100": 13.55,
+  "latitude": 46.814747,
+  "longitude": 8.162987,
+  "altitude_m": 2976.0,
+  "ground_clearance_m": 25.0,
+  "heading_degrees": 300.0,
+  "pitch_degrees": -14.0,
+  "vertical_fov_degrees": 60.0
+}

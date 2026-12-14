@@ -1,0 +1,45 @@
+{
+  "_comment": "footprint_mm values marked footprint_is_estimate are guesses from the scene, not measurements: ref 12 assumes ~15 m to the lit foreground with a wide lens (horizontal FOV ~75 deg across 3840 px); ref 09 assumes a ~1.7 m wide field of view across 3500 px; closeup-e assumes the camera ~2 m above the snow (not read from the scene) with the box rows ~4 m away at ~30 deg below the horizon, 45 deg vertical FOV over 1080 px.",
+  "band_cpp": [
+    0.02,
+    0.25
+  ],
+  "regions": [
+    {
+      "label": "ref 12 lit foreground",
+      "image": "reference-images/real-snow/all/12-wind-scoop-around-trees.jpg",
+      "box": [
+        20,
+        1920,
+        420,
+        2120
+      ],
+      "footprint_mm": 6.0,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "ref 09 drift mound",
+      "image": "reference-images/real-snow/all/09-soft-fresh-drift-mounds.jpg",
+      "box": [
+        2100,
+        1580,
+        2600,
+        1830
+      ],
+      "footprint_mm": 0.5,
+      "footprint_is_estimate": true
+    },
+    {
+      "label": "ours closeup-e foreground",
+      "image": "target/saentis/scales/closeup-e.png",
+      "box": [
+        500,
+        800,
+        1200,
+        1060
+      ],
+      "footprint_mm": 3.0,
+      "footprint_is_estimate": true
+    }
+  ]
+}

@@ -67,7 +67,7 @@ if [ -d "$terrain" ]; then
     cargo run -q --release -p explorer --bin compare-captures -- --photo \
         reference-images/snow-covered-alpine-ridge-panorama.png "$out/snow-panorama.png" \
         apps/explorer/scenes/summit-regions.json "$out/summit-sheet.png" > "$out/summit-measures.json"
-    step "frame budget (25 ms on the GPU)"
+    step "frame budget: every frame after startup within 25 ms (40 fps), CPU and GPU"
     python3 - "$out/snow-panorama.capture.json" "$out/pressure-12.capture.json" "$out/pressure-6.capture.json" "$out/holdout.capture.json" <<'PY'
 import json, sys
 # Regression bounds for this specific cooked view and grid. These check lost
@@ -104,6 +104,16 @@ for path in sys.argv[1:]:
         print(f"{path} {phase} minimum {low} patches, final error {hold[-1]['drawn_error_pixels']:.2f} px")
         if low < min_patches or hold[-1]["drawn_error_pixels"] > max_error:
             sys.exit(f"{path} summit detail regression")
+    # 40 fps is a promise about every frame a user sees, not the median: one frame over 25 ms
+    # after startup is a visible hitch. Startup is reported apart until it has its own budget.
+    late = [r for r in rows if r["phase"] != "startup"]
+    start = [r for r in rows if r["phase"] == "startup"]
+    over = [r["frame"] for r in late if max(r["cpu_ms"]["total"], r["gpu_ms"]) > 25.0]
+    worst = max(max(r["cpu_ms"]["total"], r["gpu_ms"]) for r in late)
+    print(f"{path} after startup: {len(late)} frames, worst {worst:.2f} ms, {len(over)} over 25 ms; "
+          f"startup: {len(start)} frames, worst {max(max(r['cpu_ms']['total'], r['gpu_ms']) for r in start):.2f} ms")
+    if over:
+        sys.exit(f"{path} frames over 25 ms after startup: {over[:10]}")
 d = json.load(open(sys.argv[1]))
 cpu = d["timing"]["cpu"]["total_ms"]
 gpu = (d["timing"].get("gpu") or {}).get("total_ms")
@@ -116,8 +126,6 @@ if quiet:
     print(f"heap allocations per quiet frame: median {quiet['median']} over {quiet['frames']} frames")
 if not gpu:
     sys.exit("no GPU timing in the capture report")
-if gpu["p50_ms"] > 25.0:
-    sys.exit(f"GPU p50 {gpu['p50_ms']:.2f} ms is over the 25 ms frame budget")
 PY
     echo
     echo "check passed; captures and their .capture.json files are in $out"

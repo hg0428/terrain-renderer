@@ -9,11 +9,25 @@ use render_core::graph::{BufferRes, PassBinding, TextureRes};
 use crate::cascade::{Cascades, MAX_CASCADES};
 
 /// Bumped whenever a struct or binding in `lights.wesl` changes. 2: environments, probes and the
-/// atmosphere bindings (decision 0010).
-pub const LAYOUT_VERSION: u32 = 2;
+/// atmosphere bindings (decision 0010). 3: the environments' irradiance tables. 4: virtual
+/// shadow maps (bindings 8 to 10, `LightRecord::vsm`).
+pub const LAYOUT_VERSION: u32 = 4;
 
 /// The WGSL module `lighting::lights`.
 pub const LIGHTS_WGSL: &str = include_str!("lights.wesl");
+
+/// Adds the lighting modules other features link against to a shader library:
+/// `lighting::lights` and what it imports (`lighting::atmosphere`, `lighting::cloud`,
+/// `lighting::vsm`), and `lighting::vsm_page` for features drawing virtual shadow pages. Any
+/// feature that links lighting code calls it in `register` (adding the same text twice changes
+/// nothing), so a new import in `lights.wesl` reaches every user at once.
+pub fn add_modules(shaders: &mut render_core::ShaderLibrary) {
+    shaders.add("lighting::lights", LIGHTS_WGSL);
+    shaders.add("lighting::atmosphere", ATMOSPHERE_WGSL);
+    shaders.add("lighting::cloud", crate::cloud::CLOUD_WGSL);
+    shaders.add("lighting::vsm", VSM_WGSL);
+    shaders.add("lighting::vsm_page", VSM_PAGE_WGSL);
+}
 
 /// The WGSL module `lighting::probe` (probe baking compute passes).
 pub const PROBE_WGSL: &str = include_str!("probe.wesl");
@@ -24,12 +38,24 @@ pub const ATMOSPHERE_WGSL: &str = include_str!("atmosphere.wesl");
 /// The WGSL module `lighting::atmosphere_bake` (the transmittance and multiscattering LUT bakes).
 pub const ATMOSPHERE_BAKE_WGSL: &str = include_str!("atmosphere_bake.wesl");
 
+/// The WGSL module `lighting::vsm` (virtual shadow map layouts and page arithmetic).
+pub const VSM_WGSL: &str = include_str!("vsm.wesl");
+
+/// The WGSL module `lighting::vsm_mark` (page requests from depth).
+pub const VSM_MARK_WGSL: &str = include_str!("vsm_mark.wesl");
+
+/// The WGSL module `lighting::vsm_alloc` (page allocation and reset).
+pub const VSM_ALLOC_WGSL: &str = include_str!("vsm_alloc.wesl");
+
+/// The WGSL module `lighting::vsm_page` (drawing casters into pages, and clearing them).
+pub const VSM_PAGE_WGSL: &str = include_str!("vsm_page.wesl");
+
 /// Group 2 of lit passes: light ranges, light records, the shadow atlas, environments, probes,
-/// and the atmospheres (transmittance tables, parameters with each view's place in them,
-/// multiple-scattering tables). Lit features create their own layout from these entries (wgpu
+/// the atmospheres (transmittance tables, parameters with each view's place in them,
+/// multiple-scattering tables), and the virtual shadow maps (parameters, page tables, pool). Lit features create their own layout from these entries (wgpu
 /// deduplicates equal layouts) and fill it with [`LightingFrame::bindings`]; their passes
 /// declare the reads with [`LightingFrame::declare`].
-pub const GROUP2_ENTRIES: [BindingKind; 8] = [
+pub const GROUP2_ENTRIES: [BindingKind; 11] = [
     BindingKind::Storage { read_only: true },
     BindingKind::Storage { read_only: true },
     BindingKind::Texture { sample: SampleKind::Depth, dimension: TextureDimension::D2 },
@@ -38,6 +64,18 @@ pub const GROUP2_ENTRIES: [BindingKind; 8] = [
     BindingKind::Texture { sample: SampleKind::Float { filterable: true }, dimension: TextureDimension::D2Array },
     BindingKind::Storage { read_only: true },
     BindingKind::Texture { sample: SampleKind::Float { filterable: true }, dimension: TextureDimension::D2Array },
+    BindingKind::Storage { read_only: true },
+    BindingKind::Storage { read_only: true },
+    BindingKind::Texture { sample: SampleKind::Depth, dimension: TextureDimension::D2 },
+];
+
+/// Group 2 of a pipeline drawing casters into virtual shadow pages (`lighting::vsm_page`): the
+/// parameters, this frame's page list (`cull::bin` format) and its draw records. Filled with
+/// [`VsmFrame::page_bindings`].
+pub const VSM_PAGE_ENTRIES: [BindingKind; 3] = [
+    BindingKind::Storage { read_only: true },
+    BindingKind::Storage { read_only: true },
+    BindingKind::Storage { read_only: true },
 ];
 
 /// The part of group 2 a shadow caster that reads light records needs (ranges and records),
@@ -76,8 +114,10 @@ pub struct LightRecordGpu {
     pub cascade_count: u32,
     /// [`LIGHT_TRANSMITTED`].
     pub flags: u32,
+    /// Its virtual shadow map clipmap, or [`crate::vsm::NO_CLIPMAP`] (cascades, if any).
+    pub vsm: u32,
     /// Padding.
-    pub pad: [u32; 3],
+    pub pad: [u32; 2],
     /// The cascades.
     pub cascades: [ShadowCascadeGpu; MAX_CASCADES],
 }
@@ -127,8 +167,10 @@ pub struct LightingHeaderGpu {
     pub filter_sampler: u32,
     /// Mips of each probe cube.
     pub probe_mips: u32,
+    /// [`light_terms`](crate::light_terms) bits left out of surface lighting.
+    pub hidden_terms: u32,
     /// Padding.
-    pub pad: [u32; 2],
+    pub pad: u32,
 }
 
 /// `EnvironmentSlot` in `lights.wesl` (64 bytes).
@@ -139,10 +181,12 @@ pub struct EnvironmentSlotGpu {
     pub env_from_render: [[f32; 4]; 3],
     /// Probe cube, or −1.
     pub probe: i32,
-    /// Multiplies SH and probe radiance.
+    /// Multiplies SH, probe and irradiance table.
     pub intensity: f32,
+    /// 1: diffuse light reads the irradiance table (`Atmosphere` sources), not the SH.
+    pub irradiance_table: u32,
     /// Padding.
-    pub pad: [u32; 2],
+    pub pad: u32,
 }
 
 /// Value of a view's environment slot when it has none.
@@ -157,8 +201,21 @@ pub const ENVIRONMENT_SH_BYTES: u64 = 9 * 16;
 /// Byte offset of the bake records (one `vec4u` per environment, written by the probe bake).
 pub const ENVIRONMENT_BAKE_OFFSET: u64 = ENVIRONMENT_SH_OFFSET + crate::environment::MAX_ENVIRONMENTS as u64 * ENVIRONMENT_SH_BYTES;
 
+/// vec4f entries of one environment's irradiance table: two axes, then 33 zenith angles by 16
+/// azimuths (`IRRADIANCE_STRIDE` in `lighting::atmosphere`).
+pub const ENVIRONMENT_IRRADIANCE_ENTRIES: u32 = 2 + 33 * 16;
+
+/// Byte offset of the irradiance tables (after the bake records), written by the `sky` crate.
+pub const ENVIRONMENT_IRRADIANCE_OFFSET: u64 = ENVIRONMENT_BAKE_OFFSET + crate::environment::MAX_ENVIRONMENTS as u64 * 16;
+
+/// Bytes of one environment's irradiance table.
+pub const ENVIRONMENT_IRRADIANCE_BYTES: u64 = ENVIRONMENT_IRRADIANCE_ENTRIES as u64 * 16;
+
 /// Size of the environments buffer.
-pub const ENVIRONMENTS_BYTES: u64 = ENVIRONMENT_BAKE_OFFSET + crate::environment::MAX_ENVIRONMENTS as u64 * 16;
+pub const ENVIRONMENTS_BYTES: u64 = ENVIRONMENT_IRRADIANCE_OFFSET + crate::environment::MAX_ENVIRONMENTS as u64 * ENVIRONMENT_IRRADIANCE_BYTES;
+
+// `IRRADIANCE_BASE` in sky's sky_sh.wesl counts vec4s.
+const _: () = assert!(ENVIRONMENT_IRRADIANCE_OFFSET == 16 * (16 * 4 + 16 * 9 + 16));
 
 // `BAKE_RECORDS` in probe.wesl counts u32s.
 const _: () = assert!(ENVIRONMENT_BAKE_OFFSET == 4 * (16 * 16 + 16 * 9 * 4));
@@ -191,11 +248,17 @@ pub struct LightingFrame {
     pub atmospheres: BufferRes,
     /// Multiple-scattering tables, one layer per atmosphere.
     pub multiscattering: TextureRes,
+    /// Virtual shadow map parameters (`VsmParams`).
+    pub vsm_params: BufferRes,
+    /// Virtual shadow map page tables (entries, then their frame stamps).
+    pub vsm_table: BufferRes,
+    /// The physical page pool (`Depth32Float`, reversed: larger is nearer the light).
+    pub vsm_pool: TextureRes,
 }
 
 impl LightingFrame {
     /// Group 2, in [`GROUP2_ENTRIES`] order, for `PassContext::binding_set`.
-    pub fn bindings(&self) -> [PassBinding; 8] {
+    pub fn bindings(&self) -> [PassBinding; 11] {
         [
             PassBinding::Buffer(self.ranges),
             PassBinding::Buffer(self.records),
@@ -205,6 +268,9 @@ impl LightingFrame {
             PassBinding::SampledTexture(self.transmittance),
             PassBinding::Buffer(self.atmospheres),
             PassBinding::SampledTexture(self.multiscattering),
+            PassBinding::Buffer(self.vsm_params),
+            PassBinding::Buffer(self.vsm_table),
+            PassBinding::SampledTexture(self.vsm_pool),
         ]
     }
 
@@ -224,6 +290,41 @@ impl LightingFrame {
             .sample(self.transmittance)
             .buffer(self.atmospheres, StorageRead)
             .sample(self.multiscattering)
+            .buffer(self.vsm_params, StorageRead)
+            .buffer(self.vsm_table, StorageRead)
+            .sample(self.vsm_pool)
+    }
+}
+
+/// This frame's virtual shadow pages to draw, on the blackboard from the `ShadowPages` phase
+/// (after lighting's mark, allocate and clear passes). A feature whose geometry casts shadows
+/// bins its casters into `list` with `cull::Binner` (`BinFrame::list`, `list_capacity`) and
+/// draws the instances into `pool` (depth `Keep`, compare greater, write on) with a pipeline
+/// whose group 2 is [`VSM_PAGE_ENTRIES`], placing vertices with `vsm_page_vertex`.
+#[derive(Clone, Copy, Debug)]
+pub struct VsmFrame {
+    /// `VsmParams`.
+    pub params: BufferRes,
+    /// The pages to draw (`cull::bin` list: header, spaces, rectangles).
+    pub list: BufferRes,
+    /// Per listed page what drawing needs (`vec4u`).
+    pub info: BufferRes,
+    /// Rectangles the list holds.
+    pub list_capacity: u32,
+    /// The physical page pool.
+    pub pool: TextureRes,
+}
+
+impl VsmFrame {
+    /// [`VSM_PAGE_ENTRIES`] for `PassContext::binding_set`.
+    pub fn page_bindings(&self) -> [PassBinding; 3] {
+        [PassBinding::Buffer(self.params), PassBinding::Buffer(self.list), PassBinding::Buffer(self.info)]
+    }
+
+    /// Declares a page-drawing pass's reads and its depth attachment.
+    pub fn declare<'a, 'g>(&self, pass: render_core::graph::PassBuilder<'a, 'g>) -> render_core::graph::PassBuilder<'a, 'g> {
+        use render_core::graph::BufferAccess::StorageRead;
+        pass.buffer(self.params, StorageRead).buffer(self.list, StorageRead).buffer(self.info, StorageRead).depth(self.pool, render_core::graph::Attach::Keep)
     }
 }
 
@@ -242,6 +343,12 @@ pub struct ShadowView {
     pub clip_from_render: glam::Mat4,
     /// Metres per shadow texel, for casters that pick a level of detail from it.
     pub texel_size: f32,
+    /// Unit direction toward the light in render axes, as in the record.
+    pub toward: glam::Vec3,
+    /// The light's angular radius in radians, as in the record.
+    pub angular_radius: f32,
+    /// View depth in metres where this cascade ends.
+    pub far_m: f32,
 }
 
 /// Capacity of [`ShadowViews`]: 16 views × 4 cascades.

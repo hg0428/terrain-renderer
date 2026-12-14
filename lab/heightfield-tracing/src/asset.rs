@@ -83,14 +83,22 @@ impl CookedTerrain {
     pub fn load(directory: impl AsRef<Path>) -> io::Result<Self> {
         let directory = directory.as_ref().to_path_buf();
         let catalog_path = directory.join("catalog.json");
-        let catalog_bytes = fs::read(&catalog_path)
-            .map_err(|e| io::Error::new(e.kind(), format!("reading {}: {e}", catalog_path.display())))?;
+        let catalog_bytes = fs::read(&catalog_path).map_err(|e| {
+            io::Error::new(e.kind(), format!("reading {}: {e}", catalog_path.display()))
+        })?;
         let disk: DiskCatalog = serde_json::from_slice(&catalog_bytes)
             .map_err(|e| invalid(format!("decoding {}: {e}", catalog_path.display())))?;
         if !matches!(disk.version, VERSION_ELEVATION | VERSION_SURFACE) {
-            return Err(invalid(format!("unsupported elevation catalog version {}", disk.version)));
+            return Err(invalid(format!(
+                "unsupported elevation catalog version {}",
+                disk.version
+            )));
         }
-        if !disk.radius.is_finite() || disk.radius <= 0.0 || !(2..=256).contains(&disk.quads) || !disk.quads.is_power_of_two() {
+        if !disk.radius.is_finite()
+            || disk.radius <= 0.0
+            || !(2..=256).contains(&disk.quads)
+            || !disk.quads.is_power_of_two()
+        {
             return Err(invalid("invalid catalog radius or quad count"));
         }
         let patch_len = ((disk.quads + 1) * (disk.quads + 1)) as usize;
@@ -99,12 +107,28 @@ impl CookedTerrain {
             let face = *CubeFace::ALL
                 .get(usize::from(tile.face))
                 .ok_or_else(|| invalid(format!("invalid cube face {}", tile.face)))?;
-            let key = TileKey::new(face, tile.level, tile.x, tile.y)
-                .ok_or_else(|| invalid(format!("invalid tile address {}:{}:{},{}", tile.face, tile.level, tile.x, tile.y)))?;
-            if !tile.center.iter().all(|v| v.is_finite()) || !tile.radius.is_finite() || tile.radius < 0.0 || tile.error_metres < 0.0 {
+            let key = TileKey::new(face, tile.level, tile.x, tile.y).ok_or_else(|| {
+                invalid(format!(
+                    "invalid tile address {}:{}:{},{}",
+                    tile.face, tile.level, tile.x, tile.y
+                ))
+            })?;
+            if !tile.center.iter().all(|v| v.is_finite())
+                || !tile.radius.is_finite()
+                || tile.radius < 0.0
+                || tile.error_metres < 0.0
+            {
                 return Err(invalid(format!("invalid metadata for {key:?}")));
             }
-            if tiles.insert(key, TileMeta { children_crc: tile.children_crc }).is_some() {
+            if tiles
+                .insert(
+                    key,
+                    TileMeta {
+                        children_crc: tile.children_crc,
+                    },
+                )
+                .is_some()
+            {
                 return Err(invalid(format!("duplicate tile {key:?}")));
             }
         }
@@ -114,13 +138,15 @@ impl CookedTerrain {
             }
         }
         for (&key, meta) in &tiles {
-            if let Some(parent) = key.parent() {
-                if !tiles.get(&parent).is_some_and(|p| p.children_crc.is_some()) {
-                    return Err(invalid(format!("tile {key:?} has no parent page")));
-                }
+            if let Some(parent) = key.parent()
+                && !tiles.get(&parent).is_some_and(|p| p.children_crc.is_some())
+            {
+                return Err(invalid(format!("tile {key:?} has no parent page")));
             }
             if meta.children_crc.is_some()
-                && !key.children().is_some_and(|children| children.iter().all(|child| tiles.contains_key(child)))
+                && !key
+                    .children()
+                    .is_some_and(|children| children.iter().all(|child| tiles.contains_key(child)))
             {
                 return Err(invalid(format!("incomplete child page for {key:?}")));
             }
@@ -129,7 +155,14 @@ impl CookedTerrain {
         let surface = disk.version == VERSION_SURFACE;
         let root_bytes = fs::read(directory.join("roots.bin"))
             .map_err(|e| io::Error::new(e.kind(), format!("reading roots.bin: {e}")))?;
-        let roots = decode_page(&root_bytes, 6, patch_len, surface, disk.roots_crc, "roots.bin")?;
+        let roots = decode_page(
+            &root_bytes,
+            6,
+            patch_len,
+            surface,
+            disk.roots_crc,
+            "roots.bin",
+        )?;
         Ok(Self {
             directory,
             radius: disk.radius,
@@ -178,7 +211,8 @@ impl CookedTerrain {
             let side = 1u32 << level;
             let tx = (((u + 1.0) * 0.5 * f64::from(side)).floor() as u32).min(side - 1);
             let ty = (((v + 1.0) * 0.5 * f64::from(side)).floor() as u32).min(side - 1);
-            let child = TileKey::new(face, level, tx, ty).ok_or_else(|| invalid("child tile address overflow"))?;
+            let child = TileKey::new(face, level, tx, ty)
+                .ok_or_else(|| invalid("child tile address overflow"))?;
             if !self.tiles.contains_key(&child) {
                 return Err(invalid(format!("catalog chain misses {child:?}")));
             }
@@ -221,16 +255,23 @@ impl CookedTerrain {
                 .ground
                 .get(key.face() as usize)
                 .ok_or_else(|| invalid("root page is incomplete"))?;
-            let ground_m = *patch.get(index).ok_or_else(|| invalid("root patch index out of range"))?;
+            let ground_m = *patch
+                .get(index)
+                .ok_or_else(|| invalid("root patch index out of range"))?;
             let snow_depth_m = self
                 .roots
                 .snow_depth
                 .as_ref()
                 .map(|snow| snow[key.face() as usize][index])
                 .unwrap_or(0.0);
-            return Ok(PatchValue { ground_m, snow_depth_m });
+            return Ok(PatchValue {
+                ground_m,
+                snow_depth_m,
+            });
         }
-        let parent = key.parent().ok_or_else(|| invalid("detail tile without parent"))?;
+        let parent = key
+            .parent()
+            .ok_or_else(|| invalid("detail tile without parent"))?;
         let page = self.page(parent)?;
         let (tx, ty) = key.xy();
         let slot = (tx % 2 + 2 * (ty % 2)) as usize;
@@ -244,7 +285,10 @@ impl CookedTerrain {
             .as_ref()
             .map(|snow| snow[slot][index])
             .unwrap_or(0.0);
-        Ok(PatchValue { ground_m, snow_depth_m })
+        Ok(PatchValue {
+            ground_m,
+            snow_depth_m,
+        })
     }
 
     fn page(&self, parent: TileKey) -> io::Result<Rc<Page>> {
@@ -265,7 +309,14 @@ impl CookedTerrain {
             .join(format!("{x}_{y}.bin"));
         let bytes = fs::read(&path)
             .map_err(|e| io::Error::new(e.kind(), format!("reading {}: {e}", path.display())))?;
-        let page = Rc::new(decode_page(&bytes, 4, self.patch_len, self.surface, crc, &path.display().to_string())?);
+        let page = Rc::new(decode_page(
+            &bytes,
+            4,
+            self.patch_len,
+            self.surface,
+            crc,
+            &path.display().to_string(),
+        )?);
         self.pages.borrow_mut().insert(parent, Rc::clone(&page));
         Ok(page)
     }
@@ -273,9 +324,17 @@ impl CookedTerrain {
     /// Samples a square local tangent grid. x is east, y is north and z is height in the tangent
     /// frame through the reference sphere at `center`. The inverse orthographic projection keeps
     /// Earth curvature in the z coordinate rather than flattening tens-of-kilometre horizon rays.
-    pub fn bake_local_grid(&self, center_lat_degrees: f64, center_lon_degrees: f64, cells: usize, spacing: f64) -> io::Result<GridBake> {
+    pub fn bake_local_grid(
+        &self,
+        center_lat_degrees: f64,
+        center_lon_degrees: f64,
+        cells: usize,
+        spacing: f64,
+    ) -> io::Result<GridBake> {
         if cells == 0 || !cells.is_power_of_two() || !spacing.is_finite() || spacing <= 0.0 {
-            return Err(invalid("grid cells must be a non-zero power of two with positive spacing"));
+            return Err(invalid(
+                "grid cells must be a non-zero power of two with positive spacing",
+            ));
         }
         let width = cells + 1;
         let (slat, clat) = center_lat_degrees.to_radians().sin_cos();
@@ -314,8 +373,8 @@ impl CookedTerrain {
             .map_err(|e| invalid(format!("building local height grid: {e}")))?;
         Ok(GridBake {
             grid,
-            center_lat_degrees: center_lat_degrees,
-            center_lon_degrees: center_lon_degrees,
+            center_lat_degrees,
+            center_lon_degrees,
             level_histogram,
             bare_samples: missing_snow,
             min_height_m: min,
@@ -324,10 +383,22 @@ impl CookedTerrain {
     }
 }
 
-fn decode_page(bytes: &[u8], count: usize, patch_len: usize, surface: bool, crc: u32, label: &str) -> io::Result<Page> {
-    let patch_bytes = patch_len * (size_of::<f32>() + if surface { 4 * size_of::<f32>() } else { 0 });
+fn decode_page(
+    bytes: &[u8],
+    count: usize,
+    patch_len: usize,
+    surface: bool,
+    crc: u32,
+    label: &str,
+) -> io::Result<Page> {
+    let patch_bytes =
+        patch_len * (size_of::<f32>() + if surface { 4 * size_of::<f32>() } else { 0 });
     if bytes.len() != patch_bytes * count {
-        return Err(invalid(format!("{label}: got {} bytes, expected {}", bytes.len(), patch_bytes * count)));
+        return Err(invalid(format!(
+            "{label}: got {} bytes, expected {}",
+            bytes.len(),
+            patch_bytes * count
+        )));
     }
     if crc32fast::hash(bytes) != crc {
         return Err(invalid(format!("{label}: checksum mismatch")));
@@ -337,8 +408,8 @@ fn decode_page(bytes: &[u8], count: usize, patch_len: usize, surface: bool, crc:
     for patch in bytes.chunks_exact(patch_bytes) {
         let (ground_bytes, state_bytes) = patch.split_at(patch_len * size_of::<f32>());
         let mut heights = Vec::with_capacity(patch_len);
-        for word in ground_bytes.chunks_exact(4) {
-            let value = f32::from_le_bytes(word.try_into().expect("checked word width"));
+        for word in ground_bytes.as_chunks::<4>().0 {
+            let value = f32::from_le_bytes(*word);
             if !value.is_finite() {
                 return Err(invalid(format!("{label}: non-finite ground height")));
             }
@@ -346,8 +417,9 @@ fn decode_page(bytes: &[u8], count: usize, patch_len: usize, surface: bool, crc:
         }
         if let Some(columns) = &mut snow_depth {
             let mut depths = Vec::with_capacity(patch_len);
-            for state in state_bytes.chunks_exact(16) {
-                let depth = f32::from_le_bytes(state[0..4].try_into().expect("checked snow depth width"));
+            for state in state_bytes.as_chunks::<16>().0 {
+                let depth =
+                    f32::from_le_bytes(state[0..4].try_into().expect("checked snow depth width"));
                 if !depth.is_finite() || depth < 0.0 {
                     return Err(invalid(format!("{label}: invalid snow depth")));
                 }
@@ -366,7 +438,13 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 /// Inverse of `CubeFace::direction` for the tangent-warped cube sphere.
 pub fn inverse_cube(direction: DVec3) -> (CubeFace, f64, f64) {
-    let mut best = (CubeFace::PosX, f64::NEG_INFINITY, DVec3::ZERO, DVec3::ZERO, DVec3::ZERO);
+    let mut best = (
+        CubeFace::PosX,
+        f64::NEG_INFINITY,
+        DVec3::ZERO,
+        DVec3::ZERO,
+        DVec3::ZERO,
+    );
     for face in CubeFace::ALL {
         let (normal, u, v) = cube_basis(face);
         let score = direction.dot(normal);
@@ -377,7 +455,11 @@ pub fn inverse_cube(direction: DVec3) -> (CubeFace, f64, f64) {
     let (face, score, _, uaxis, vaxis) = best;
     let uw = direction.dot(uaxis) / score;
     let vw = direction.dot(vaxis) / score;
-    (face, uw.atan() / std::f64::consts::FRAC_PI_4, vw.atan() / std::f64::consts::FRAC_PI_4)
+    (
+        face,
+        uw.atan() / std::f64::consts::FRAC_PI_4,
+        vw.atan() / std::f64::consts::FRAC_PI_4,
+    )
 }
 
 fn cube_basis(face: CubeFace) -> (DVec3, DVec3, DVec3) {
@@ -423,24 +505,6 @@ pub struct GridBake {
     pub max_height_m: f32,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inverse_cube_round_trips_representative_directions() {
-        for face in CubeFace::ALL {
-            for (u, v) in [(-0.9, -0.8), (0.0, 0.0), (0.37, 0.82), (0.99, -0.99)] {
-                let d = face.direction(u, v);
-                let (got_face, got_u, got_v) = inverse_cube(d);
-                assert_eq!(face, got_face);
-                assert!((got_u - u).abs() < 1e-12, "u {got_u} != {u}");
-                assert!((got_v - v).abs() < 1e-12, "v {got_v} != {v}");
-            }
-        }
-    }
-}
-
 const GRID_MAGIC: &[u8; 8] = b"HFTG001\0";
 
 /// Writes a deterministic local-grid cache. The pyramid is rebuilt on load rather than trusted
@@ -465,15 +529,26 @@ pub fn save_grid_cache(path: impl AsRef<Path>, bake: &GridBake) -> io::Result<()
 
 /// Loads a grid written by `save_grid_cache`, validating every structural length before use.
 pub fn load_grid_cache(path: impl AsRef<Path>) -> io::Result<GridBake> {
-    let bytes = fs::read(path.as_ref())
-        .map_err(|e| io::Error::new(e.kind(), format!("reading {}: {e}", path.as_ref().display())))?;
+    let bytes = fs::read(path.as_ref()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("reading {}: {e}", path.as_ref().display()),
+        )
+    })?;
     let header = 8 + 6 * size_of::<u64>();
     if bytes.len() < header || &bytes[..8] != GRID_MAGIC {
-        return Err(invalid(format!("{}: not a heightfield-tracing grid cache", path.as_ref().display())));
+        return Err(invalid(format!(
+            "{}: not a heightfield-tracing grid cache",
+            path.as_ref().display()
+        )));
     }
     let number = |index: usize| -> u64 {
         let start = 8 + index * 8;
-        u64::from_le_bytes(bytes[start..start + 8].try_into().expect("checked header width"))
+        u64::from_le_bytes(
+            bytes[start..start + 8]
+                .try_into()
+                .expect("checked header width"),
+        )
     };
     let cells = usize::try_from(number(0)).map_err(|_| invalid("grid cell count overflow"))?;
     let spacing = f64::from_bits(number(1));
@@ -487,11 +562,14 @@ pub fn load_grid_cache(path: impl AsRef<Path>) -> io::Result<GridBake> {
     let width = cells + 1;
     let expected = header + width * width * size_of::<f32>();
     if bytes.len() != expected {
-        return Err(invalid(format!("cached grid has {} bytes, expected {expected}", bytes.len())));
+        return Err(invalid(format!(
+            "cached grid has {} bytes, expected {expected}",
+            bytes.len()
+        )));
     }
     let mut heights = Vec::with_capacity(width * width);
-    for word in bytes[header..].chunks_exact(4) {
-        heights.push(f32::from_le_bytes(word.try_into().expect("checked grid word width")));
+    for word in bytes[header..].as_chunks::<4>().0 {
+        heights.push(f32::from_le_bytes(*word));
     }
     let grid = HeightGrid::new(width, spacing, heights).map_err(invalid)?;
     Ok(GridBake {
@@ -503,4 +581,22 @@ pub fn load_grid_cache(path: impl AsRef<Path>) -> io::Result<GridBake> {
         min_height_m,
         max_height_m,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverse_cube_round_trips_representative_directions() {
+        for face in CubeFace::ALL {
+            for (u, v) in [(-0.9, -0.8), (0.0, 0.0), (0.37, 0.82), (0.99, -0.99)] {
+                let d = face.direction(u, v);
+                let (got_face, got_u, got_v) = inverse_cube(d);
+                assert_eq!(face, got_face);
+                assert!((got_u - u).abs() < 1e-12, "u {got_u} != {u}");
+                assert!((got_v - v).abs() < 1e-12, "v {got_v} != {v}");
+            }
+        }
+    }
 }

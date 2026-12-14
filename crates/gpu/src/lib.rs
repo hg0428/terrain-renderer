@@ -43,6 +43,7 @@
 
 #![warn(missing_docs)]
 
+mod accel;
 mod binding;
 mod device;
 mod encoder;
@@ -64,6 +65,7 @@ mod timer;
 #[cfg(feature = "interop")]
 pub mod interop;
 
+pub use accel::{Blas, BlasDesc, Instance, MAX_INSTANCE_CUSTOM_INDEX, Tlas, TlasDesc, TriangleGeometry};
 pub use binding::{Binding, BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, MAX_PASS_SETS, StorageAccess};
 pub use device::{AdapterInfo, Backend, Caps, Device, DeviceDesc, DeviceType, Features, Limits, PowerPreference, QueueKind, Submission, Timing};
 pub use encoder::{ColorAttachment, ComputePass, DepthAttachment, Encoder, IndexFormat, Load, MAX_COLOR_ATTACHMENTS, RenderPass, RenderPassDesc};
@@ -99,6 +101,8 @@ fn _thread_safety() {
     check::<BindingSet>();
     check::<RenderPipeline>();
     check::<ComputePipeline>();
+    check::<Blas>();
+    check::<Tlas>();
     check::<Pool<u32>>();
     fn send<T: Send>() {}
     send::<Encoder>();

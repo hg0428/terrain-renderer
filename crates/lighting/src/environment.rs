@@ -49,7 +49,7 @@ pub enum Radiance {
     /// counted twice.
     Cube(Texture),
     /// The view's atmosphere, integrated by the sky feature each frame into this environment's
-    /// band-2 SH. There is no probe. The sun disc is not included: a directional light already
+    /// band-2 SH (specular) and irradiance table (diffuse). There is no probe. The sun disc is not included: a directional light already
     /// stands for the sun, and putting it in the SH would light every surface twice. Specular
     /// reflections see the SH. Lighting does not upload coefficients for this variant; the sky
     /// feature writes them, so register `Sky` and `Lighting` with lighting first.

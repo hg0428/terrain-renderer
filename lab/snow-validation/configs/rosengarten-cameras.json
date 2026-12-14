@@ -1,0 +1,11 @@
+{
+  "views": [
+    {"name":"ledge-close","position_fraction":[0.25,0.20],"target_fraction":[0.50,0.50],"height_fraction_of_side":0.035,"vertical_fov_degrees":32.0},
+    {"name":"mid-distance","position_fraction":[0.02,0.00],"target_fraction":[0.50,0.50],"height_fraction_of_side":0.080,"vertical_fov_degrees":40.0},
+    {"name":"summit-wide","position_fraction":[0.015,0.015],"target_fraction":[0.50,0.50],"height_fraction_of_side":0.24,"vertical_fov_degrees":46.0}
+  ],
+  "suns": [
+    {"name":"low-south","azimuth_degrees":165.0,"elevation_degrees":18.0},
+    {"name":"high-west","azimuth_degrees":285.0,"elevation_degrees":43.0}
+  ]
+}

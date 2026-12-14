@@ -110,49 +110,64 @@ def column_features(rgb: np.ndarray) -> tuple:
 
 
 def refine_column(lum, tex, blue, seed_y: float, window: int, height: int) -> tuple:
-    """Refine one column's boundary. Scanning downward inside the window around
-    the seed, the boundary is where the low-frequency texture energy steps up
-    (sky -> terrain) or luminance steps sharply. Returns (y, confidence, kind)."""
+    """Refine one column's boundary. The physically correct target is the
+    FIRST STRONG texture onset scanning downward from the sky: sky is smooth,
+    terrain carries texture, and the onset where crisp terrain meets sky is
+    one to two orders of magnitude in gradient energy. Weak onsets in the
+    haze band are not terrain — chasing them was the failure mode that put
+    the first implementation's trace into the sky. The scan starts at the
+    seed and walks DOWNWARD past weak onsets until a decisive one appears;
+    veiled terrain with genuinely no strong edge is honestly reported at low
+    confidence instead of being sharpened out of noise."""
     y0 = int(round(seed_y))
-    lo = max(y0 - window, 2)
-    hi = min(y0 + window, height - 3)
-    if hi - lo < 6:
-        return seed_y, 0.15, "window-clipped"
-    seg_tex = tex[lo:hi]
-    seg_lum = lum[lo:hi]
-    seg_blue = blue[lo:hi]
-    # Texture step in log ratio: measured columns show sky texture energy of
-    # order 1e-5..3e-4 and terrain onset of 15..1200 x1e-4 — two decades, so
-    # the ratio, not the difference, is the exposure-invariant signal. A floor
-    # keeps the noise floor honest.
     floor = 2e-5
-    best = None
-    for i in range(4, len(seg_tex) - 4):
-        above = max(seg_tex[i - 4:i].mean(), floor)
-        below = max(seg_tex[i:i + 4].mean(), floor)
-        log_ratio = np.log(below / above)
-        lum_step = seg_lum[i - 4:i].mean() - seg_lum[i:i + 4].mean()
-        blue_step = seg_blue[i - 4:i].mean() - seg_blue[i:i + 4].mean()
-        # Score: log texture onset dominates; luminance and chroma steps in
-        # either direction support. Bright snow below pale sky steps lum
-        # negative, dark rock positive — use magnitude, not sign.
-        score = log_ratio * 2.0 + abs(lum_step) * 8.0 + abs(blue_step) * 3.0
-        if best is None or score > best[0]:
-            best = (score, i, log_ratio, abs(lum_step))
-    if best is None:
-        return seed_y, 0.15, "window-degenerate"
-    score, i, log_ratio, lum_jump = best
-    y_refined = lo + i
-    # Confidence: a log_ratio of 2.0 is a 7x texture onset (decisive), 0.5 is
-    # marginal. Luminance steps support. Edge hits mean the real step is
-    # probably outside the window — honest cap.
-    edge_hit = i <= 4 or i >= len(seg_tex) - 5
-    base = 0.2 + min(max(log_ratio, 0.0) / 2.0, 1.0) * 0.6 + min(lum_jump * 2.5, 0.15)
-    if log_ratio <= 0.3:
-        base = min(base, 0.35)
-    if edge_hit:
-        base = min(base, 0.35)
-    return float(y_refined), round(float(min(base, 0.95)), 3), "refined" if not edge_hit else "edge-hit"
+    # Vectorized onset profile over the whole column: onset[i] is the log ratio
+    # of mean texture energy in the 3 rows below i against the 3 rows above.
+    kernel = np.ones(3) / 3.0
+    smooth_tex = np.convolve(tex, kernel, mode="same")
+    smooth_lum = lum
+    shifted_up = np.roll(smooth_tex, 3)
+    onset_full = np.log(np.maximum(smooth_tex, floor) / np.maximum(shifted_up, floor))
+    lum_step_full = np.abs(smooth_lum - np.roll(smooth_lum, 3))
+    # Valid away from the wrap-around rows at both ends.
+    onset_full[:4] = 0.0
+    onset_full[-4:] = 0.0
+
+    top = max(y0 - window, 3)
+    bottom = min(y0 + 160, height - 7)
+    if bottom - top < 10:
+        return seed_y, 0.1, "band-degenerate"
+    onset = onset_full[top:bottom]
+    lum_step = lum_step_full[top:bottom]
+    # Decisive onset: log ratio clearly above the haze-noise floor. Measured
+    # data: haze fluctuations reach log-ratio ~0.5-1; crisp terrain 3+.
+    threshold = 1.6
+    strong = np.where(onset > threshold)[0]
+    if strong.size:
+        # The FIRST strong onset scanning downward is the sky/terrain line.
+        i = int(strong[0])
+        # refine sub-row: weighted centroid of the onset peak over +-2 rows
+        i0, i1 = max(i - 2, 0), min(i + 3, len(onset))
+        weights = np.clip(onset[i0:i1], 0.0, None)
+        centroid = float(np.average(np.arange(i0, i1), weights=weights + 1e-9)) if weights.sum() > 0 else float(i)
+        y_refined = top + centroid
+        strength = float(onset[i])
+        conf = 0.45 + min((strength - threshold) / 3.0, 1.0) * 0.5 + min(lum_step[i] * 2.0, 0.1)
+        return round(y_refined, 2), round(min(conf, 0.95), 3), "strong-onset"
+    # No decisive onset: fall back to the best weak onset inside +-window of
+    # the seed, confidence honestly low — veiled or genuinely ambiguous.
+    lo = max(y0 - window, 3) - top
+    hi = min(y0 + window, height - 7) - top
+    hi = min(hi, len(onset) - 1)
+    lo = min(lo, hi - 1)
+    if lo < 0 or hi <= lo:
+        return seed_y, 0.1, "window-degenerate"
+    seg = onset[lo:hi]
+    i = int(np.argmax(seg)) + lo
+    y_refined = top + i
+    strength = float(onset[i])
+    conf = 0.12 + min(max(strength, 0.0) / threshold, 1.0) * 0.25
+    return float(y_refined), round(conf, 3), "weak-onset"
 
 
 def extract(image_path: Path, annotation: dict, column_stride: int = 8,
@@ -268,8 +283,8 @@ def main() -> None:
     write_qa_png(args.out / f"{stem}.qa.png", args.image, result["traces"])
     for tid, trace in result["traces"].items():
         confs = [c["confidence"] for c in trace["columns"]]
-        refined = sum(1 for c in trace["columns"] if c["kind"] == "refined")
-        print(f"{tid}: {len(confs)} columns, {refined} refined, "
+        strong = sum(1 for c in trace["columns"] if c["kind"] == "strong-onset")
+        print(f"{tid}: {len(confs)} columns, {strong} strong-onset, "
               f"median confidence {sorted(confs)[len(confs)//2]:.2f}", flush=True)
     print(f"traces written to {out_json}")
     print(f"overlay written to {args.out / (stem + '.overlay.svg')}")

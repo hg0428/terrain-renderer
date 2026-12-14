@@ -1,0 +1,23 @@
+{
+  "alpine": {
+    "latitude": 46.455,
+    "longitude": 11.67,
+    "radius_m": 9500.0,
+    "pocket_depth_m": 0.065
+  },
+  "latitude": 46.431983937554364,
+  "longitude": 11.637952535037538,
+  "altitude_m": 2575.291637635231,
+  "heading_degrees": 43.830860672092584,
+  "pitch_degrees": -6.584056864949635,
+  "vertical_fov_degrees": 40.0,
+  "sun_azimuth_degrees": 165.0,
+  "sun_elevation_degrees": 18.0,
+  "sun_lux": 127500.0,
+  "sun_color": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "exposure_ev100": 13.5
+}

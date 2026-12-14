@@ -33,6 +33,26 @@ pub struct FilteredFbm3 {
 /// intentional filtering estimate, not a fitted visual gain.
 pub const FBM_FOLDED_SLOPE_COEFFICIENT: f32 = 0.35;
 
+/// Largest resolved heightfield slope (rise over run) produced by procedural normal detail. The
+/// value is a hemispherical-normal bound, not a filter: about 76° from the geometric normal. It
+/// prevents extreme but otherwise valid parameter combinations from representing impossible
+/// overhanging heightfields.
+pub const MAX_HEIGHTFIELD_SLOPE: f32 = 4.0;
+
+/// Reciprocal refined with fused multiply-add in exactly the same operation sequence as WGSL.
+/// Shader compilers do not guarantee how they lower division, while noise phases amplify any
+/// reciprocal difference by large lattice coordinates. Starting from the platform division is
+/// sufficient here because two Newton corrections converge it to the same f32 neighbourhood; the
+/// refined value, not the platform-specific seed, is what callers use.
+#[inline]
+pub fn refined_reciprocal(x: f32) -> f32 {
+    let y0 = 1.0 / x;
+    let e0 = (-x).mul_add(y0, 1.0);
+    let y1 = y0.mul_add(e0, y0);
+    let e1 = (-x).mul_add(y1, 1.0);
+    y1.mul_add(e1, y1)
+}
+
 fn mix1(a: f32, b: f32, t: f32) -> f32 {
     a * (1.0 - t) + b * t
 }
@@ -112,7 +132,25 @@ pub fn noise3(p: Vec3, seed: u32) -> Noise3 {
     let dz1 = mix1(dz01, dz11, u.x);
     let gz = mix1(dz0, dz1, u.y);
 
-    Noise3 { value, gradient: Vec3::new(gx, gy, gz) }
+    Noise3 {
+        value,
+        gradient: Vec3::new(gx, gy, gz),
+    }
+}
+
+/// Sine of a phase measured in turns, with integer turns removed before the transcendental
+/// evaluation. Keeping periodic phases in turns avoids error accumulation from a separate
+/// radians conversion in large material coordinates. The derivative of the caller's phase is
+/// unchanged; callers still multiply by `TAU` when differentiating the sine/cosine.
+#[inline]
+pub fn periodic_sin_turns(phase: f32) -> f32 {
+    (std::f32::consts::TAU * (phase - phase.floor())).sin()
+}
+
+/// Cosine counterpart of [`periodic_sin_turns`].
+#[inline]
+pub fn periodic_cos_turns(phase: f32) -> f32 {
+    (std::f32::consts::TAU * (phase - phase.floor())).cos()
 }
 
 /// Standard cubic smoothstep, written explicitly so CPU and WGSL use the same polynomial.
@@ -127,7 +165,9 @@ pub fn filter_weight(feature_m: f32, footprint_m: f32) -> f32 {
     if footprint_m <= 0.0 {
         return 1.0;
     }
-    smoothstep(1.0, 2.0, feature_m / footprint_m.max(1e-6))
+    // Mirror of `material_filter_weight` in noise.wesl: reconstruction-limited ramp, see the
+    // shader for why detail at 1–2 px per wavelength must not shade.
+    smoothstep(2.25, 4.0, feature_m / footprint_m.max(1e-6))
 }
 
 /// A small fixed-persistence fractal sum with per-octave footprint filtering. `base_scale_m` is
@@ -147,10 +187,20 @@ pub fn filtered_fbm3(
     let mut amplitude = base_amplitude_m;
     for i in 0..octaves {
         let w = filter_weight(scale, footprint_m);
-        let n = noise3(p / scale, seed.wrapping_add(i.wrapping_mul(0x9e37_79b9)));
-        let centred = n.value * 2.0 - 1.0;
-        out.value += w * amplitude * centred;
-        out.gradient += w * amplitude * 2.0 * n.gradient / scale;
+        if w > 0.0 {
+            // Multiplication by the same reciprocal on both implementations is more portable than
+            // relying on shader division lowering at large lattice coordinates.
+            let inv_scale = refined_reciprocal(scale);
+            let n = noise3(
+                p * inv_scale,
+                seed.wrapping_add(i.wrapping_mul(0x9e37_79b9)),
+            );
+            let centred = n.value * 2.0 - 1.0;
+            out.value += w * amplitude * centred;
+            out.gradient += w * amplitude * 2.0 * n.gradient * inv_scale;
+        }
+        // Subpixel octaves still contribute their analytic slope energy to roughness even when
+        // the noise itself is not evaluated. This is exactly the w=0 limit of the same filter.
         let slope = amplitude / scale;
         out.folded_slope_variance += (1.0 - w * w) * slope * slope * FBM_FOLDED_SLOPE_COEFFICIENT;
         scale *= 0.5;

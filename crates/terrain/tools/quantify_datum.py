@@ -200,9 +200,13 @@ def angle_impact(report: dict) -> dict:
         d = baseline_km * 1000.0
         rows[f"{baseline_km} km"] = {
             "geoid_residual_std_mdeg": round(math.degrees(report["geoid"]["residual_after_plane_std_m"] / d) * 1000.0, 2),
-            "ellipsoid_ns_rate_effect_mdeg": round(math.degrees(
-                (report["ellipsoid"]["ns_rate_m_per_100km"] * baseline_km / 100.0) / d) * 1000.0, 2),
         }
+    rows["ellipsoid_figure_note"] = (
+        "the raw ellipsoid-vs-sphere radial gradient is NOT a visibility error: it is a "
+        "shared frame distortion that the observer/camera frame absorbs. The exact "
+        "ECEF-vs-sphere experiment (experiment_sphere_error.py) measures the true "
+        "uncorrectable residual at <= 10 mdeg at 20 km falling to <= 2.5 mdeg beyond "
+        "100 km — subpixel. Do not use the naive gradient for angle impact.")
     return rows
 
 

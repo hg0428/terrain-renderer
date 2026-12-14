@@ -11,7 +11,10 @@ use lod::{
     Budget, CubeFace, Draw, DrawCost, Edge, Quality, Request, Residency, Selection, Selector,
     Source, TileKey,
 };
-use terrain::{ElevationAsset, Layout, Patch, SnowState, TerrainSurface, StreamBudget, StreamingElevation, cook};
+use terrain::{
+    ElevationAsset, Layout, Patch, SnowState, StreamBudget, StreamingElevation, TerrainSurface,
+    cook,
+};
 
 struct Temp(PathBuf);
 
@@ -102,6 +105,8 @@ fn enqueue(root: TileKey) -> Selection<TileKey> {
     Selection {
         replacements: vec![root],
         declined: 0,
+        draw_limited: false,
+        triangle_limited: false,
         draws: vec![Draw {
             key: root,
             error_pixels: 50.0,
@@ -276,21 +281,38 @@ fn displaced_edges_agree_and_bounds_cover_snow() {
                 let dir = key.sample(x, y, 4).unwrap();
                 let expected = sample(dir);
                 assert_eq!(root.surface(x, y), Some(expected));
-                assert_eq!(root.position(x, y), Some(dir * (100.0 + expected.height_m())));
+                assert_eq!(
+                    root.position(x, y),
+                    Some(dir * (100.0 + expected.height_m()))
+                );
             }
         }
     }
-    let budget = |height_bytes| StreamBudget { height_bytes, in_flight: 1, retry_frames: 1 };
+    let budget = |height_bytes| StreamBudget {
+        height_bytes,
+        in_flight: 1,
+        retry_frames: 1,
+    };
     let roots = 6 * 25 * 20;
-    assert!(StreamingElevation::new(asset.clone(), HostServices::inline(), budget(roots - 1)).is_err());
-    let mut stream = StreamingElevation::new(asset.clone(), HostServices::inline(), budget(roots + 4 * 25 * 20)).unwrap();
+    assert!(
+        StreamingElevation::new(asset.clone(), HostServices::inline(), budget(roots - 1)).is_err()
+    );
+    let mut stream = StreamingElevation::new(
+        asset.clone(),
+        HostServices::inline(),
+        budget(roots + 4 * 25 * 20),
+    )
+    .unwrap();
     let key = asset.roots()[0];
     stream.begin_frame();
     assert_eq!(stream.request(&enqueue(key)), 1);
     assert_eq!(stream.report().reserved_bytes, roots + 4 * 25 * 20);
     assert!(stream.begin_frame().is_empty());
     let child = key.children().unwrap()[3];
-    assert_eq!(stream.patch(child).unwrap().surface(1, 3), Some(sample(child.sample(1, 3, 4).unwrap())));
+    assert_eq!(
+        stream.patch(child).unwrap().surface(1, 3),
+        Some(sample(child.sample(1, 3, 4).unwrap()))
+    );
     check_hierarchy(asset);
 }
 
@@ -299,16 +321,48 @@ fn displaced_edges_agree_and_bounds_cover_snow() {
 fn invalid_snow_cannot_publish_a_catalog() {
     let temp = Temp::new("bad-state");
     let layout = Layout::new(100.0, 4).unwrap();
-    let valid = SnowState { depth_m: 0.5, density_kg_m3: 300.0, grain_radius_m: 0.0003, crust: 0.25 };
+    let valid = SnowState {
+        depth_m: 0.5,
+        density_kg_m3: 300.0,
+        grain_radius_m: 0.0003,
+        crust: 0.25,
+    };
     for (i, snow) in [
-        SnowState { depth_m: -1.0, ..valid },
-        SnowState { depth_m: 0.0, ..valid },
-        SnowState { density_kg_m3: f32::NAN, ..valid },
-        SnowState { grain_radius_m: 0.0, ..valid },
-        SnowState { crust: 1.01, ..valid },
-    ].into_iter().enumerate() {
+        SnowState {
+            depth_m: -1.0,
+            ..valid
+        },
+        SnowState {
+            depth_m: 0.0,
+            ..valid
+        },
+        SnowState {
+            density_kg_m3: f32::NAN,
+            ..valid
+        },
+        SnowState {
+            grain_radius_m: 0.0,
+            ..valid
+        },
+        SnowState {
+            crust: 1.01,
+            ..valid
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let path = temp.0.join(i.to_string());
-        let result = cook::bake_surface(&path, layout, 0, |_| TerrainSurface { ground_m: 0.0, snow }, |_| false);
+        let result = cook::bake_surface(
+            &path,
+            layout,
+            0,
+            |_| TerrainSurface {
+                ground_m: 0.0,
+                snow,
+            },
+            |_| false,
+        );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(!path.join("catalog.json").exists());
     }

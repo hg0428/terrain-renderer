@@ -12,18 +12,42 @@ use render_core::shaders::compose::Link;
 use render_core::{BuildContext, FeatureError, Phase, PrepareContext, RegisterContext, RenderFeature, ViewId};
 
 /// How a view's colour becomes display values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
     /// The tone curve, or `None` to write the pre-exposed linear values unchanged (for float
     /// targets read by tools or sensors).
     pub operator: Option<Operator>,
+    /// Contrast Adaptive Sharpening strength in `[0, 1]`. `0.0` disables sharpening.
+    pub sharpen: f32,
+    /// Display-linear contrast power (`1.0` = neutral).
+    pub contrast: f32,
+    /// Display-linear saturation multiplier (`1.0` = neutral).
+    pub saturation: f32,
 }
 
 impl Default for Display {
     /// Khronos PBR Neutral: keeps base colours faithful up to its knee, which suits a physically
     /// based pipeline judged against photographs.
     fn default() -> Self {
-        Display { operator: Some(Operator::KhronosPbrNeutral) }
+        Display {
+            operator: Some(Operator::KhronosPbrNeutral),
+            sharpen: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+        }
+    }
+}
+
+impl Display {
+    /// Graded daylight preset using the ACES-fitted curve, sharpening, contrast and saturation.
+    /// Use `Display::default()` to compare images without these grading adjustments.
+    pub fn photographic() -> Self {
+        Display {
+            operator: Some(Operator::AcesFitted),
+            sharpen: 0.55,
+            contrast: 1.09,
+            saturation: 1.28,
+        }
     }
 }
 
@@ -51,8 +75,8 @@ pub struct Tonemap {
     per_view: HashMap<ViewId, Display>,
     layout: Option<BindingLayout>,
     pipelines: HashMap<Key, RenderPipeline>,
-    /// This frame: the pipeline key per view, and the view constants.
-    frame: Vec<Key>,
+    /// This frame: the pipeline key and display grading per view.
+    frame: Vec<(Key, Display)>,
     colors: Vec<render_core::graph::TextureRes>,
     viewports: Vec<render_core::Viewport>,
     view_set: Option<BindingSet>,
@@ -127,7 +151,7 @@ impl RenderFeature for Tonemap {
                     depth: None,
                     primitive: Primitive { cull: render_core::gpu::Cull::None, ..Primitive::default() },
                     sets: &[ctx.view_layout, &layout],
-                    immediate_size: 4,
+                    immediate_size: 16,
                 })?;
                 self.pipelines.insert(key, pipeline);
             }
@@ -145,7 +169,7 @@ impl RenderFeature for Tonemap {
             if !self.pipelines.contains_key(&key) {
                 return Err(format!("view {i}: its target is {:?}, which this Tonemap wasn't created for (Tonemap::new formats: {:?})", view.format, self.formats).into());
             }
-            self.frame.push(key);
+            self.frame.push((key, display));
         }
         Ok(())
     }
@@ -164,18 +188,23 @@ impl RenderFeature for Tonemap {
 
     fn execute(&self, pass: u32, ctx: &mut PassContext) -> Result<(), FeatureError> {
         let i = pass as usize;
-        let key = self.frame.get(i).ok_or("tonemap: no such view")?;
+        let (key, display) = self.frame.get(i).ok_or("tonemap: no such view")?;
         let pipeline = self.pipelines.get(key).ok_or("tonemap: pipeline missing")?;
         let layout = self.layout.as_ref().ok_or("tonemap: not registered")?;
         let set = ctx.binding_set(layout, [PassBinding::SampledTexture(self.colors[i])])?;
         let vp = self.viewports[i];
+        let mut imm = [0u8; 16];
+        imm[0..4].copy_from_slice(&pass.to_le_bytes());
+        imm[4..8].copy_from_slice(&display.sharpen.clamp(0.0, 1.0).to_le_bytes());
+        imm[8..12].copy_from_slice(&display.contrast.max(0.1).to_le_bytes());
+        imm[12..16].copy_from_slice(&display.saturation.max(0.0).to_le_bytes());
         let rp = ctx.render()?;
         rp.set_viewport(vp.x as f32, vp.y as f32, vp.width as f32, vp.height as f32);
         rp.set_scissor(vp.x, vp.y, vp.width, vp.height);
         rp.set_pipeline(pipeline);
         rp.set_binding_set(1, self.view_set.as_ref().ok_or("tonemap: not built")?);
         rp.set_binding_set(2, &set);
-        rp.set_immediates(0, &pass.to_le_bytes());
+        rp.set_immediates(0, &imm);
         rp.draw(0..3, 0..1);
         Ok(())
     }

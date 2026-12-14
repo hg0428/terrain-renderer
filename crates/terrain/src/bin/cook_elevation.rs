@@ -5,7 +5,7 @@ use terrain::{Layout, cook, heightmap::Heightmap, regional::RegionalHeightmap};
 
 const USAGE: &str = concat!(
     "cook-elevation SOURCE.png OUTPUT_DIR [--quads 16] [--levels 5] [--radius-m 6371000]\n",
-    "Regional detail: [--region FILE.f32 ...] [--base-level 5] [--blend-width-m 2500]",
+    "Regional detail: [--region FILE.f32 ...] [--region-level FILE.f32 MAX_LEVEL ...] [--base-level 5] [--blend-width-m 2500]",
 );
 
 fn run() -> Result<(), String> {
@@ -21,7 +21,7 @@ fn run() -> Result<(), String> {
     let mut radius = 6_371_000.0;
     let mut base_level = None;
     let mut feather_metres: f64 = 2500.0;
-    let mut regions = Vec::new();
+    let mut regions: Vec<(RegionalHeightmap, Option<u8>)> = Vec::new();
     while let Some(flag) = args.next() {
         let value = args
             .next()
@@ -30,7 +30,22 @@ fn run() -> Result<(), String> {
             let path = PathBuf::from(value);
             let region = RegionalHeightmap::load(&path)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
-            regions.push(region);
+            regions.push((region, None));
+            continue;
+        }
+        if flag == "--region-level" {
+            let path = PathBuf::from(value);
+            let max_level_os = args
+                .next()
+                .ok_or_else(|| "missing MAX_LEVEL for --region-level".to_string())?;
+            let max_level: u8 = max_level_os
+                .to_str()
+                .ok_or_else(|| "invalid MAX_LEVEL for --region-level".to_string())?
+                .parse()
+                .map_err(|_| format!("invalid MAX_LEVEL for --region-level: {max_level_os:?}"))?;
+            let region = RegionalHeightmap::load(&path)
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            regions.push((region, Some(max_level)));
             continue;
         }
         let value = value
@@ -78,11 +93,16 @@ fn run() -> Result<(), String> {
         |direction| {
             regions
                 .iter()
-                .fold(heightmap.sample(direction), |base, region| {
+                .fold(heightmap.sample(direction), |base, (region, _)| {
                     region.composite(direction, base, radius, feather_metres)
                 })
         },
-        |key| key.level() < base_level || regions.iter().any(|region| region.intersects(key)),
+        |key| {
+            key.level() < base_level
+                || regions.iter().any(|(region, max_level)| {
+                    key.level() < max_level.unwrap_or(levels) && region.intersects(key)
+                })
+        },
     )
     .map_err(|err| format!("{}: {err}", output.display()))?;
     println!(
@@ -92,7 +112,7 @@ fn run() -> Result<(), String> {
         report.height_bytes as f64 / 1_048_576.0
     );
     if !regions.is_empty() {
-        let sources: Vec<_> = regions.iter().map(RegionalHeightmap::source).collect();
+        let sources: Vec<_> = regions.iter().map(|(r, _)| r.source()).collect();
         let provenance = serde_json::to_vec_pretty(&sources).map_err(|err| err.to_string())?;
         let path = output.join("regional-sources.json");
         std::fs::write(&path, provenance).map_err(|err| format!("{}: {err}", path.display()))?;

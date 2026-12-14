@@ -11,5 +11,7 @@ render-core.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 log.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
+image.workspace = true

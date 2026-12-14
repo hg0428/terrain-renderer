@@ -43,11 +43,20 @@ pub struct RendererDesc {
     pub graph: GraphDesc,
     /// The host's threads, files and budgets.
     pub host: HostServices,
+    /// Apply a 16-sample Halton sub-pixel jitter to projections in [`Mode::Realtime`].
+    /// Ignored in [`Mode::Deterministic`].
+    pub temporal_jitter: bool,
 }
 
 impl Default for RendererDesc {
     fn default() -> Self {
-        RendererDesc { mode: Mode::Realtime, frames_in_flight: 2, graph: GraphDesc::default(), host: HostServices::inline() }
+        RendererDesc {
+            mode: Mode::Realtime,
+            frames_in_flight: 2,
+            graph: GraphDesc::default(),
+            host: HostServices::inline(),
+            temporal_jitter: false,
+        }
     }
 }
 
@@ -186,6 +195,7 @@ pub(crate) struct ViewState {
     last_drawn: u64,
     previous_view_projection: Option<Mat4>,
     previous_pre_exposure: f32,
+    previous_jitter: [f32; 2],
     /// Last frame's camera position in the root, and the root's rotation to render axes.
     previous_camera_in_root: DVec3,
     previous_root_rotation: DQuat,
@@ -203,6 +213,7 @@ pub struct Renderer {
     device: Device,
     host: HostServices,
     mode: Mode,
+    temporal_jitter: bool,
     frames_in_flight: usize,
     queue: UpdateQueue,
     spaces: Spaces,
@@ -265,6 +276,7 @@ impl Renderer {
             device: device.clone(),
             host: desc.host,
             mode: desc.mode,
+            temporal_jitter: desc.temporal_jitter,
             frames_in_flight: desc.frames_in_flight.clamp(1, 3) as usize,
             queue: UpdateQueue::new(),
             spaces: Spaces::default(),
@@ -513,6 +525,7 @@ impl Renderer {
                 s.previous_camera_in_root = info.camera_in_root;
                 s.previous_root_rotation = self.spaces.rotation_to_root(info.root).unwrap_or_default();
                 s.previous_pre_exposure = self.view_infos[i].pre_exposure;
+                s.previous_jitter = self.view_infos[i].jitter;
                 if self.mode == Mode::Realtime {
                     s.temporal_index = s.temporal_index.wrapping_add(1);
                 }
@@ -564,6 +577,7 @@ impl Renderer {
                         last_drawn: 0,
                         previous_view_projection: None,
                         previous_pre_exposure: 1.0,
+                        previous_jitter: [0.0; 2],
                         previous_camera_in_root: DVec3::ZERO,
                         previous_root_rotation: DQuat::IDENTITY,
                         frame_views: Vec::new(),
@@ -633,9 +647,19 @@ impl Renderer {
             // The first earlier view with the same texture, or this one: its target number.
             let target = frame.views[..index].iter().position(|o| o.target.texture().same(v.target.texture())).unwrap_or(index) as u32;
             let view = Mat4::from_quat(rotation.conjugate().as_quat());
-            let projection = v.camera.projection.matrix(size.0 as f32 / size.1.max(1) as f32);
-            let view_projection = projection * view;
+            let mut projection = v.camera.projection.matrix(size.0 as f32 / size.1.max(1) as f32);
             let has_history = self.mode == Mode::Realtime && state.last_drawn + 1 == self.frame && state.temporal_index > 0;
+            let jitter_index = if has_history { state.temporal_index } else { 0 };
+            let jitter = if self.temporal_jitter && self.mode == Mode::Realtime {
+                crate::view::halton_jitter(jitter_index)
+            } else {
+                [0.0; 2]
+            };
+            if jitter != [0.0; 2] {
+                projection.z_axis.x -= 2.0 * jitter[0] / size.0.max(1) as f32;
+                projection.z_axis.y += 2.0 * jitter[1] / size.1.max(1) as f32;
+            }
+            let view_projection = projection * view;
             let camera_in_root = self.spaces.transform_point(placement.space, placement.position, root).map_err(|e| err(e.to_string()))?;
             // The raw previous matrix takes positions already converted into last frame's render
             // space (through the previous frame views) to last frame's clip. The reprojection
@@ -694,6 +718,8 @@ impl Renderer {
                 format: v.target.texture().format(),
                 layers: v.layers,
                 temporal_index: state.temporal_index,
+                jitter,
+                previous_jitter: if has_history { state.previous_jitter } else { jitter },
             });
         }
         Ok(())

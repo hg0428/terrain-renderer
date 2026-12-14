@@ -1,0 +1,197 @@
+{
+  "version": 1,
+  "seed": 42,
+  "events": [
+    {
+      "type": "snowfall",
+      "water_equivalent_kg_m2": 70.0,
+      "fresh_density_kg_m3": 86.0,
+      "fresh_grain_radius_m": 0.00012,
+      "wind_direction_deg": 253.0,
+      "orographic_strength": 0.25,
+      "spatial_noise": 0.16,
+      "slope_stickiness": 0.6
+    },
+    {
+      "type": "gravity",
+      "iterations": 18,
+      "mobility": 0.24,
+      "steep_bare_angle_deg": 57.0
+    },
+    {
+      "type": "snowfall",
+      "water_equivalent_kg_m2": 55.0,
+      "fresh_density_kg_m3": 92.0,
+      "fresh_grain_radius_m": 0.00012,
+      "wind_direction_deg": 235.0,
+      "orographic_strength": 0.25,
+      "spatial_noise": 0.14,
+      "slope_stickiness": 0.65
+    },
+    {
+      "type": "gravity",
+      "iterations": 22,
+      "mobility": 0.26,
+      "steep_bare_angle_deg": 56.0
+    },
+    {
+      "type": "snapshot",
+      "name": "fresh"
+    },
+    {
+      "type": "wind",
+      "direction_deg": 235.0,
+      "speed_m_s": 7.800000000000001,
+      "duration_hours": 3.2,
+      "erosion_strength": 0.45,
+      "max_transport_m": 60.0,
+      "wind_packing_density_kg_m3": 285.0
+    },
+    {
+      "type": "gravity",
+      "iterations": 24,
+      "mobility": 0.27,
+      "steep_bare_angle_deg": 55.0
+    },
+    {
+      "type": "snowfall",
+      "water_equivalent_kg_m2": 22.0,
+      "fresh_density_kg_m3": 76.0,
+      "fresh_grain_radius_m": 0.0001,
+      "wind_direction_deg": 226.0,
+      "orographic_strength": 0.18,
+      "spatial_noise": 0.16,
+      "slope_stickiness": 0.72
+    },
+    {
+      "type": "wind",
+      "direction_deg": 242.0,
+      "speed_m_s": 9.1,
+      "duration_hours": 2.4000000000000004,
+      "erosion_strength": 0.32,
+      "max_transport_m": 70.0,
+      "wind_packing_density_kg_m3": 315.0
+    },
+    {
+      "type": "gravity",
+      "iterations": 26,
+      "mobility": 0.28,
+      "steep_bare_angle_deg": 54.0
+    },
+    {
+      "type": "snapshot",
+      "name": "wind-loaded"
+    },
+    {
+      "type": "settle",
+      "days": 17.0,
+      "temperature_c": -7.5
+    },
+    {
+      "type": "melt_refreeze",
+      "melt_mass_kg_m2": 5.5,
+      "loss_fraction": 0.36,
+      "crust_strength": 0.4,
+      "grain_growth_m": 0.00012
+    },
+    {
+      "type": "settle",
+      "days": 8.0,
+      "temperature_c": -5.0
+    },
+    {
+      "type": "snapshot",
+      "name": "before-old-tracks"
+    },
+    {
+      "type": "tracks",
+      "count": 20,
+      "width_m": 1.3679999999999999,
+      "depth_m": 0.12,
+      "length_m": 680.0,
+      "sharpness": 0.35,
+      "berm_fraction": 0.24,
+      "preferred_slope_tan": 0.21,
+      "slope_tolerance_tan": 0.14,
+      "valley_bias": 0.55,
+      "min_start_depth_m": 0.18
+    },
+    {
+      "type": "snapshot",
+      "name": "after-old-tracks"
+    },
+    {
+      "type": "snowfall",
+      "water_equivalent_kg_m2": 12.0,
+      "fresh_density_kg_m3": 72.0,
+      "fresh_grain_radius_m": 9e-05,
+      "wind_direction_deg": 239.0,
+      "orographic_strength": 0.12,
+      "spatial_noise": 0.14,
+      "slope_stickiness": 0.82
+    },
+    {
+      "type": "wind",
+      "direction_deg": 230.0,
+      "speed_m_s": 5.2,
+      "duration_hours": 1.6,
+      "erosion_strength": 0.18,
+      "max_transport_m": 40.0,
+      "wind_packing_density_kg_m3": 265.0
+    },
+    {
+      "type": "settle",
+      "days": 4.0,
+      "temperature_c": -4.0
+    },
+    {
+      "type": "melt_refreeze",
+      "melt_mass_kg_m2": 2.5,
+      "loss_fraction": 0.3,
+      "crust_strength": 0.3,
+      "grain_growth_m": 8e-05
+    },
+    {
+      "type": "snapshot",
+      "name": "before-fresh-tracks"
+    },
+    {
+      "type": "tracks",
+      "count": 16,
+      "width_m": 1.178,
+      "depth_m": 0.16,
+      "length_m": 680.0,
+      "sharpness": 0.88,
+      "berm_fraction": 0.28,
+      "preferred_slope_tan": 0.21,
+      "slope_tolerance_tan": 0.14,
+      "valley_bias": 0.55,
+      "min_start_depth_m": 0.18
+    },
+    {
+      "type": "snapshot",
+      "name": "after-fresh-tracks"
+    },
+    {
+      "type": "gravity",
+      "iterations": 8,
+      "mobility": 0.14,
+      "steep_bare_angle_deg": 55.0
+    },
+    {
+      "type": "snapshot",
+      "name": "before-ripples"
+    },
+    {
+      "type": "ripples",
+      "direction_deg": 235.0,
+      "wavelength_m": 6.0,
+      "amplitude_m": 0.09,
+      "irregularity": 0.72
+    },
+    {
+      "type": "snapshot",
+      "name": "aged"
+    }
+  ]
+}

@@ -110,42 +110,55 @@ impl BalancedCut {
     /// has finished. The resulting patches may cover a superset of the conservatively culled
     /// input. Missing neighbors do not need a stitch. Results are sorted by address.
     pub fn build(&mut self, draws: &[Draw<TileKey>]) -> &[StitchedTile] {
+        self.inspect(draws, |_| {});
+        self.finish()
+    }
+
+    // Only original draws have refinable neighbors. Reuse the last inspection's
+    // masks and fallback ancestors once the selector exhausts useful splits.
+    pub(crate) fn inspect(&mut self, draws: &[Draw<TileKey>], nominate: impl FnMut(TileKey)) {
         self.tiles.clear();
         self.tiles.extend(draws.iter().map(|draw| draw.key));
+        self.scan(nominate);
+    }
 
-        loop {
-            self.replacements.clear();
-            // The last balance pass already has the exact neighbours needed for
-            // stitching. Discard tentative masks only when the cut actually changes.
-            self.output.clear();
-            for &tile in &self.tiles {
-                let mut stitches = EdgeMask::default();
-                for edge in Edge::ALL {
-                    let adjacent = tile.neighbor(edge).0;
-                    let Some(neighbor) = covering(&self.tiles, adjacent) else {
-                        continue;
-                    };
-                    if neighbor.level() >= tile.level() {
-                        continue;
-                    }
-                    let difference = tile.level() - neighbor.level();
-                    if difference <= self.max_difference {
-                        stitches = stitches.with_difference(edge, difference);
-                        continue;
-                    }
-                    let wanted = neighbor.level() + self.max_difference;
-                    let shift = tile.level() - wanted;
-                    let (x, y) = tile.xy();
-                    let parent = TileKey::new(tile.face(), wanted, x >> shift, y >> shift)
-                        .expect("shifting a valid tile preserves its ancestor address");
-                    self.replacements.insert(parent);
+    fn scan(&mut self, mut nominate: impl FnMut(TileKey)) {
+        self.replacements.clear();
+        // The last balance pass already has the exact neighbours needed for
+        // stitching. Discard tentative masks only when the cut actually changes.
+        self.output.clear();
+        for &tile in &self.tiles {
+            let mut stitches = EdgeMask::default();
+            for edge in Edge::ALL {
+                let adjacent = tile.neighbor(edge).0;
+                let Some(neighbor) = covering(&self.tiles, adjacent) else {
+                    continue;
+                };
+                if neighbor.level() >= tile.level() {
+                    continue;
                 }
-                self.output.push(StitchedTile { key: tile, stitches });
+                let difference = tile.level() - neighbor.level();
+                if difference <= self.max_difference {
+                    stitches = stitches.with_difference(edge, difference);
+                    continue;
+                }
+                nominate(neighbor);
+                let wanted = neighbor.level() + self.max_difference;
+                let shift = tile.level() - wanted;
+                let (x, y) = tile.xy();
+                let parent = TileKey::new(tile.face(), wanted, x >> shift, y >> shift)
+                    .expect("shifting a valid tile preserves its ancestor address");
+                self.replacements.insert(parent);
             }
-            if self.replacements.is_empty() {
-                break;
-            }
+            self.output.push(StitchedTile {
+                key: tile,
+                stitches,
+            });
+        }
+    }
 
+    pub(crate) fn finish(&mut self) -> &[StitchedTile] {
+        while !self.replacements.is_empty() {
             let replacements = &self.replacements;
             self.tiles
                 .retain(|&tile| covering(replacements, tile).is_none());
@@ -154,6 +167,7 @@ impl BalancedCut {
                     tile.parent()
                         .is_none_or(|parent| covering(replacements, parent).is_none())
                 }));
+            self.scan(|_| {});
         }
 
         self.output.sort_unstable_by_key(|tile| tile.key);
@@ -181,7 +195,9 @@ fn covering(tiles: &HashSet<TileKey>, mut key: TileKey) -> Option<TileKey> {
 /// [`BalancedCut::for_layout`].
 pub fn patch_indices(layout: Layout, stitches: EdgeMask) -> Vec<u32> {
     let mut indices = Vec::with_capacity((layout.quads() * layout.quads() * 6) as usize);
-    emit_triangles(layout, stitches, |triangle| indices.extend_from_slice(&triangle));
+    emit_triangles(layout, stitches, |triangle| {
+        indices.extend_from_slice(&triangle)
+    });
     indices
 }
 
@@ -214,7 +230,14 @@ pub(crate) fn emit_triangles(layout: Layout, stitches: EdgeMask, mut emit: impl 
             let b = index(x + 1, y);
             let c = index(x, y + 1);
             let d = index(x + 1, y + 1);
-            for [a, b, c] in [[a, b, d], [a, d, c]] {
+            // Alternate quad diagonals (diamond triangulation) so diagonal alpine
+            // ridges do not form uniform sawtooth stairsteps along one grid axis.
+            let tris = if (x + y) & 1 == 0 {
+                [[a, b, d], [a, d, c]]
+            } else {
+                [[a, b, c], [b, d, c]]
+            };
+            for [a, b, c] in tris {
                 if a != b && b != c && a != c {
                     emit([a, b, c]);
                 }

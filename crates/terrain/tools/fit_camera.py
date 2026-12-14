@@ -63,6 +63,44 @@ OUT_DIR = RENDERER / "target" / "camera-fit"
 IMAGE_PATH = RENDERER / "reference-images" / "snow-covered-alpine-ridge-panorama.png"
 
 
+def chain_wide_peaks(grid, lat_range: tuple, lon_range: tuple, min_height: float,
+                     cell: float = 0.008, suppress_m: float = 4000.0, top: int = 160) -> list:
+    """Alpine-chain-wide summit candidates: local maxima of the composite grid
+    on a subsampled lattice, scipy maximum-filter for the dominance test.
+    Height-ordered with distance suppression — prominence approximated by the
+    combination, adequate for silhouette geometry which high summits dominate."""
+    from scipy.ndimage import maximum_filter
+    lats = np.arange(lat_range[0], lat_range[1], cell)
+    lons = np.arange(lon_range[0], lon_range[1], cell)
+    la, lo = np.meshgrid(lats, lons, indexing="ij")
+    h = grid.sample(la, lo)
+    h = np.where(np.isfinite(h), h, -np.inf)
+    mean_lat = math.radians(np.mean(lat_range))
+    # dominance radius ~1.5 km in lattice cells
+    dy = max(int(round(1500.0 / (cell * 111320.0))), 1)
+    dx = max(int(round(1500.0 / (cell * 111320.0 * math.cos(mean_lat)))), 1)
+    local_max = maximum_filter(h, size=(2 * dy + 1, 2 * dx + 1), mode="nearest")
+    peaks = []
+    idx = np.argwhere((h == local_max) & (h > min_height))
+    for iy, ix in idx:
+        peaks.append((float(h[iy, ix]), float(la[iy, ix]), float(lo[iy, ix])))
+    peaks.sort(reverse=True)
+    accepted = []
+    for height, la_, lo_ in peaks:
+        too_close = False
+        for h2, la2, lo2 in accepted:
+            ddy = (la_ - la2) * 111320.0
+            ddx = (lo_ - lo2) * 111320.0 * math.cos(mean_lat)
+            if ddx ** 2 + ddy ** 2 < suppress_m ** 2:
+                too_close = True
+                break
+        if not too_close:
+            accepted.append((height, la_, lo_))
+        if len(accepted) >= top:
+            break
+    return accepted
+
+
 def candidate_peaks(grid: ts.CompositeGrid, lat0: float, lon0: float, radius_m: float,
                     min_height: float, cell: float = 0.01, top: int = 40) -> list:
     """Summit candidates generated from the terrain itself: local maxima of the
@@ -161,7 +199,10 @@ def fit_one(azimuths, angles, columns, width, height, model: str):
     cy = height / 2.0
     x = np.array([c["x"] for c in columns], dtype=np.float64)
     y = np.array([c["y"] for c in columns], dtype=np.float64)
-    w = np.array([max(c["confidence"], 0.05) for c in columns], dtype=np.float64)
+    # Crest anchors dominate: confidence enters squared, so weak-onset veil
+    # columns (~0.2) carry a twentieth of a decisive crest column's weight
+    # instead of a third. The geometric truth lives in the sharp edges.
+    w = np.array([max(c["confidence"], 0.02) ** 2 for c in columns], dtype=np.float64)
     holdout = np.array([c.get("holdout", False) for c in columns], dtype=bool)
     fit_mask = ~holdout
     elev_of_row, row_of_elev = make_projection(model)
@@ -176,7 +217,15 @@ def fit_one(azimuths, angles, columns, width, height, model: str):
         sky_el = interp_skyline(azimuths, angles, az)
         # predicted image row of the terrain silhouette
         y_pred = row_of_elev(sky_el, cy, f, el0, tilt, xf, cx)
-        return (y_pred - yf) * wf
+        err = y_pred - yf
+        # One-sided physics: the silhouette is the geometrically highest line.
+        # A measured point ABOVE the synthetic silhouette is physically
+        # impossible: image y runs downward, so that violation is err positive
+        # (measured row smaller than predicted) and must dominate. A measured
+        # point below the silhouette is explained by atmospheric veiling and
+        # constrains weakly. Weight ratio 6:1.
+        side = np.where(err > 0.0, 6.0, 1.0)
+        return err * np.sqrt(wf) * side
 
     # Initial: image centre azimuth 180 (south), pitch 0, f so that width spans ~100 deg.
     best = None
@@ -263,7 +312,7 @@ def write_fit_qa_png(path: Path, image_path: Path, columns, y_pred) -> None:
     pngio.encode(str(path), out)
 
 
-def main() -> None:
+def run() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--traces", type=Path, required=True)
     parser.add_argument("--near", type=Path, default=None)
@@ -278,6 +327,13 @@ def main() -> None:
     parser.add_argument("--skyline-step-deg", type=float, default=0.02)
     parser.add_argument("--skyline-max-range", type=float, default=300_000.0)
     parser.add_argument("--skyline-step-m", type=float, default=150.0)
+    parser.add_argument("--scan-region", action="store_true",
+                        help="scan the whole alpine chain inside the wide raster instead of a radius")
+    parser.add_argument("--scan-lat", type=float, nargs=2, default=(45.6, 47.6))
+    parser.add_argument("--scan-lon", type=float, nargs=2, default=(5.8, 13.2))
+    parser.add_argument("--fixed-position", type=float, nargs=3, default=None,
+                        metavar=("LAT", "LON", "HEIGHT_M"),
+                        help="skip the candidate scan; fit exactly this observer and dump full detail")
     parser.add_argument("--out", type=Path, default=OUT_DIR)
     args = parser.parse_args()
 
@@ -301,15 +357,63 @@ def main() -> None:
     print(f"trace: {len(sky_columns)} columns, {sum(c['holdout'] for c in sky_columns)} held out", flush=True)
 
     lat0, lon0 = args.centre
+    if args.fixed_position is not None:
+        la, lo, observer_h = args.fixed_position
+        sky_columns_fixed = sky_columns
+        azimuths, angles, sky = dense_skyline(grid, la, lo, observer_h, args.skyline_step_deg,
+                                              args.skyline_max_range, args.skyline_step_m, 0.13)
+        best_fit = None
+        for model in ("cylindrical", "equirectangular"):
+            fit = fit_one(azimuths, angles, sky_columns_fixed, width, height, model)
+            if best_fit is None or fit["wrmse_fit_px"] < best_fit["wrmse_fit_px"]:
+                best_fit = fit
+                best_fit["model"] = model
+        # per-column detail with terrain range: the decisive depth-structure evidence
+        cx, cy = width / 2.0, height / 2.0
+        f = best_fit["focal_px_per_rad"]
+        detail = []
+        sky_ranges = sky["range_m"]
+        sky_heights = sky["height_m"]
+        azimuths_arr = np.arange(0.0, 360.0, args.skyline_step_deg)
+        for c, yp, err in zip(best_fit["columns"], best_fit["y_pred_all"], best_fit["err_all"]):
+            az = best_fit["yaw_deg"] + math.degrees((c["x"] - cx) / f)
+            pos = int(round((az % 360.0) / args.skyline_step_deg)) % azimuths_arr.size
+            detail.append({
+                "x": c["x"], "y_measured": c["y"], "y_pred": round(yp, 2),
+                "residual_px": round(err, 2), "confidence": c["confidence"],
+                "holdout": c.get("holdout", False), "azimuth_deg": round(az % 360.0, 2),
+                "silhouette_range_km": round(float(sky_ranges[pos]) / 1000.0, 1),
+                "silhouette_height_m": round(float(sky_heights[pos]), 0),
+            })
+        best_fit["detail"] = detail
+        best_fit["lat"], best_fit["lon"], best_fit["observer_height_m"] = la, lo, observer_h
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "fixed-position-fit.json").write_text(json.dumps(best_fit, indent=1) + "\n")
+        write_comparison_svg(args.out / "fixed-position-comparison.svg", width, height,
+                             best_fit["columns"], best_fit["y_pred_all"],
+                             f"fixed fit at {la},{lo}")
+        if IMAGE_PATH.exists():
+            write_fit_qa_png(args.out / "fixed-position-qa.png", IMAGE_PATH,
+                             best_fit["columns"], best_fit["y_pred_all"])
+        print(f"fixed fit: wrmse {best_fit['wrmse_fit_px']:.2f}px holdout-mae "
+              f"{best_fit['mae_holdout_px']:.2f}px model={best_fit['model']} "
+              f"yaw={best_fit['yaw_deg']:.2f} focal={best_fit['focal_px_per_rad']:.0f}", flush=True)
+        print(f"detail written to {args.out / 'fixed-position-fit.json'}", flush=True)
+        return
     print("generating summit candidates from terrain…", flush=True)
     started = time.time()
-    candidates = candidate_peaks(grid, lat0, lon0, args.scan_radius, args.min_peak_height,
-                                 top=args.max_candidates)
+    if args.scan_region:
+        candidates = chain_wide_peaks(grid, tuple(args.scan_lat), tuple(args.scan_lon),
+                                      args.min_peak_height, top=args.max_candidates)
+    else:
+        candidates = candidate_peaks(grid, lat0, lon0, args.scan_radius, args.min_peak_height,
+                                     top=args.max_candidates)
     print(f"{len(candidates)} candidates in {time.time()-started:.1f}s", flush=True)
     # Always include the exact scan centre at its sampled height: the recommended
     # viewpoint must appear in the ranking even if it is not a lattice maximum.
-    centre_h = float(grid.sample(np.array(lat0), np.array(lon0)))
-    candidates.insert(0, (centre_h, lat0, lon0))
+    if not args.scan_region:
+        centre_h = float(grid.sample(np.array(lat0), np.array(lon0)))
+        candidates.insert(0, (centre_h, lat0, lon0))
 
     args.out.mkdir(parents=True, exist_ok=True)
     results = []
@@ -385,4 +489,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    run()

@@ -1,0 +1,20 @@
+[package]
+name = "terrain-refinement"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Does statistical detail below a raster's spacing look like the real survey? (answered: not yet)"
+
+[[bin]]
+name = "refine-elevation"
+path = "src/main.rs"
+
+[dependencies]
+terrain = { workspace = true, features = ["heightmap"] }
+render-core.workspace = true
+material.workspace = true
+bytemuck.workspace = true
+serde_json.workspace = true
+image.workspace = true
+crc32fast = "1"

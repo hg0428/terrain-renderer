@@ -8,6 +8,7 @@ description = "Level 3: lights in physical units, their update queue, and shadow
 
 [dependencies]
 render-core.workspace = true
+cull.workspace = true
 glam.workspace = true
 log.workspace = true
 bytemuck.workspace = true

@@ -6,7 +6,7 @@
 
 use glam::{DQuat, DVec3, Vec2, Vec3, Vec4};
 use lighting::environment::{cube_direction, horizon_fade, sh_irradiance, sh_project, sh_radiance};
-use lighting::{CascadeConfig, DirectionalLight, EnvironmentDesc, Illuminance, LightId, Lighting, PROBE_MIPS, PROBE_SIZE, Radiance, Source};
+use lighting::{CascadeConfig, DirectionalLight, EnvironmentDesc, Illuminance, LightId, Lighting, PROBE_MIPS, PROBE_SIZE, Radiance, Source, VirtualShadowConfig};
 use material::{Materials, OpenPbr, openpbr};
 use mesh::{MeshData, MeshInstance, Meshes};
 use render_core::determinism::{Seed, SimTime};
@@ -43,6 +43,8 @@ struct Scene {
     sun: LightId,
     plane_m: material::MaterialId,
     sphere_m: material::MaterialId,
+    sphere_mesh: mesh::MeshId,
+    sphere_instance: mesh::InstanceId,
 }
 
 fn toward_sun() -> DVec3 {
@@ -50,16 +52,26 @@ fn toward_sun() -> DVec3 {
     DVec3::new(0.8, 0.35, 0.55).normalize()
 }
 
+fn scene_cascades() -> CascadeConfig {
+    CascadeConfig { count: 2, near: 0.1, first_far: 12.0, max_distance: 40.0, map_size: 1024, caster_reach: 50.0, ..Default::default() }
+}
+
 fn scene() -> Scene {
     scene_sized(W, H)
 }
 
 fn scene_sized(w: u32, h: u32) -> Scene {
+    scene_with(w, h, None)
+}
+
+fn scene_with(w: u32, h: u32, virtual_shadows: Option<VirtualShadowConfig>) -> Scene {
     let device = Device::new(&DeviceDesc { label: "lit scene".into(), ..Default::default() }).expect("a GPU");
     let mut renderer = Renderer::new(&device, RendererDesc::default()).unwrap();
     let out = device.create_buffer(&BufferDesc { label: "capture", size: (w * h * 16) as u64, usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC, pool: MemoryPool::BUFFERS }).unwrap();
     let materials = renderer.add_feature(Materials::new()).unwrap();
-    let lighting = renderer.add_feature(Lighting::new()).unwrap();
+    let mut lights = Lighting::new();
+    lights.set_virtual_shadows(virtual_shadows).unwrap();
+    let lighting = renderer.add_feature(lights).unwrap();
     let meshes = renderer.add_feature(Meshes::new()).unwrap();
     let capture = renderer.add_feature(Capture::new(out, (w, h))).unwrap();
     renderer.add_feature(post::Tonemap::new(&[Format::Rgba8Unorm], post::Display::default())).unwrap();
@@ -72,7 +84,7 @@ fn scene_sized(w: u32, h: u32) -> Scene {
     let mq = renderer.feature(materials).unwrap().queue();
     let (plane_m, sphere_m) = (mq.create(plane.clone()), mq.create(sphere.clone()));
     let lq = renderer.feature(lighting).unwrap().queue();
-    let shadows = CascadeConfig { count: 2, near: 0.1, first_far: 12.0, max_distance: 40.0, map_size: 1024, caster_reach: 50.0, ..Default::default() };
+    let shadows = scene_cascades();
     let sun = lq.create(DirectionalLight {
         source: Source::Direction { space: world, toward: toward_sun() },
         illuminance: Illuminance::Lux(LUX),
@@ -83,12 +95,12 @@ fn scene_sized(w: u32, h: u32) -> Scene {
     let (plane_mesh, sphere_mesh) = (gq.create_mesh(MeshData::plane(40.0, 8)), gq.create_mesh(MeshData::sphere(1.0, 96)));
     let at = |p: DVec3| Placement { space: world, position: p, rotation: DQuat::IDENTITY };
     gq.create_instance(MeshInstance { mesh: plane_mesh, material: plane_m, placement: at(DVec3::ZERO), scale: Vec3::ONE, cast_shadows: true });
-    gq.create_instance(MeshInstance { mesh: sphere_mesh, material: sphere_m, placement: at(DVec3::new(0.0, 0.0, 1.0)), scale: Vec3::ONE, cast_shadows: true });
+    let sphere_instance = gq.create_instance(MeshInstance { mesh: sphere_mesh, material: sphere_m, placement: at(DVec3::new(0.0, 0.0, 1.0)), scale: Vec3::ONE, cast_shadows: true });
 
     let target = device.create_texture(&TextureDesc::d2("target", w, h, Format::Rgba8Unorm, TextureUsage::RENDER_TARGET | TextureUsage::COPY_SRC, MemoryPool::TARGETS)).unwrap();
     // Looking straight down (the camera's −z is the world's −z), +y up the image.
     let camera = Camera { placement: at(DVec3::new(0.0, 0.0, HEIGHT)), projection: Projection::Perspective { fov_y: FOV, near: 0.1 }, ev100: EV100 };
-    Scene { device, renderer, target, capture, lighting, meshes, materials, view, camera, toward: toward_sun().as_vec3(), plane, sphere, world, sun, plane_m, sphere_m }
+    Scene { device, renderer, target, capture, lighting, meshes, materials, view, camera, toward: toward_sun().as_vec3(), plane, sphere, world, sun, plane_m, sphere_m, sphere_mesh, sphere_instance }
 }
 
 impl Scene {
@@ -247,6 +259,45 @@ fn plane_visibility(scene: &Scene, pixels: &[Vec4], mask: f32) -> Vec<Option<f32
     out
 }
 
+// Guards the drift's fixed-width shadow edge by varying only the source's angular radius.
+#[test]
+fn a_wider_disc_softens_the_penumbra_and_preserves_the_umbra() {
+    let mut scene = scene();
+    let pixels = scene.render();
+    let point = plane_visibility(&scene, &pixels, 16.0);
+    let star = scene.renderer.queue().create_space(SpaceDesc {
+        label: "disc".into(),
+        parent: Some(scene.world),
+        motion: SpaceMotion::Fixed(Pose {
+            position: scene.camera.placement.position + toward_sun() * 1000.0,
+            rotation: DQuat::IDENTITY,
+        }),
+    });
+    let lights = scene.renderer.feature(scene.lighting).unwrap().queue();
+    lights.remove(scene.sun);
+    lights.create(DirectionalLight {
+        source: Source::Body { space: star, radius: 50.0 },
+        illuminance: Illuminance::Lux(LUX),
+        color: [1.0; 3],
+        shadows: Some(scene_cascades()),
+    });
+    let pixels = scene.render();
+    let disc = plane_visibility(&scene, &pixels, 16.0);
+    let mut edge = [0.0; 2];
+    let mut dark = 0;
+    for (a, b) in point.into_iter().zip(disc) {
+        let (Some(a), Some(b)) = (a, b) else { continue };
+        for (sum, v) in edge.iter_mut().zip([a, b]) {
+            *sum += (v * (1.0 - v)).max(0.0);
+        }
+        if a < 0.001 && b < 0.001 { dark += 1; }
+        if a > 0.999 { assert!(b > 0.90, "unexpected darkening on the plane: {b}"); }
+    }
+    eprintln!("integrated edge weights {edge:?}, shared umbra {dark} px");
+    assert!(dark > 100);
+    assert!(edge[1] > 1.15 * edge[0], "penumbra failed to broaden: {edge:?}");
+}
+
 #[test]
 fn a_moving_camera_keeps_the_shadow_still() {
     // Cascades are snapped to a grid fixed in the world (the anchor), so a world point's shadow
@@ -276,6 +327,50 @@ fn a_moving_camera_keeps_the_shadow_still() {
     eprintln!("{compared} plane pixels compared, {edge} on a shadow edge; worst visibility change {worst:.2e}");
     assert!(edge >= 40, "the comparison covers the shadow's penumbra ({edge} pixels)");
     assert!(worst < 2e-3, "the shadow moved with the camera: visibility changed by {worst}");
+}
+
+// Guards mesh casters in virtual shadow pages: drawn into the pages their receivers request
+// (depth prepass), and redrawn where a moved caster was and now is (the page cache otherwise
+// keeps the old shadow).
+#[test]
+fn virtual_shadow_pages_shadow_meshes_and_follow_a_moved_caster() {
+    let mut scene = scene_with(W, H, Some(VirtualShadowConfig::default()));
+    let toward = scene.toward;
+    let pixel = |p: Vec3| {
+        let ndc = Vec2::new(p.x / -p.z, p.y / -p.z) / (FOV * 0.5).tan();
+        (((ndc.x + 1.0) * 0.5 * W as f32) as u32, ((1.0 - ndc.y) * 0.5 * H as f32) as u32)
+    };
+    // The shadow of a sphere centred at `c` (world) on the plane, in render space.
+    let shadow_of = |c: Vec3| c - toward * (c.z / toward.z) - Vec3::new(0.0, 0.0, HEIGHT as f32);
+    let plane = scene.plane.clone();
+    let visibility = |pixels: &[Vec4], p: Vec3| {
+        let (x, y) = pixel(p);
+        let lit = predict(&plane, p, Vec3::Z, Vec3::X, toward);
+        pixels[(y * W + x) as usize].truncate().dot(Vec3::ONE) / lit.dot(Vec3::ONE)
+    };
+    // Two frames: the cache is warm for the second.
+    scene.render();
+    let pixels = scene.render();
+    let first = shadow_of(Vec3::new(0.0, 0.0, 1.0));
+    let ground = Vec3::new(toward.x, toward.y, 0.0).normalize();
+    let (dark, beyond) = (visibility(&pixels, first), visibility(&pixels, first - ground * 3.5));
+    eprintln!("shadow centre visibility {dark:.4}, 3.5 m beyond {beyond:.4}");
+    assert!(dark < 0.01, "the sphere shadows the plane: visibility {dark}");
+    assert!((beyond - 1.0).abs() < 0.01, "lit beyond the shadow: visibility {beyond}");
+    let stats = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap();
+    assert_eq!(stats.overflow, 0, "{stats:?}");
+
+    // Move the sphere 3 m along −y, across the light's ground direction: the old shadow goes, a
+    // new one appears.
+    let moved = Vec3::new(0.0, -3.0, 1.0);
+    let gq = scene.renderer.feature(scene.meshes).unwrap().queue();
+    let at = Placement { space: scene.world, position: moved.as_dvec3(), rotation: DQuat::IDENTITY };
+    gq.set_instance(scene.sphere_instance, MeshInstance { mesh: scene.sphere_mesh, material: scene.sphere_m, placement: at, scale: Vec3::ONE, cast_shadows: true });
+    let pixels = scene.render();
+    let (old, new) = (visibility(&pixels, first), visibility(&pixels, shadow_of(moved)));
+    eprintln!("after the move: old shadow visibility {old:.4}, new {new:.4}");
+    assert!((old - 1.0).abs() < 0.01, "the old shadow is gone: visibility {old}");
+    assert!(new < 0.01, "the moved sphere casts its shadow: visibility {new}");
 }
 
 /// Writes a tonemapped view of the scene from an oblique camera to `$LIT_SCENE_PNG`, for looking

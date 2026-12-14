@@ -1,0 +1,29 @@
+{
+  "alpine": {
+    "latitude": 46.85,
+    "longitude": 8.1,
+    "radius_m": 5000,
+    "pocket_depth_m": 0.08
+  },
+  "patch_budget": 2048,
+  "mesh_mib": 64,
+  "shadow_distance_m": 500,
+  "first_shadow_split_m": 6.0,
+  "sun_azimuth_degrees": 22.0,
+  "sun_elevation_degrees": 12.0,
+  "sun_lux": 127500,
+  "sun_color": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "exposure_ev100": 13.3,
+  "latitude": 46.849973020351825,
+  "longitude": 8.1,
+  "altitude_m": 2102,
+  "ground_clearance_m": 0.91,
+  "heading_degrees": 0,
+  "pitch_degrees": -16.5,
+  "vertical_fov_degrees": 13.5,
+  "display": "neutral"
+}

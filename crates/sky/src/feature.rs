@@ -1,7 +1,7 @@
 //! The [`Sky`] render feature.
 
 use bytemuck::{Pod, Zeroable, bytes_of};
-use lighting::{AtmosphereAmbient, GROUP2_ENTRIES, LightingFrame};
+use lighting::{AtmosphereAmbient, CloudLayer, CloudLayerGpu, GROUP2_ENTRIES, LightingFrame};
 use render_core::gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, Blend, ColorTarget, ComputePipeline,
     ComputePipelineDesc, Format, Limits, Primitive, RenderPipeline, RenderPipelineDesc, SampleKind,
@@ -27,6 +27,10 @@ const DEFAULT_AERIAL_SIZE: (u32, u32) = (64, 128);
 const DEFAULT_AERIAL_SLICES: u32 = 64;
 /// Fibonacci directions for the atmosphere's band-2 SH. Order 2 does not need more.
 const SH_DIRECTIONS: u32 = 128;
+/// Fibonacci directions per entry of the atmosphere's irradiance table.
+const IRRADIANCE_DIRECTIONS: u32 = 512;
+/// Groups of the table's dispatch: one thread per entry, 64 a group (`project_irradiance`).
+const IRRADIANCE_GROUPS: u32 = lighting::gpu::ENVIRONMENT_IRRADIANCE_ENTRIES.div_ceil(64);
 
 /// The largest marching count the feature accepts. This is a guard against accidental
 /// frame-time explosions, not a quality target: production defaults are far below it.
@@ -35,6 +39,31 @@ pub const MAX_RAYMARCH_STEPS: u32 = 1024;
 /// The largest aerial slice count the feature accepts. Device array-layer and memory limits
 /// usually bind first; this guards against accidental pathological allocations.
 pub const MAX_AERIAL_SLICES: u32 = 1024;
+
+/// World-space basin-confined valley inversion fog layer, integrated with aerial perspective
+/// in a single pass so atmospheric extinction and in-scattering are counted once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ValleyFog {
+    /// Peak extinction coefficient in m⁻¹. Zero disables valley fog.
+    pub density: f32,
+    /// Altitude of the flat inversion top above planet `bottom_radius` in metres.
+    pub top_altitude_m: f32,
+    /// Vertical transition softness at the inversion top in metres.
+    pub falloff_m: f32,
+    /// Optional minimum ray distance before fog begins (metres).
+    pub min_distance_m: f32,
+}
+
+impl Default for ValleyFog {
+    fn default() -> Self {
+        Self {
+            density: 0.0,
+            top_altitude_m: 1200.0,
+            falloff_m: 160.0,
+            min_distance_m: 0.0,
+        }
+    }
+}
 
 /// Quality settings of [`Sky`].
 ///
@@ -67,6 +96,10 @@ pub struct SkySettings {
     /// transition and the strongest low-Sun forward-scattering gradient. Zero disables the band;
     /// larger values cost composite time but use the accurate march for more grazing surfaces.
     pub horizon_direct_width: f32,
+    /// Optional world-space valley inversion fog layer.
+    pub valley_fog: ValleyFog,
+    /// Optional high-altitude spherical cloud/cirrus shell (`CloudLayer::none()` disables it).
+    pub cloud_layer: CloudLayer,
 }
 
 impl Default for SkySettings {
@@ -78,6 +111,8 @@ impl Default for SkySettings {
             aerial_size: DEFAULT_AERIAL_SIZE,
             aerial_slices: DEFAULT_AERIAL_SLICES,
             horizon_direct_width: 0.10,
+            valley_fog: ValleyFog::default(),
+            cloud_layer: CloudLayer::none(),
         }
     }
 }
@@ -146,6 +181,9 @@ impl SkySettings {
             )
             .into());
         }
+        self.cloud_layer
+            .validate()
+            .map_err(|e| FeatureError::from(format!("sky: cloud_layer: {e}")))?;
         Ok(())
     }
 
@@ -190,6 +228,11 @@ struct SkyDraw {
     slices: u32,
     steps: u32,
     horizon_direct_width: f32,
+    fog_density: f32,
+    fog_top_m: f32,
+    fog_falloff_m: f32,
+    fog_min_dist_m: f32,
+    cloud: CloudLayerGpu,
 }
 
 #[repr(C)]
@@ -209,7 +252,7 @@ struct ShParams {
     dirs: u32,
 }
 
-const _: () = assert!(size_of::<SkyDraw>() == 16);
+const _: () = assert!(size_of::<SkyDraw>() == 80);
 const _: () = assert!(size_of::<SkyBakeParams>() == 12);
 const _: () = assert!(size_of::<ShParams>() == 16);
 
@@ -228,6 +271,7 @@ struct Gpu {
     sky_view: ComputePipeline,
     aerial: ComputePipeline,
     project: ComputePipeline,
+    irradiance: ComputePipeline,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -281,7 +325,7 @@ enum SkyPass {
 ///
 /// Register Lighting before Sky. In Upload the feature bakes the sky-view table, the aerial
 /// volume and, for each [`lighting::Radiance::Atmosphere`] environment, that environment's
-/// band-2 SH (no sun disc). In Sky it copies the opaque colour and motion, then composites.
+/// band-2 SH and irradiance table (no sun disc). In Sky it copies the opaque colour and motion, then composites.
 /// Surface motion passes through; sky pixels reproject their ray at infinity. The composite
 /// draws the sun discs. Same-frame skylight needs Lighting registered first, so the SH write
 /// happens in Upload before opaque reads it.
@@ -498,10 +542,7 @@ impl RenderFeature for Sky {
     }
 
     fn register(&mut self, ctx: &mut RegisterContext) -> Result<(), FeatureError> {
-        ctx.shaders
-            .add("lighting::lights", lighting::gpu::LIGHTS_WGSL);
-        ctx.shaders
-            .add("lighting::atmosphere", lighting::gpu::ATMOSPHERE_WGSL);
+        lighting::gpu::add_modules(ctx.shaders);
         ctx.shaders.add("sky::map", include_str!("sky_map.wesl"));
         ctx.shaders.add("sky::bake", include_str!("sky_bake.wesl"));
         ctx.shaders.add("sky::sh", include_str!("sky_sh.wesl"));
@@ -640,6 +681,13 @@ impl RenderFeature for Sky {
             sets: &[&sh_layout],
             immediate_size: size_of::<ShParams>() as u32,
         })?;
+        let irradiance = device.create_compute_pipeline(&ComputePipelineDesc {
+            label: "sky irradiance",
+            shader: &sh_shader,
+            entry: "project_irradiance",
+            sets: &[&sh_layout],
+            immediate_size: size_of::<ShParams>() as u32,
+        })?;
         self.gpu = Some(Gpu {
             limits: device.caps().limits,
             copy_layout,
@@ -654,6 +702,7 @@ impl RenderFeature for Sky {
             sky_view,
             aerial,
             project,
+            irradiance,
         });
         ctx.build_in(&[Phase::Upload, Phase::Sky]);
         Ok(())
@@ -813,6 +862,10 @@ impl RenderFeature for Sky {
                 cp.set_binding_set(1, &set);
                 cp.set_immediates(0, bytes_of(&params));
                 cp.dispatch(1, 1, 1);
+                cp.set_pipeline(&gpu.irradiance);
+                cp.set_binding_set(1, &set);
+                cp.set_immediates(0, bytes_of(&ShParams { dirs: IRRADIANCE_DIRECTIONS, ..params }));
+                cp.dispatch(IRRADIANCE_GROUPS, 1, 1);
             }
             SkyPass::Copy { source, motion } => {
                 let input_set = ctx.binding_set(
@@ -854,6 +907,11 @@ impl RenderFeature for Sky {
                     slices: self.settings.aerial_slices,
                     steps: self.settings.background_steps,
                     horizon_direct_width: self.settings.horizon_direct_width,
+                    fog_density: self.settings.valley_fog.density.max(0.0),
+                    fog_top_m: self.settings.valley_fog.top_altitude_m,
+                    fog_falloff_m: self.settings.valley_fog.falloff_m.max(1.0),
+                    fog_min_dist_m: self.settings.valley_fog.min_distance_m.max(0.0),
+                    cloud: self.settings.cloud_layer.to_gpu(),
                 };
                 let rp = ctx.render()?;
                 rp.set_pipeline(&gpu.composite);

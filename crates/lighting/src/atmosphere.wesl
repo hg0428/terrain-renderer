@@ -146,3 +146,45 @@ fn atmosphere_raymarch(
     }
     return AtmosphereRaymarch(luminance, throughput);
 }
+
+// The irradiance table of an `Atmosphere` environment (`Environments::irradiance` in
+// `lights.wesl`, written by the `sky` crate). Its pole is the view's up, where most ground faces:
+// rows are zenith angles 0..π with both ends included, columns azimuths, all in render axes. Each
+// table starts with two vec4s, the up axis and the azimuth-zero axis.
+const IRRADIANCE_ROWS: u32 = 33u;
+const IRRADIANCE_COLUMNS: u32 = 16u;
+const IRRADIANCE_STRIDE: u32 = 2u + IRRADIANCE_ROWS * IRRADIANCE_COLUMNS; // vec4s per table
+const IRRADIANCE_PI: f32 = 3.14159265358979;
+
+// The normal of the entry at (`row`, `column`).
+fn irradiance_normal(up: vec3f, x_axis: vec3f, row: u32, column: u32) -> vec3f {
+    let theta = IRRADIANCE_PI * f32(row) / f32(IRRADIANCE_ROWS - 1u);
+    let phi = 2.0 * IRRADIANCE_PI * f32(column) / f32(IRRADIANCE_COLUMNS);
+    return up * cos(theta) + (x_axis * cos(phi) + cross(x_axis, up) * sin(phi)) * sin(theta);
+}
+
+// The entries around a normal, and the weights of the second row and column.
+struct IrradianceTap {
+    rows: vec2u,
+    columns: vec2u,
+    weights: vec2f,
+}
+
+// Rows are blended linearly in cos θ, not θ: irradiance under a bright ground and a darker sky
+// is close to linear in cos θ, so this keeps the curve between rows.
+fn irradiance_tap(up: vec3f, x_axis: vec3f, n: vec3f) -> IrradianceTap {
+    let c = clamp(dot(n, up), -1.0, 1.0);
+    let step = IRRADIANCE_PI / f32(IRRADIANCE_ROWS - 1u);
+    let row = min(u32(acos(c) / step), IRRADIANCE_ROWS - 2u);
+    let c0 = cos(step * f32(row));
+    let c1 = cos(step * f32(row + 1u));
+    let flat = vec2f(dot(n, x_axis), dot(n, cross(x_axis, up)));
+    var turn = 0.0;
+    if dot(flat, flat) > 1e-12 { // every column is the same at the poles
+        turn = fract(atan2(flat.y, flat.x) / (2.0 * IRRADIANCE_PI));
+    }
+    let across = turn * f32(IRRADIANCE_COLUMNS);
+    let column = u32(across) % IRRADIANCE_COLUMNS;
+    return IrradianceTap(vec2u(row, row + 1u), vec2u(column, (column + 1u) % IRRADIANCE_COLUMNS),
+        vec2f(saturate((c0 - c) / (c0 - c1)), fract(across)));
+}

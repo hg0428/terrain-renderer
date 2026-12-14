@@ -18,8 +18,10 @@ host.workspace = true
 image = { workspace = true, optional = true }
 lod.workspace = true
 lighting.workspace = true
+material.workspace = true
 cull.workspace = true
 render-core.workspace = true
+trace.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,3 +37,8 @@ required-features = ["heightmap"]
 [[example]]
 name = "stream_elevation"
 path = "examples/stream_elevation.rs"
+
+[[bin]]
+name = "refine-limestone"
+path = "src/bin/refine_limestone.rs"
+required-features = ["heightmap"]

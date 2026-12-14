@@ -2,9 +2,9 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::{SnowState, TerrainSurface};
 use foldhash::{HashMap, HashMapExt};
 use glam::DVec3;
-use crate::{SnowState, TerrainSurface};
 use host::Io;
 use lod::{CubeFace, Sphere, TileKey};
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,11 @@ impl Layout {
                 "expected a positive finite radius and a power-of-two grid of 2–256 quads",
             ));
         }
-        Ok(Self { radius, quads, snow: false })
+        Ok(Self {
+            radius,
+            quads,
+            snow: false,
+        })
     }
 
     /// Reference sea-level radius, in metres.
@@ -63,7 +67,9 @@ impl Layout {
     }
 
     pub(crate) fn page_bytes(self, count: usize) -> usize {
-        self.patch_len() * count * (size_of::<f32>() + if self.snow { size_of::<SnowState>() } else { 0 })
+        self.patch_len()
+            * count
+            * (size_of::<f32>() + if self.snow { size_of::<SnowState>() } else { 0 })
     }
 }
 
@@ -267,20 +273,34 @@ impl Page {
         let mut snow = layout.snow.then(|| Vec::with_capacity(len));
         for patch in bytes.chunks_exact(layout.page_bytes(1)) {
             let (ground, state) = patch.split_at(layout.patch_len() * size_of::<f32>());
-            let mut words = state.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w));
+            let mut words = state
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| f32::from_le_bytes(*w));
             for word in ground.as_chunks::<4>().0 {
                 let ground_m = f32::from_le_bytes(*word);
                 let column = if let Some(columns) = &mut snow {
                     // The checked patch length reserves four words per ground sample.
                     let [depth_m, density_kg_m3, grain_radius_m, crust] =
                         std::array::from_fn(|_| words.next().expect("checked surface page size"));
-                    let value = SnowState { depth_m, density_kg_m3, grain_radius_m, crust };
+                    let value = SnowState {
+                        depth_m,
+                        density_kg_m3,
+                        grain_radius_m,
+                        crust,
+                    };
                     columns.push(value);
                     value
                 } else {
                     SnowState::BARE
                 };
-                if !(TerrainSurface { ground_m, snow: column }).is_valid(layout) {
+                if !(TerrainSurface {
+                    ground_m,
+                    snow: column,
+                })
+                .is_valid(layout)
+                {
                     return Err(invalid("invalid ground or snow in terrain page"));
                 }
                 samples.push(ground_m);
@@ -296,7 +316,8 @@ impl Page {
         let start = slot * layout.patch_len();
         let range = start..start + layout.patch_len();
         Patch {
-            key, layout,
+            key,
+            layout,
             heights: &self.samples[range.clone()],
             snow: self.snow.as_ref().map(|columns| &columns[range]),
         }
@@ -364,8 +385,10 @@ impl ElevationAsset {
     // Every ancestor sample also occurs on a leaf of the nested grid. Leaf
     // spheres give a tighter conservative storage range than the six roots.
     pub(crate) fn fits_cube(&self, extent: f64) -> bool {
-        self.catalog.metadata.values().all(|tile| tile.has_children()
-            || tile.bounds.center().abs().max_element() + tile.bounds.radius() < extent)
+        self.catalog.metadata.values().all(|tile| {
+            tile.has_children()
+                || tile.bounds.center().abs().max_element() + tile.bounds.radius() < extent
+        })
     }
 
     /// The six permanently available root addresses.
@@ -387,5 +410,85 @@ impl ElevationAsset {
     /// Number of tiles described by this catalog, including roots.
     pub fn tile_count(&self) -> usize {
         self.catalog.metadata.len()
+    }
+
+    /// Altitude above the body radius of the finest stored surface (ground plus snow) along
+    /// `direction`, interpolated on the same two triangles per quad the mesh draws. Reads each
+    /// page on the way down through `io` and waits for it, so call it from setup code, not
+    /// from a frame. Used to place a camera at a height above the ground.
+    pub fn surface_altitude(&self, io: &dyn Io, direction: DVec3) -> io::Result<f64> {
+        let d = direction.normalize();
+        if !d.is_finite() {
+            return Err(invalid("surface altitude needs a finite direction"));
+        }
+        // Invert `CubeFace::direction`: pick the face whose normal is nearest, then undo the
+        // tangent warp on each axis.
+        let (face, u, v) = CubeFace::ALL
+            .into_iter()
+            .map(|face| {
+                let n = face.direction(0.0, 0.0);
+                let (a, b) = (face.direction(1.0, 0.0) - n * 2f64.sqrt().recip(), face.direction(0.0, 1.0) - n * 2f64.sqrt().recip());
+                (face, n, a.normalize(), b.normalize())
+            })
+            .max_by(|x, y| d.dot(x.1).total_cmp(&d.dot(y.1)))
+            .map(|(face, n, axis_u, axis_v)| {
+                let along = d.dot(n);
+                let unwarp = |t: f64| (t / along).atan() / std::f64::consts::FRAC_PI_4;
+                (face, unwarp(d.dot(axis_u)), unwarp(d.dot(axis_v)))
+            })
+            .expect("six faces");
+        let layout = self.layout();
+        let mut key = TileKey::root(face);
+        let mut page: Option<Page> = None;
+        loop {
+            let Some(info) = self.info(key) else {
+                return Err(invalid(format!("missing tile {key:?}")));
+            };
+            let Some(crc) = info.children_crc else { break };
+            let level = key.level() + 1;
+            let cells = f64::from(1u32 << level);
+            let cell = |t: f64| (((t + 1.0) * 0.5 * cells).floor() as u32).min((1u32 << level) - 1);
+            let child = TileKey::new(face, level, cell(u), cell(v))
+                .ok_or_else(|| invalid("surface altitude descended past the tile range"))?;
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            io.read(&child_path(&self.directory, key), Box::new(move |bytes| {
+                let _ = tx.send(bytes);
+            }));
+            let bytes = rx.recv().map_err(|_| invalid("terrain page read was dropped"))??;
+            page = Some(Page::decode(bytes, layout, 4, crc)?);
+            key = child;
+        }
+        let patch = match &page {
+            Some(page) => {
+                let (x, y) = key.xy();
+                page.patch(key, (x % 2 + 2 * (y % 2)) as usize, layout)
+            }
+            None => self.root(face),
+        };
+        let quads = layout.quads();
+        let scale = f64::from(quads) * f64::from(1u32 << key.level());
+        let (tx, ty) = key.xy();
+        let gx = ((u + 1.0) * 0.5 * scale - f64::from(tx * quads)).clamp(0.0, f64::from(quads));
+        let gy = ((v + 1.0) * 0.5 * scale - f64::from(ty * quads)).clamp(0.0, f64::from(quads));
+        let (x0, y0) = ((gx.floor() as u32).min(quads - 1), (gy.floor() as u32).min(quads - 1));
+        let (fx, fy) = (gx - f64::from(x0), gy - f64::from(y0));
+        let corner = |x: u32, y: u32| -> io::Result<f64> {
+            patch.position(x, y).map(DVec3::length).ok_or_else(|| invalid("surface sample outside the patch"))
+        };
+        // Same diamond triangulation as `stitch::emit_triangles`: quads with even x + y split
+        // along (0,0)-(1,1), odd ones along (1,0)-(0,1).
+        let (r00, r10, r01, r11) = (corner(x0, y0)?, corner(x0 + 1, y0)?, corner(x0, y0 + 1)?, corner(x0 + 1, y0 + 1)?);
+        let radius = if (x0 + y0) & 1 == 0 {
+            if fx >= fy {
+                r00 + (r10 - r00) * (fx - fy) + (r11 - r00) * fy
+            } else {
+                r00 + (r01 - r00) * (fy - fx) + (r11 - r00) * fx
+            }
+        } else if fx + fy <= 1.0 {
+            r00 + (r10 - r00) * fx + (r01 - r00) * fy
+        } else {
+            r11 + (r01 - r11) * (1.0 - fx) + (r10 - r11) * (1.0 - fy)
+        };
+        Ok(radius - layout.radius())
     }
 }

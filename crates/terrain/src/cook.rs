@@ -7,7 +7,9 @@ use std::path::Path;
 use glam::DVec3;
 use lod::{CubeFace, Sphere, TileKey};
 
-use crate::asset::{CATALOG_FILE, DiskCatalog, DiskTile, ROOT_FILE, SURFACE_VERSION, VERSION, child_path, invalid};
+use crate::asset::{
+    CATALOG_FILE, DiskCatalog, DiskTile, ROOT_FILE, SURFACE_VERSION, VERSION, child_path, invalid,
+};
 use crate::{Layout, SnowState, TerrainSurface, TileInfo};
 
 /// Output summary from a successful cook.
@@ -34,7 +36,14 @@ pub fn bake(
     height: impl Fn(DVec3) -> f64,
     refine: impl Fn(TileKey) -> bool,
 ) -> io::Result<CookReport> {
-    bake_impl(directory, layout, max_level, |d| TerrainSurface::bare(height(d) as f32), refine, false)
+    bake_impl(
+        directory,
+        layout,
+        max_level,
+        |d| TerrainSurface::bare(height(d) as f32),
+        refine,
+        false,
+    )
 }
 
 /// Cook a static surface with co-resident ground and snow. Supply one deterministic
@@ -159,7 +168,9 @@ impl<H: Fn(DVec3) -> TerrainSurface, R: Fn(TileKey) -> bool> Baker<'_, H, R> {
                     .ok_or_else(|| invalid("elevation sampling exceeded the tile grid"))?;
                 let surface = (self.sample)(dir);
                 if !surface.is_valid(self.layout) {
-                    return Err(invalid(format!("invalid surface at {key:?}, grid ({x}, {y})")));
+                    return Err(invalid(format!(
+                        "invalid surface at {key:?}, grid ({x}, {y})"
+                    )));
                 }
                 let i = positions.len();
                 ground[4 * i..4 * i + 4].copy_from_slice(&surface.ground_m.to_le_bytes());
@@ -167,7 +178,10 @@ impl<H: Fn(DVec3) -> TerrainSurface, R: Fn(TileKey) -> bool> Baker<'_, H, R> {
                     let offset = i * size_of::<SnowState>();
                     let snow = surface.snow;
                     for (dst, value) in state[offset..].chunks_exact_mut(4).zip([
-                        snow.depth_m, snow.density_kg_m3, snow.grain_radius_m, snow.crust,
+                        snow.depth_m,
+                        snow.density_kg_m3,
+                        snow.grain_radius_m,
+                        snow.crust,
                     ]) {
                         dst.copy_from_slice(&value.to_le_bytes());
                     }

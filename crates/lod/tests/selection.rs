@@ -153,7 +153,11 @@ fn shared_draw_budgets_favor_the_highest_error_regardless_of_root_order() {
             draw,
             ..Budget::UNLIMITED
         };
-        assert_eq!(keys(select(&mut selector, &tree, budget)), [10, 21, 22]);
+        let result = select(&mut selector, &tree, budget);
+        assert_eq!(keys(result), [10, 21, 22]);
+        // A rejected sibling group can leave capacity unused.
+        assert_eq!(result.draw_limited, draw.draws == 3);
+        assert_eq!(result.triangle_limited, draw.triangles == 72);
         tree.roots.reverse();
         assert_eq!(keys(select(&mut selector, &tree, budget)), [10, 21, 22]);
     }
@@ -300,4 +304,41 @@ fn unrequested_groups_leave_room_for_ready_splits_but_pending_groups_stay_protec
     let waiting = select(&mut selector, &tree, budget);
     assert_eq!(waiting.replacements, [0, 1]);
     assert_eq!(keys(waiting), [0, 1, 2]);
+}
+
+// The ledge lost detail when a shallow neighbor below the pixel threshold blocked stitching.
+#[test]
+fn supporting_splits_share_budgets_and_keep_pending_coverage() {
+    let mut tree = Tree::default();
+    tree.roots.extend([10, 20]);
+    tree.add(10, 0.2, Residency::Ready, vec![11, 12]);
+    tree.add(11, 0.1, Residency::Ready, vec![13]);
+    tree.add(12, 0.1, Residency::Missing, vec![]);
+    tree.add(13, 0.0, Residency::Ready, vec![]);
+    tree.add(20, 3.0, Residency::Ready, vec![21]);
+    tree.add(21, 0.0, Residency::Ready, vec![]);
+    let mut selector = Selector::default();
+    let mut run = |tree: &Tree, budget| {
+        let mut last = Vec::new();
+        let cut = selector.select_with_support(
+            tree, QUALITY, budget, |_, node| Some(node.geometric_error),
+            |draws, nominate| {
+                last = draws.iter().map(|d| d.key).collect();
+                assert!(last.contains(&21));
+                for key in [10, 10, 11, 21] {
+                    nominate(key);
+                }
+            },
+        ).unwrap();
+        last.sort_unstable();
+        assert_eq!(last, keys(cut));
+        (keys(cut), requests(cut), cut.cost.draws)
+    };
+    let all = Budget::UNLIMITED;
+    assert_eq!(run(&tree, all), (vec![10, 21], vec![12], 2));
+    tree.set_ready(12, Residency::Ready);
+    let tight = Budget { draw: DrawCost { draws: 2, triangles: 72 }, ..all };
+    assert_eq!(run(&tree, tight), (vec![10, 21], vec![], 2));
+    assert_eq!(run(&tree, Budget { checks: 2, ..all }), (vec![11, 12, 21], vec![], 3));
+    assert_eq!(run(&tree, all), (vec![12, 13, 21], vec![], 3));
 }

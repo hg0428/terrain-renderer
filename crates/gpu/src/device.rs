@@ -43,6 +43,13 @@ bitflags::bitflags! {
         const TEXTURE_COMPRESSION_BC = 1 << 11;
         /// ASTC compressed textures (mobile, Apple). No `Format` uses it yet.
         const TEXTURE_COMPRESSION_ASTC = 1 << 12;
+        /// Hardware ray query: `Blas` and `Tlas`, `BindingKind::AccelerationStructure`, and
+        /// `enable wgpu_ray_query;` in compute and fragment shaders. wgpu marks it experimental;
+        /// `Device::new` opts in when the adapter has it.
+        const RAY_QUERY = 1 << 13;
+        /// Up to eight user clip distances per vertex (`enable clip_distances;`,
+        /// `@builtin(clip_distances)`): virtual shadow pages clip each draw to its page.
+        const CLIP_DISTANCES = 1 << 14;
     }
 }
 
@@ -52,7 +59,7 @@ impl Default for Features {
     }
 }
 
-const FEATURE_MAP: [(Features, wgpu::Features); 12] = [
+const FEATURE_MAP: [(Features, wgpu::Features); 14] = [
     (Features::TEXTURE_INT64_ATOMIC, wgpu::Features::TEXTURE_INT64_ATOMIC),
     (Features::SHADER_INT64, wgpu::Features::SHADER_INT64),
     (Features::SHADER_INT64_ATOMIC_MIN_MAX, wgpu::Features::SHADER_INT64_ATOMIC_MIN_MAX),
@@ -65,6 +72,8 @@ const FEATURE_MAP: [(Features, wgpu::Features); 12] = [
     (Features::FLOAT32_FILTERABLE, wgpu::Features::FLOAT32_FILTERABLE),
     (Features::TEXTURE_COMPRESSION_BC, wgpu::Features::TEXTURE_COMPRESSION_BC),
     (Features::TEXTURE_COMPRESSION_ASTC, wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+    (Features::RAY_QUERY, wgpu::Features::EXPERIMENTAL_RAY_QUERY),
+    (Features::CLIP_DISTANCES, wgpu::Features::CLIP_DISTANCES),
 ];
 
 fn optional_wgpu() -> wgpu::Features {
@@ -282,6 +291,15 @@ impl Device {
             label: Some(&desc.label),
             required_features: REQUIRED_WGPU | (available & optional_wgpu()),
             required_limits: adapter.limits(),
+            // SAFETY: wgpu requires this token for EXPERIMENTAL_RAY_QUERY, which it marks
+            // experimental (possible driver bugs, API may change); it is not a memory-safety
+            // contract on our side. Only given when the adapter reports the feature, so devices
+            // without it are created exactly as before.
+            experimental_features: if available.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                unsafe { wgpu::ExperimentalFeatures::enabled() }
+            } else {
+                wgpu::ExperimentalFeatures::disabled()
+            },
             ..Default::default()
         }))
         .map_err(|e| Error::DeviceRequest(e.to_string()))?;

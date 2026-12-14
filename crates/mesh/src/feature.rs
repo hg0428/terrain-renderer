@@ -1,14 +1,14 @@
 //! The meshes feature: static triangle meshes, instances placed in spaces, drawn forward-lit
-//! into every view and into every shadow map.
+//! into every view and into every shadow map (cascades, or virtual shadow pages).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use cull::{Batch, CullFrame, CullItem, CullOutput, CullView, Culler, FrameEntry, ITEM_CASTS_SHADOWS, PASSES as CULL_PASSES};
-use glam::{DMat3, Mat4, Vec3};
-use lighting::{GROUP2_ENTRIES, LightingFrame, ShadowViews};
+use cull::{BIN_PASSES, Batch, BinFrame, BinOutput, Binner, CullFrame, CullItem, CullOutput, CullView, Culler, FrameEntry, ITEM_CASTS_SHADOWS, PASSES as CULL_PASSES};
+use glam::{DMat3, DQuat, DVec3, Mat4, Vec3};
+use lighting::{GROUP2_ENTRIES, LightingFrame, ShadowCasterChanges, ShadowViews, VSM_PAGE_ENTRIES, VsmFrame};
 use material::{MaterialFrame, MaterialId, OPENPBR_PURE};
 use render_core::gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, Blend, BufferDesc, BufferUsage, ColorTarget, Compare, Cull, DepthState, IndexFormat,
@@ -209,7 +209,14 @@ const PASS_UPLOAD: u32 = 0;
 const PASS_CULL0: u32 = 1;
 const PASS_SHADOWS: u32 = PASS_CULL0 + CULL_PASSES;
 const PASS_STATISTICS: u32 = PASS_SHADOWS + 1;
-const PASS_VIEW0: u32 = PASS_STATISTICS + 1;
+const PASS_PAGES: u32 = PASS_STATISTICS + 1;
+const PASS_BIN0: u32 = PASS_PAGES + 1;
+const PASS_PREPASS0: u32 = PASS_BIN0 + BIN_PASSES;
+/// Views a frame can have, at most, for pass numbering: forward passes follow the prepasses.
+const MAX_PASS_VIEWS: u32 = 1 << 12;
+const PASS_VIEW0: u32 = PASS_PREPASS0 + MAX_PASS_VIEWS;
+/// (instance, page) pairs drawn into virtual shadow pages per frame, at most.
+const PAGE_INSTANCES: u32 = 1 << 18;
 
 /// Instances drawn per view in one frame, from [`Meshes::read_statistics`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -289,6 +296,36 @@ pub struct Meshes {
     materials: Option<MaterialFrame>,
     view_set: Option<BindingSet>,
     viewports: Vec<render_core::Viewport>,
+    /// Casting instances as of this frame and the last (sorted by instance), to tell virtual
+    /// shadow pages which places changed.
+    casters_now: Vec<CasterBound>,
+    casters_prev: Vec<CasterBound>,
+    /// This frame's changed bounds in each view's render space: view, centre, radius.
+    caster_changes: Vec<(u32, [f32; 3], f32)>,
+    /// This frame's virtual shadow pages and the instances binned into them.
+    pages: Option<(VsmFrame, BinOutput)>,
+}
+
+/// A casting instance as virtual shadow pages saw it: what it draws and where.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CasterBound {
+    id: u64,
+    mesh: MeshId,
+    transform: InstanceTransform,
+    space: SpaceId,
+    centre: DVec3,
+    radius: f64,
+}
+
+/// Drawing casters into virtual shadow pages, where the device can (clip distances and
+/// first-instance indirect draws).
+#[derive(Debug)]
+struct PagePipelines {
+    pipeline: RenderPipeline,
+    vsm: BindingLayout,
+    /// The mesh bindings plus the binned (instance, page) pairs.
+    geometry: BindingLayout,
+    binner: Binner,
 }
 
 #[derive(Debug)]
@@ -302,7 +339,9 @@ struct Gpu {
     lighting_layout: BindingLayout,
     empty_set: BindingSet,
     forward: RenderPipeline,
+    prepass: RenderPipeline,
     shadow: RenderPipeline,
+    page: Option<PagePipelines>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -365,6 +404,10 @@ impl Meshes {
             materials: None,
             view_set: None,
             viewports: Vec::new(),
+            casters_now: Vec::new(),
+            casters_prev: Vec::new(),
+            caster_changes: Vec::new(),
+            pages: None,
         }
     }
 
@@ -639,6 +682,77 @@ impl Meshes {
         Ok(())
     }
 
+    /// Compares the casting instances with last frame's and records, in every view's render
+    /// space, the bounds of those that appeared, vanished, moved or changed shape: the places
+    /// whose cached virtual shadow pages must be drawn again.
+    fn diff_casters(&mut self, ctx: &PrepareContext) {
+        self.caster_changes.clear();
+        self.casters_now.clear();
+        for &id in &self.order {
+            let Some(live) = self.instances.get(id) else { continue };
+            if !live.placed || !live.desc.cast_shadows {
+                continue;
+            }
+            let Some(range) = self.meshes.get(live.desc.mesh) else { continue };
+            let Ok((_, transform, _, radius)) = instance_record(&live.desc, range) else { continue };
+            let linear = DMat3::from_quat(live.desc.placement.rotation) * DMat3::from_diagonal(live.desc.scale.as_dvec3());
+            self.casters_now.push(CasterBound {
+                id: id.to_bits(),
+                mesh: live.desc.mesh,
+                transform,
+                space: live.desc.placement.space,
+                centre: live.desc.placement.position + linear * range.centre.as_dvec3(),
+                radius: radius as f64,
+            });
+        }
+        self.casters_now.sort_by_key(|c| c.id);
+        // Each view's camera: its space, its place there, and that space's axes → render axes
+        // (render space is the camera's place with the root's axes).
+        let cameras: Vec<(u32, SpaceId, DVec3, DQuat)> = ctx.views.iter().enumerate().filter_map(|(v, view)| {
+            let p = view.camera.placement;
+            Some((v as u32, p.space, p.position, ctx.spaces.rotation_to_root(p.space)?))
+        }).collect();
+        let changes = &mut self.caster_changes;
+        let mut changed = |c: &CasterBound| {
+            for &(view, space, position, to_root) in &cameras {
+                // A bound the views can't place drops every cached page (an infinite radius).
+                let (centre, radius) = match ctx.spaces.transform_point(c.space, c.centre, space) {
+                    Ok(p) => (to_root * (p - position), c.radius),
+                    Err(_) => (DVec3::ZERO, f64::INFINITY),
+                };
+                changes.push((view, centre.as_vec3().to_array(), radius as f32));
+            }
+        };
+        let (now, prev) = (&self.casters_now, &self.casters_prev);
+        let (mut a, mut b) = (0, 0);
+        while a < now.len() || b < prev.len() {
+            match (now.get(a), prev.get(b)) {
+                (Some(x), Some(y)) if x.id == y.id => {
+                    if x != y {
+                        changed(x);
+                        changed(y);
+                    }
+                    a += 1;
+                    b += 1;
+                }
+                (Some(x), Some(y)) if x.id < y.id => {
+                    changed(x);
+                    a += 1;
+                }
+                (Some(x), None) => {
+                    changed(x);
+                    a += 1;
+                }
+                (_, Some(y)) => {
+                    changed(y);
+                    b += 1;
+                }
+                (None, None) => break,
+            }
+        }
+        std::mem::swap(&mut self.casters_now, &mut self.casters_prev);
+    }
+
     fn place(&mut self, id: InstanceId, ctx: &PrepareContext) -> Result<(), String> {
         let desc = self.instances.get(id).ok_or_else(|| format!("instance {id:?} missing"))?.desc;
         let range = *self.meshes.get(desc.mesh).ok_or_else(|| format!("instance {id:?}: mesh {:?} does not exist", desc.mesh))?;
@@ -786,10 +900,7 @@ impl RenderFeature for Meshes {
 
     fn register(&mut self, ctx: &mut RegisterContext) -> Result<(), FeatureError> {
         material::add_modules(ctx.shaders);
-        ctx.shaders.add("lighting::lights", lighting::gpu::LIGHTS_WGSL);
-        // `lighting::lights` imports it (sun transmittance); lighting registers it too, but mesh
-        // composes its pipeline standalone.
-        ctx.shaders.add("lighting::atmosphere", lighting::gpu::ATMOSPHERE_WGSL);
+        lighting::gpu::add_modules(ctx.shaders);
         ctx.shaders.add("mesh::mesh", include_str!("mesh.wesl"));
         let device = ctx.device;
         let culler = Culler::new(device, ctx.shaders, ctx.mode)?;
@@ -802,6 +913,20 @@ impl RenderFeature for Meshes {
         // Material code must not take derivatives itself (decision 0008 §3).
         let shader = ctx.shaders.shader_checked(device, "meshes", &Link::new("mesh::mesh"), &[OPENPBR_PURE])?;
         let depth = |write| Some(DepthState { format: ViewTargets::DEPTH, write, compare: Compare::Greater });
+        // Depth first, so lighting can ask for the shadow pages these pixels read before
+        // anything is lit; the forward pass then shades only the nearest surface.
+        let prepass = device.create_render_pipeline(&RenderPipelineDesc {
+            label: "meshes depth prepass",
+            shader: &shader,
+            vertex_entry: "vs_forward",
+            fragment_entry: None,
+            vertex_buffers: &[],
+            targets: &[],
+            depth: depth(true),
+            primitive: Primitive::default(),
+            sets: &[ctx.view_layout, &empty, &mesh_layout],
+            immediate_size: 80,
+        })?;
         let forward = device.create_render_pipeline(&RenderPipelineDesc {
             label: "meshes forward",
             shader: &shader,
@@ -809,7 +934,8 @@ impl RenderFeature for Meshes {
             fragment_entry: Some("fs_forward"),
             vertex_buffers: &[],
             targets: &[ColorTarget { format: ViewTargets::COLOR, blend: Blend::Replace }, ColorTarget { format: ViewTargets::MOTION, blend: Blend::Replace }],
-            depth: depth(true),
+            // The prepass wrote this depth with the same `@invariant` position.
+            depth: Some(DepthState { format: ViewTargets::DEPTH, write: false, compare: Compare::Equal }),
             primitive: Primitive::default(),
             sets: &[ctx.view_layout, &lighting_layout, &mesh_layout],
             immediate_size: 80,
@@ -826,6 +952,30 @@ impl RenderFeature for Meshes {
             sets: &[ctx.view_layout, &empty, &mesh_layout],
             immediate_size: 80,
         })?;
+        let caps = device.caps().features;
+        let page = if caps.contains(render_core::gpu::Features::CLIP_DISTANCES) && caps.contains(render_core::gpu::Features::INDIRECT_FIRST_INSTANCE) {
+            ctx.shaders.add("mesh::page", include_str!("page.wesl"));
+            let page_shader = ctx.shaders.shader(device, "meshes shadow pages", &Link::new("mesh::page"))?;
+            let vsm = device.create_binding_layout(&BindingLayoutDesc { label: "meshes shadow pages vsm", entries: &VSM_PAGE_ENTRIES })?;
+            let geometry = device.create_binding_layout(&BindingLayoutDesc { label: "meshes shadow pages geometry", entries: &[storage; 6] })?;
+            let pipeline = device.create_render_pipeline(&RenderPipelineDesc {
+                label: "meshes shadow pages",
+                shader: &page_shader,
+                vertex_entry: "mesh_page_vs",
+                fragment_entry: None,
+                vertex_buffers: &[],
+                targets: &[],
+                // Reversed: the pool clears to 0 (nothing), nearer the light is larger. Both
+                // faces, as terrain: a mesh seen edge-on by the light still casts.
+                depth: Some(DepthState { format: render_core::gpu::Format::Depth32Float, write: true, compare: Compare::Greater }),
+                primitive: Primitive { cull: Cull::None, ..Primitive::default() },
+                sets: &[ctx.view_layout, &vsm, &geometry],
+                immediate_size: 80,
+            })?;
+            Some(PagePipelines { pipeline, vsm, geometry, binner: Binner::new(device, ctx.shaders, PAGE_INSTANCES)? })
+        } else {
+            None
+        };
         // On a new device (recovery), re-upload every mesh from the arenas' CPU copies.
         let (vertices, indices, instances, items) = match self.gpu.take() {
             Some(mut old) => {
@@ -842,8 +992,8 @@ impl RenderFeature for Meshes {
                 GpuTable::new(device, "mesh cull items", 64, BufferUsage::empty())?,
             ),
         };
-        self.gpu = Some(Gpu { vertices, indices, instances, items, culler, mesh_layout, lighting_layout, empty_set, forward, shadow });
-        ctx.build_in(&[Phase::Upload, Phase::Shadows, Phase::Opaque]);
+        self.gpu = Some(Gpu { vertices, indices, instances, items, culler, mesh_layout, lighting_layout, empty_set, forward, prepass, shadow, page });
+        ctx.build_in(&[Phase::Upload, Phase::Shadows, Phase::Prepass, Phase::ShadowPages, Phase::Opaque]);
         Ok(())
     }
 
@@ -859,6 +1009,7 @@ impl RenderFeature for Meshes {
         // Instance records and cull items stay resident. This rewrites only new, changed, or
         // just-stopped instances; columns and batch slots are stable across frames.
         self.sync_instances(ctx)?;
+        self.diff_casters(ctx);
         self.frames.clear();
         self.view_count = ctx.views.len() as u32;
         let mut skipped = Vec::new();
@@ -927,6 +1078,13 @@ impl RenderFeature for Meshes {
                 self.res = Some(res);
             }
             Phase::Shadows => {
+                if !self.caster_changes.is_empty() {
+                    let mut changes = graph.blackboard().get::<ShadowCasterChanges>().unwrap_or_default();
+                    for &(view, centre, radius) in &self.caster_changes {
+                        changes.push(view, centre, radius);
+                    }
+                    graph.blackboard().insert(changes);
+                }
                 let res = self.res.ok_or("meshes: no upload this frame")?;
                 let lighting = graph.blackboard().get::<LightingFrame>().ok_or("meshes need the Lighting feature")?;
                 let materials = graph.blackboard().get::<MaterialFrame>().ok_or("meshes need the Materials feature")?;
@@ -934,6 +1092,8 @@ impl RenderFeature for Meshes {
                 self.lighting = Some(lighting);
                 self.materials = Some(materials);
                 self.view_set = Some(ctx.view_set.clone());
+                self.viewports.clear();
+                self.viewports.extend(ctx.views.iter().map(|v| v.viewport));
                 // Cull views: the cameras first (index = view), then every shadow view.
                 self.cull_views.clear();
                 self.cull_views.extend(ctx.views.iter().enumerate().map(|(v, info)| CullView::camera(v as u32, info.view_projection)));
@@ -981,6 +1141,66 @@ impl RenderFeature for Meshes {
                         .finish()?;
                 }
             }
+            Phase::Prepass => {
+                let res = self.res.ok_or("meshes: no upload this frame")?;
+                let materials = self.materials.ok_or("meshes need the Materials feature")?;
+                let out = self.cull.ok_or("meshes: not culled this frame")?;
+                if !self.order.is_empty() {
+                    for (v, vt) in ctx.view_targets.iter().enumerate() {
+                        graph
+                            .render_pass("meshes depth prepass", ctx.owner(PASS_PREPASS0 + v as u32))
+                            .depth(vt.depth, Attach::Keep)
+                            .buffer(res.vertices, BufferAccess::StorageRead)
+                            .buffer(res.instances, BufferAccess::StorageRead)
+                            .buffer(res.indices, BufferAccess::Index)
+                            .buffer(materials.openpbr, BufferAccess::StorageRead)
+                            .buffer(out.visible, BufferAccess::StorageRead)
+                            .buffer(out.frames, BufferAccess::StorageRead)
+                            .buffer(out.args, BufferAccess::Indirect)
+                            .finish()?;
+                    }
+                }
+            }
+            Phase::ShadowPages => {
+                self.pages = None;
+                let Some(vsm) = graph.blackboard().get::<VsmFrame>() else { return Ok(()) };
+                if self.order.is_empty() || self.casters == 0 {
+                    return Ok(());
+                }
+                let res = self.res.ok_or("meshes: no upload this frame")?;
+                let materials = self.materials.ok_or("meshes need the Materials feature")?;
+                let out = self.cull.ok_or("meshes: not culled this frame")?;
+                let gpu = self.gpu.as_mut().ok_or("meshes: not registered")?;
+                let Some(page) = gpu.page.as_mut() else {
+                    return Err("virtual shadows need clip distances and first-instance indirect draws, which this device lacks".into());
+                };
+                let bin = page.binner.build(
+                    graph,
+                    |p| ctx.owner(PASS_BIN0 + p),
+                    &BinFrame {
+                        items: res.items,
+                        item_count: self.order.len() as u32,
+                        frames: out.frames,
+                        frame_count: out.frame_count,
+                        batches: out.batches,
+                        batch_count: out.batch_count,
+                        list: vsm.list,
+                        list_capacity: vsm.list_capacity,
+                    },
+                )?;
+                let pass = graph
+                    .render_pass("meshes shadow pages", ctx.owner(PASS_PAGES))
+                    .buffer(res.vertices, BufferAccess::StorageRead)
+                    .buffer(res.instances, BufferAccess::StorageRead)
+                    .buffer(res.indices, BufferAccess::Index)
+                    .buffer(materials.openpbr, BufferAccess::StorageRead)
+                    .buffer(out.visible, BufferAccess::StorageRead)
+                    .buffer(out.frames, BufferAccess::StorageRead)
+                    .buffer(bin.args, BufferAccess::Indirect)
+                    .buffer(bin.instances, BufferAccess::StorageRead);
+                vsm.declare(pass).finish()?;
+                self.pages = Some((vsm, bin));
+            }
             Phase::Opaque => {
                 let res = self.res.ok_or("meshes: no upload this frame")?;
                 let lighting = self.lighting.ok_or("meshes need the Lighting feature")?;
@@ -1003,8 +1223,6 @@ impl RenderFeature for Meshes {
                         lighting.declare(pass).finish()?;
                     }
                 }
-                self.viewports.clear();
-                self.viewports.extend(ctx.views.iter().map(|v| v.viewport));
             }
             _ => {}
         }
@@ -1027,6 +1245,10 @@ impl RenderFeature for Meshes {
         if (PASS_CULL0..PASS_CULL0 + CULL_PASSES).contains(&pass) {
             return gpu.culler.execute(pass - PASS_CULL0, ctx);
         }
+        if (PASS_BIN0..PASS_BIN0 + BIN_PASSES).contains(&pass) {
+            let page = gpu.page.as_ref().ok_or("meshes: shadow pages missing")?;
+            return page.binner.execute(pass - PASS_BIN0, ctx);
+        }
         let out = self.cull.ok_or("meshes: not culled this frame")?;
         if pass == PASS_STATISTICS {
             let stats = self.statistics_res.ok_or("meshes: no statistics this frame")?;
@@ -1046,9 +1268,51 @@ impl RenderFeature for Meshes {
                 PassBinding::Buffer(out.frames),
             ],
         )?;
-        let args = ctx.buffer(out.args)?.clone();
         let view_set = self.view_set.as_ref().ok_or("meshes: not built")?;
+        if pass == PASS_PAGES {
+            let page = gpu.page.as_ref().ok_or("meshes: shadow pages missing")?;
+            let (vsm, bin) = self.pages.ok_or("meshes: no shadow pages this frame")?;
+            let vsm_set = ctx.binding_set(&page.vsm, vsm.page_bindings())?;
+            let geometry = ctx.binding_set(
+                &page.geometry,
+                [
+                    PassBinding::Buffer(res.vertices),
+                    PassBinding::Buffer(res.instances),
+                    PassBinding::Buffer(materials.openpbr),
+                    PassBinding::Buffer(out.visible),
+                    PassBinding::Buffer(out.frames),
+                    PassBinding::Buffer(bin.instances),
+                ],
+            )?;
+            let bin_args = ctx.buffer(bin.args)?.clone();
+            let rp = ctx.render()?;
+            rp.set_pipeline(&page.pipeline);
+            rp.set_binding_set(1, view_set);
+            rp.set_binding_set(2, &vsm_set);
+            rp.set_binding_set(3, &geometry);
+            rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
+            rp.set_immediates(0, &immediates(Mat4::IDENTITY, 0, 0, out.frame_count));
+            if bin.batch_count > 0 {
+                rp.multi_draw_indexed_indirect(&bin_args, 0, bin.batch_count);
+            }
+            return Ok(());
+        }
+        let args = ctx.buffer(out.args)?.clone();
         let draw = Draws { culler: &gpu.culler, out, args: &args };
+        if (PASS_PREPASS0..PASS_PREPASS0 + MAX_PASS_VIEWS).contains(&pass) {
+            let v = (pass - PASS_PREPASS0) as usize;
+            let vp = self.viewports.get(v).copied().ok_or("meshes: prepass for an unknown view")?;
+            let rp = ctx.render()?;
+            rp.set_viewport(vp.x as f32, vp.y as f32, vp.width as f32, vp.height as f32);
+            rp.set_scissor(vp.x, vp.y, vp.width, vp.height);
+            rp.set_pipeline(&gpu.prepass);
+            rp.set_binding_set(1, view_set);
+            rp.set_binding_set(2, &gpu.empty_set);
+            rp.set_binding_set(3, &mesh_set);
+            rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
+            draw.record(rp, v as u32, Mat4::IDENTITY, v as u32);
+            return Ok(());
+        }
         if pass == PASS_SHADOWS {
             let atlas = self.lighting.ok_or("meshes: no lighting")?.atlas_size;
             let rp = ctx.render()?;

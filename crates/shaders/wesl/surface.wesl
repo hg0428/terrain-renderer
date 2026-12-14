@@ -122,8 +122,11 @@ struct EnvLayer {
     roughness: f32,           // snow: air/ice interface roughness
     ior: f32,                 // snow: air/ice interface IOR (about 1.31)
     thickness: f32,           // metres, converted to optical depth (not geometric displacement); required positive with coverage
-    normal: vec3f,            // snow surface normal; zero inherits the geometry normal
+    normal: vec3f,            // snow surface normal; squared length <= 1e-12 (including zero) inherits the geometry normal
+    volume_normal: vec3f,     // transport-filtered normal, zero inherits the interface normal
     scattering: f32,          // snow: transport scattering coefficient, m^-1
+    interface_facet: vec4f,   // xyz is normal times area fraction, w is roughness
+    grain_forward: f32,      // signed spatial variation of the directional volume response
     forward: f32,             // snow: energy-neutral first-order forward redistribution strength, 0..1
 }
 
@@ -174,7 +177,7 @@ fn surface_default(position: vec3f, normal: vec3f, tangent: vec3f) -> SurfaceSam
     );
     s.thin_film = ThinFilm(0.0, 0.5, 1.4);
     s.coat = Coat(0.0, vec3f(1.0), 0.0, 0.0, 1.6, 1.0);
-    s.env0 = EnvLayer(ENV_NONE, 0.0, vec3f(1.0), 0.0, 1.33, 0.0, vec3f(0.0), 300.0, 0.0);
+    s.env0 = EnvLayer(ENV_NONE, 0.0, vec3f(1.0), 0.0, 1.33, 0.0, vec3f(0.0), vec3f(0.0), 300.0, vec4f(0.0), 0.0, 0.0);
     s.env1 = s.env0;
     s.fuzz = Fuzz(0.0, vec3f(1.0), 0.5);
     s.emission = vec3f(0.0);
@@ -195,3 +198,30 @@ struct LitSample {
 }
 
 fn lit_total(l: LitSample) -> vec3f { return l.diffuse + l.specular + l.emission + l.transmission; }
+
+// ---- Where a shadow lookup or ray leaves a faceted surface ---------------------------------
+
+// The shadow terminator lift (Hanika, "Hacking the shadow terminator", Ray Tracing Gems II,
+// 2021): a point `p` on a flat triangle moved by `lift` = Σ wᵢ ((cᵢ − p)·nᵢ) nᵢ, which places it
+// on the blend of its corners' tangent planes, the smooth surface the vertex normals describe.
+// Without it a coarse mesh's facets shadow each other along the terminator while the smooth
+// shading normal still faces the light. Only outward along the flat normal `ng`: concave
+// regions keep the flat position. Hanika clamps each corner's term (as the path tracer's
+// `terminator_origin` does); this clamps their sum, so a rasterizer can form `lift` from
+// interpolated per-vertex values (dᵢ = cᵢ·nᵢ: lift = Σ wᵢ dᵢ nᵢ − (Σ wᵢ nᵢ nᵢᵀ) p). The two
+// differ only where corners disagree (saddles); the difference against the tracer is the cost
+// of this approximation.
+fn terminator_lifted(p: vec3f, lift: vec3f, ng: vec3f) -> vec3f {
+    return p + select(vec3f(0.0), lift, dot(lift, ng) > 0.0);
+}
+
+// `lift` from the interpolated per-vertex terms a raster surface carries: `d` = Σ wᵢ dᵢ nᵢ, and
+// Σ wᵢ nᵢ nᵢᵀ as its diagonal and its xy, xz, yz entries.
+fn terminator_lift_interpolated(p: vec3f, d: vec3f, nn_diag: vec3f, nn_off: vec3f) -> vec3f {
+    let np = vec3f(
+        nn_diag.x * p.x + nn_off.x * p.y + nn_off.y * p.z,
+        nn_off.x * p.x + nn_diag.y * p.y + nn_off.z * p.z,
+        nn_off.y * p.x + nn_off.z * p.y + nn_diag.z * p.z,
+    );
+    return d - np;
+}

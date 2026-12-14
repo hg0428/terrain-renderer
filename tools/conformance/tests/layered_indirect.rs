@@ -53,7 +53,7 @@ fn targeted_case(coverage: f32, n_dot_v: f32, thickness: f32) -> Case {
     Case { s, v }
 }
 
-fn install_targeted_cases(cases: &mut [Case]) {
+fn install_targeted_cases(cases: &mut [Case]) -> std::ops::Range<usize> {
     let mut k = 0;
     for coverage in [0.0, 0.2, 0.5, 0.8, 1.0] {
         cases[k] = targeted_case(coverage, 0.35, 0.025);
@@ -73,7 +73,23 @@ fn install_targeted_cases(cases: &mut [Case]) {
         k += 1;
     }
 
+    // An independent snow interface normal may be exactly parallel to the inherited substrate
+    // tangent. Both implementations must use the same stable fallback tangent, not normalize zero.
+    let mut parallel_tangent = targeted_case(1.0, 0.55, 0.02);
+    parallel_tangent.s.env0.normal = Vec3::X;
+    cases[k] = parallel_tangent;
+    k += 1;
+
+    // Guards CPU/GPU agreement when the transport and interface normals differ.
+    let mut filtered_volume = targeted_case(1.0, 0.55, 0.02);
+    filtered_volume.s.env0.normal = Vec3::new(0.3, 0.0, 1.0).normalize();
+    filtered_volume.s.env0.volume_normal = Vec3::Z;
+    filtered_volume.s.env0.grain_forward = -0.24;
+    cases[k] = filtered_volume;
+    k += 1;
+
     // Contract violations are poisoned identically on both implementations, not silently ignored.
+    let violation_start = k;
     for (kind, thickness) in [
         (env::WET, 0.1f32),
         (env::FROST, 0.1f32),
@@ -96,9 +112,11 @@ fn install_targeted_cases(cases: &mut [Case]) {
     let mut nan_roughness = targeted_case(1.0, 0.55, 0.02);
     nan_roughness.s.env0.roughness = f32::NAN;
     cases[k] = nan_roughness;
+    k += 1;
+    violation_start..k
 }
 
-fn cases() -> Vec<Case> {
+fn cases() -> (Vec<Case>, std::ops::Range<usize>) {
     let mut r = Rng(0xD1B54A32D192ED03);
     let u = |lo: f64, hi: f64, r: &mut Rng| (lo + (hi - lo) * r.unit()) as f32;
     // 0, 1 or in between, a third of the time each.
@@ -116,7 +134,11 @@ fn cases() -> Vec<Case> {
             t = unit_vec(&mut r).cross(n);
         }
         let t = t.normalize();
-        let coat_normal = if r.below(2) == 0 { n } else { (n + unit_vec(&mut r) * 0.1).normalize() };
+        let coat_normal = if r.below(2) == 0 {
+            n
+        } else {
+            (n + unit_vec(&mut r) * 0.1).normalize()
+        };
         // A seventh of the views are from behind the shading normal (it flips toward the viewer).
         let behind = r.below(7) == 0;
         let v = loop {
@@ -135,7 +157,11 @@ fn cases() -> Vec<Case> {
         s.base.specular_weight = w(&mut r);
         s.base.specular_color = col(&mut r);
         s.base.specular_roughness = u(0.05, 1.0, &mut r);
-        s.base.specular_anisotropy = if r.below(2) == 0 { 0.0 } else { u(0.0, 1.0, &mut r) };
+        s.base.specular_anisotropy = if r.below(2) == 0 {
+            0.0
+        } else {
+            u(0.0, 1.0, &mut r)
+        };
         s.base.specular_ior = u(1.1, 3.0, &mut r);
         s.base.transmission_weight = w(&mut r);
         s.base.subsurface_weight = w(&mut r);
@@ -144,7 +170,11 @@ fn cases() -> Vec<Case> {
         s.coat.weight = w(&mut r);
         s.coat.color = col(&mut r);
         s.coat.roughness = u(0.05, 1.0, &mut r);
-        s.coat.anisotropy = if r.below(2) == 0 { 0.0 } else { u(0.0, 1.0, &mut r) };
+        s.coat.anisotropy = if r.below(2) == 0 {
+            0.0
+        } else {
+            u(0.0, 1.0, &mut r)
+        };
         s.coat.ior = u(1.1, 3.0, &mut r);
         s.coat.darkening = w(&mut r);
         s.fuzz.weight = w(&mut r);
@@ -172,23 +202,36 @@ fn cases() -> Vec<Case> {
                     Vec3::ZERO
                 } else {
                     let perturbed = n + unit_vec(&mut r) * u(0.05, 0.65, &mut r);
-                    if perturbed.length_squared() > 1e-8 { perturbed.normalize() } else { n }
+                    if perturbed.length_squared() > 1e-8 {
+                        perturbed.normalize()
+                    } else {
+                        n
+                    }
                 };
             } else {
                 env_layer.kind = env::NONE;
                 env_layer.coverage = w(&mut r);
             }
         }
-        s.emission = if r.below(2) == 0 { Vec3::ZERO } else { col(&mut r) * u(0.0, 50.0, &mut r) };
-        for (bit, _) in [(profile::COAT, ()), (profile::FUZZ, ()), (profile::THIN_FILM, ()), (profile::ENV, ())] {
+        s.emission = if r.below(2) == 0 {
+            Vec3::ZERO
+        } else {
+            col(&mut r) * u(0.0, 50.0, &mut r)
+        };
+        for (bit, _) in [
+            (profile::COAT, ()),
+            (profile::FUZZ, ()),
+            (profile::THIN_FILM, ()),
+            (profile::ENV, ()),
+        ] {
             if r.below(2) == 0 {
                 s.profile |= bit;
             }
         }
         out.push(Case { s, v });
     }
-    install_targeted_cases(&mut out);
-    out
+    let contract_violations = install_targeted_cases(&mut out);
+    (out, contract_violations)
 }
 
 /// What is packed per case, in order: the WGSL assignment target, the values, and how WGSL
@@ -202,20 +245,40 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.geom.normal", 'f', v3(s.geom.normal)),
         ("s.geom.tangent", 'f', v3(s.geom.tangent)),
         ("s.geom.coat_normal", 'f', v3(s.geom.coat_normal)),
-        ("s.geom.thin_walled", 'b', f(s.geom.thin_walled as u32 as f32)),
+        (
+            "s.geom.thin_walled",
+            'b',
+            f(s.geom.thin_walled as u32 as f32),
+        ),
         ("s.base.weight", 'f', f(s.base.weight)),
         ("s.base.color", 'f', v3(s.base.color)),
         ("s.base.metalness", 'f', f(s.base.metalness)),
         ("s.base.diffuse_roughness", 'f', f(s.base.diffuse_roughness)),
         ("s.base.specular_weight", 'f', f(s.base.specular_weight)),
         ("s.base.specular_color", 'f', v3(s.base.specular_color)),
-        ("s.base.specular_roughness", 'f', f(s.base.specular_roughness)),
-        ("s.base.specular_anisotropy", 'f', f(s.base.specular_anisotropy)),
+        (
+            "s.base.specular_roughness",
+            'f',
+            f(s.base.specular_roughness),
+        ),
+        (
+            "s.base.specular_anisotropy",
+            'f',
+            f(s.base.specular_anisotropy),
+        ),
         ("s.base.specular_ior", 'f', f(s.base.specular_ior)),
-        ("s.base.transmission_weight", 'f', f(s.base.transmission_weight)),
+        (
+            "s.base.transmission_weight",
+            'f',
+            f(s.base.transmission_weight),
+        ),
         ("s.base.subsurface_weight", 'f', f(s.base.subsurface_weight)),
         ("s.base.subsurface_color", 'f', v3(s.base.subsurface_color)),
-        ("s.base.subsurface_scatter_anisotropy", 'f', f(s.base.subsurface_scatter_anisotropy)),
+        (
+            "s.base.subsurface_scatter_anisotropy",
+            'f',
+            f(s.base.subsurface_scatter_anisotropy),
+        ),
         ("s.coat.weight", 'f', f(s.coat.weight)),
         ("s.coat.color", 'f', v3(s.coat.color)),
         ("s.coat.roughness", 'f', f(s.coat.roughness)),
@@ -235,8 +298,10 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.env0.ior", 'f', f(s.env0.ior)),
         ("s.env0.thickness", 'f', f(s.env0.thickness)),
         ("s.env0.normal", 'f', v3(s.env0.normal)),
+        ("s.env0.volume_normal", 'f', v3(s.env0.volume_normal)),
         ("s.env0.scattering", 'f', f(s.env0.scattering)),
         ("s.env0.forward", 'f', f(s.env0.forward)),
+        ("s.env0.grain_forward", 'f', f(s.env0.grain_forward)),
         ("s.env1.kind", 'u', f(s.env1.kind as f32)),
         ("s.env1.coverage", 'f', f(s.env1.coverage)),
         ("s.env1.color", 'f', v3(s.env1.color)),
@@ -244,8 +309,10 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.env1.ior", 'f', f(s.env1.ior)),
         ("s.env1.thickness", 'f', f(s.env1.thickness)),
         ("s.env1.normal", 'f', v3(s.env1.normal)),
+        ("s.env1.volume_normal", 'f', v3(s.env1.volume_normal)),
         ("s.env1.scattering", 'f', f(s.env1.scattering)),
         ("s.env1.forward", 'f', f(s.env1.forward)),
+        ("s.env1.grain_forward", 'f', f(s.env1.grain_forward)),
         ("s.profile", 'u', f(s.profile as f32)),
     ]
 }
@@ -276,10 +343,14 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     );
     s.push_str(&format!("{stride}u;\n"));
     s.push_str("    var v = vec3f(0.0, 0.0, 1.0);\n");
-    s.push_str("    var s = surface_default(vec3f(0.0), vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0));\n");
+    s.push_str(
+        "    var s = surface_default(vec3f(0.0), vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0));\n",
+    );
     let mut k = 0;
     for (name, conv, vals) in layout {
-        let reads: Vec<String> = (0..vals.len()).map(|j| format!("inputs[b + {}u]", k + j)).collect();
+        let reads: Vec<String> = (0..vals.len())
+            .map(|j| format!("inputs[b + {}u]", k + j))
+            .collect();
         let rhs = match (conv, vals.len()) {
             ('f', 1) => reads[0].clone(),
             ('f', 3) => format!("vec3f({})", reads.join(", ")),
@@ -313,21 +384,34 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
 fn linked(stride: usize, layout: &[(&'static str, char, Vec<f32>)]) -> String {
     let mut library = Library::standard();
     library.add("app::conformance", root(stride, layout));
-    link(&library, &Link::new("app::conformance")).unwrap_or_else(|e| panic!("{e:?}")).wgsl
+    link(&library, &Link::new("app::conformance"))
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .wgsl
 }
 
 fn lobe_floats(l: &IndirectLobe) -> [f32; LOBE] {
-    [l.weight.x, l.weight.y, l.weight.z, l.roughness, l.dir.x, l.dir.y, l.dir.z]
+    [
+        l.weight.x,
+        l.weight.y,
+        l.weight.z,
+        l.roughness,
+        l.dir.x,
+        l.dir.y,
+        l.dir.z,
+    ]
 }
 
 fn query_floats(q: &IndirectQuery) -> Vec<f32> {
-    [q.diffuse, q.fuzz, q.specular, q.coat, q.env0, q.env1].iter().flat_map(lobe_floats).collect()
+    [q.diffuse, q.fuzz, q.specular, q.coat, q.env0, q.env1]
+        .iter()
+        .flat_map(lobe_floats)
+        .collect()
 }
 
 #[test]
 fn linked_layered_indirect_matches_the_cpu_mirror() {
     let device = device();
-    let cases = cases();
+    let (cases, contract_violations) = cases();
     let n = cases.len();
     let layout = fields(&cases[0]);
     let stride = pack(&cases[0]).len();
@@ -338,7 +422,14 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
     while data.len() < groups * 64 * stride {
         data.extend_from_slice(&last);
     }
-    let words = compute(&device, &linked(stride, &layout), &[Input::Storage(bytemuck::cast_slice(&data))], groups * 64 * OUT, groups as u32).unwrap();
+    let words = compute(
+        &device,
+        &linked(stride, &layout),
+        &[Input::Storage(bytemuck::cast_slice(&data))],
+        groups * 64 * OUT,
+        groups as u32,
+    )
+    .unwrap();
     assert!(device.take_errors().is_empty());
     let gpu: &[f32] = bytemuck::cast_slice(&words);
 
@@ -356,16 +447,25 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
             let scale = end0.abs().max(end1.abs()).max(1.0) as f64;
             let err = (got - want).abs() as f64;
             worst_coverage_ratio = worst_coverage_ratio.max(err / (2e-5 * scale + 2e-6));
-            assert!(err <= 2e-5 * scale + 2e-6, "GPU coverage interpolation case {i} word {word}: {got}, endpoints interpolate to {want}");
+            assert!(
+                err <= 2e-5 * scale + 2e-6,
+                "GPU coverage interpolation case {i} word {word}: {got}, endpoints interpolate to {want}"
+            );
         }
     }
 
-    // Cases 13–18 are deliberate contract violations: active wet and frost, active snow of zero
-    // depth, and out-of-range coverage, infinite depth or NaN roughness. Every lobe weight must be
+    // Targeted deliberate contract violations: active wet and frost, active snow of zero depth,
+    // and out-of-range coverage, infinite depth or NaN roughness. Every lobe weight must be
     // exactly zero on GPU as on CPU.
-    for i in 13..19 {
+    for i in contract_violations {
         for lobe in 0..6 {
-            assert!(gpu[i * OUT + lobe * LOBE..i * OUT + lobe * LOBE + 3].iter().all(|&x| x == 0.0), "contract-violation case {i} lobe {lobe} was not poisoned: {:?}", &gpu[i * OUT + lobe * LOBE..i * OUT + lobe * LOBE + 3]);
+            assert!(
+                gpu[i * OUT + lobe * LOBE..i * OUT + lobe * LOBE + 3]
+                    .iter()
+                    .all(|&x| x == 0.0),
+                "contract-violation case {i} lobe {lobe} was not poisoned: {:?}",
+                &gpu[i * OUT + lobe * LOBE..i * OUT + lobe * LOBE + 3]
+            );
         }
     }
 
@@ -398,7 +498,10 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
             let (lobe, j) = (k / LOBE, k % LOBE);
             if !g.is_finite() || !e.is_finite() {
                 nonfinite += 1;
-                failures.push(format!("case {i} {}[{j}]: non-finite (gpu {g}, cpu {e})", LOBES[lobe]));
+                failures.push(format!(
+                    "case {i} {}[{j}]: non-finite (gpu {g}, cpu {e})",
+                    LOBES[lobe]
+                ));
                 continue;
             }
             let abs = (g as f64 - e as f64).abs();
@@ -419,13 +522,25 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
             }
         }
     }
-    println!("layered_indirect: backend {:?} ({}), {n} cases, {behind} viewed from behind the normal, {film_cases} with a thin film active", device.caps().adapter.backend, device.caps().adapter.name);
+    println!(
+        "layered_indirect: backend {:?} ({}), {n} cases, {behind} viewed from behind the normal, {film_cases} with a thin film active",
+        device.caps().adapter.backend,
+        device.caps().adapter.name
+    );
     println!("GPU coverage interpolation: worst {worst_coverage_ratio:.3}x bound");
-    println!("bound: |gpu - cpu| <= rel * |cpu| + {ABS:e}, rel {REL:e} (thin film active: {REL_FILM:e})");
-    println!("{:<10} {:<10} {:>11} {:>11}", "lobe", "value", "max abs", "max/bound");
+    println!(
+        "bound: |gpu - cpu| <= rel * |cpu| + {ABS:e}, rel {REL:e} (thin film active: {REL_FILM:e})"
+    );
+    println!(
+        "{:<10} {:<10} {:>11} {:>11}",
+        "lobe", "value", "max abs", "max/bound"
+    );
     for lobe in 0..6 {
         for kd in 0..3 {
-            println!("{:<10} {:<10} {:>11.3e} {:>11.3}", LOBES[lobe], kinds[kd], worst_abs[lobe][kd], worst_ratio[lobe][kd]);
+            println!(
+                "{:<10} {:<10} {:>11.3e} {:>11.3}",
+                LOBES[lobe], kinds[kd], worst_abs[lobe][kd], worst_ratio[lobe][kd]
+            );
             if worst_ratio[lobe][kd] > 1.0 {
                 let i = worst_at[lobe][kd];
                 let c = &cases[i];
@@ -441,7 +556,10 @@ fn linked_layered_indirect_matches_the_cpu_mirror() {
             }
         }
     }
-    println!("worst/bound: thin film active {film_ratio:.3}, otherwise {plain_ratio:.3}; cases with a non-zero weight: diffuse {}, fuzz {}, specular {}, coat {}, env0 {}, env1 {}", nonzero[0], nonzero[1], nonzero[2], nonzero[3], nonzero[4], nonzero[5]);
+    println!(
+        "worst/bound: thin film active {film_ratio:.3}, otherwise {plain_ratio:.3}; cases with a non-zero weight: diffuse {}, fuzz {}, specular {}, coat {}, env0 {}, env1 {}",
+        nonzero[0], nonzero[1], nonzero[2], nonzero[3], nonzero[4], nonzero[5]
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(nonfinite, 0);
 }

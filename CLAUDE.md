@@ -1,12 +1,25 @@
 # Working rules for the renderer
 
-Every session and every subagent working in `renderer/` follows these. They come from [docs/philosophy.md](docs/philosophy.md); read it once, then [docs/plan.md](docs/plan.md) §1 and the current slice plan in `docs/plans/`.
+Every session and every subagent working in `renderer/` follows these (see also [AGENTS.md](AGENTS.md)). They come from [docs/philosophy.md](docs/philosophy.md); read it once, then [docs/plan.md](docs/plan.md) §1 & §4, [docs/foundations.md](docs/foundations.md), and the current slice plan in `docs/plans/`.
+
+## Keep all changes general — improve the engine itself
+
+As far as is possible, **every change must be a general engine improvement**, never a scene-specific patch or an extra shader bolted on top of the old path to hide a defect.
+
+- **Build the core architecture (`docs/plan.md` §4), not workarounds on top of it.** When a defect or cost comes from a missing foundation (GPU scene, visibility/surface buffer, GPU terrain pages & morphing, unified tracing, named frame inputs, general media/materials), advance that foundation instead of stacking another pass onto the forward path.
+- **No scene-specific shaders or constants.** Never put regional elevation bands, treelines, snowlines, prevailing wind directions, biome tints, global altitude fog slabs, or scene-keyed branches (e.g. `if alpine`) in shaders or engine crates. Put world variation in paged world data, cooked assets, or general material/medium descriptors.
+- **No masking hacks.** Do not cover up lighting, shadow, or material errors with display saturation/contrast boosts, arbitrary radiance multipliers, post-passes darkening direct sunlight, or scene-tuned clamps overriding physical model outputs.
+- **Keep core crate interfaces general.** Do not leak terrain-, snow-, or scene-specific structs, parameters, or ad-hoc bindings into `lighting`, `sky`, `post`, `render-core`, or `gpu`.
+- **Replace instead of stacking.** Do not leave parallel overlapping passes patching each other or private preview paths beside shared crates (`mesh`, `material`). When a general mechanism lands, remove the workaround in the same change.
+- **Share transport with `crates/trace`.** Keep surface, lighting, and medium evaluation shared with the reference path tracer rather than adding unvalidated raster-only stand-ins.
+- **Pass/shader gate:** Before adding any new pass, shader module, or binding, confirm (1) what general capability it provides across arbitrary worlds, (2) why it belongs outside the existing shared foundation, and (3) how `crates/trace` shares or validates it. If any answer is weak, fix the underlying system instead.
 
 ## What counts as progress
 
 - The picture in `apps/explorer`, its frame time, and its comparison with a reference. Nothing else is status.
 - Before you start a step, look at the current capture and the per-pass times. Before you call it done, run `./check.sh` and add a row to the slice's capture log.
 - Report absolute numbers measured in the running app (milliseconds, bytes, draw calls, allocations). "No worse than X" is not a result.
+- A step is not done if it introduces scene-specific shader logic, stacks a workaround without removing the old one, leaves unexplained frame-time/allocation regressions, or leaves dead code / test-only Rust shader twins / uncommented `unsafe`.
 
 ## Do
 

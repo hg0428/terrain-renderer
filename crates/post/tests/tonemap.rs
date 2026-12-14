@@ -92,12 +92,12 @@ fn split_screen_views_tonemap_into_their_viewports() {
 
     let mut r = Renderer::new(&device, RendererDesc::default()).unwrap();
     r.add_feature(Pattern::default()).unwrap();
-    let tm = r.add_feature(Tonemap::new(&[Format::Rgba8Unorm, Format::Rgba8UnormSrgb], Display { operator: Some(Operator::AcesFitted) })).unwrap();
+    let tm = r.add_feature(Tonemap::new(&[Format::Rgba8Unorm, Format::Rgba8UnormSrgb], Display { operator: Some(Operator::AcesFitted), ..Display::default() })).unwrap();
     let q = r.queue();
     let world = q.create_space(SpaceDesc { label: "world".into(), parent: None, motion: SpaceMotion::Fixed(Pose::WORLD) });
     let [left, right, third] = [q.create_view(), q.create_view(), q.create_view()];
-    r.feature_mut(tm).unwrap().set_view(right, Some(Display { operator: Some(Operator::Agx) }));
-    r.feature_mut(tm).unwrap().set_view(third, Some(Display { operator: Some(Operator::KhronosPbrNeutral) }));
+    r.feature_mut(tm).unwrap().set_view(right, Some(Display { operator: Some(Operator::Agx), ..Display::default() }));
+    r.feature_mut(tm).unwrap().set_view(third, Some(Display { operator: Some(Operator::KhronosPbrNeutral), ..Display::default() }));
     let camera = Camera {
         placement: Placement { space: world, position: DVec3::ZERO, rotation: DQuat::IDENTITY },
         projection: Projection::Perspective { fov_y: 1.0, near: 0.1 },
@@ -176,7 +176,7 @@ fn sdr_output_preserves_viewports_and_rebinds_resized_hdr_targets() {
     let formats = [Format::Rgba8UnormSrgb, Format::Rgba8Unorm];
     let mut renderer = Renderer::new(&device, RendererDesc::default()).unwrap();
     renderer.add_feature(HdrWriter).unwrap();
-    renderer.add_feature(Tonemap::new(&formats, Display { operator: Some(Operator::Exponential) })).unwrap();
+    renderer.add_feature(Tonemap::new(&formats, Display { operator: Some(Operator::Exponential), ..Display::default() })).unwrap();
     let queue = renderer.queue();
     let world = queue.create_space(SpaceDesc { label: "world".into(), parent: None, motion: SpaceMotion::Fixed(Pose::WORLD) });
     let [left, right] = [queue.create_view(), queue.create_view()];

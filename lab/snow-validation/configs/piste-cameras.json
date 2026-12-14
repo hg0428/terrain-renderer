@@ -1,0 +1,60 @@
+{
+  "views": [
+    {
+      "name": "track-overhead",
+      "position_fraction": [
+        0.5,
+        0.46
+      ],
+      "target_fraction": [
+        0.5,
+        0.5
+      ],
+      "height_fraction_of_side": 0.3,
+      "vertical_fov_degrees": 46.0
+    },
+    {
+      "name": "track-close",
+      "position_fraction": [
+        0.34,
+        0.28
+      ],
+      "target_fraction": [
+        0.52,
+        0.52
+      ],
+      "height_fraction_of_side": 0.018,
+      "vertical_fov_degrees": 38.0
+    },
+    {
+      "name": "track-grazing",
+      "position_fraction": [
+        0.25,
+        0.5
+      ],
+      "target_fraction": [
+        0.55,
+        0.5
+      ],
+      "height_fraction_of_side": 0.012,
+      "vertical_fov_degrees": 32.0
+    }
+  ],
+  "suns": [
+    {
+      "name": "low-south",
+      "azimuth_degrees": 165.0,
+      "elevation_degrees": 18.0
+    },
+    {
+      "name": "high-west",
+      "azimuth_degrees": 285.0,
+      "elevation_degrees": 43.0
+    },
+    {
+      "name": "cross-wind-low",
+      "azimuth_degrees": 235.0,
+      "elevation_degrees": 14.0
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "alpine": {
+    "latitude": 46.455,
+    "longitude": 11.67,
+    "radius_m": 9500.0,
+    "pocket_depth_m": 0.065
+  },
+  "rock": "sandstone",
+  "no_snow": true,
+  "latitude": 46.453536,
+  "longitude": 11.668082,
+  "altitude_m": 2195.0,
+  "heading_degrees": 38.0,
+  "pitch_degrees": -3.0,
+  "vertical_fov_degrees": 32.0,
+  "sun_azimuth_degrees": 255.0,
+  "sun_elevation_degrees": 11.0,
+  "sun_lux": 95000.0,
+  "sun_color": [
+    1.0,
+    0.86,
+    0.68
+  ],
+  "exposure_ev100": 13.0,
+  "patch_budget": 8192,
+  "sky_occlusion_dem": "target/relief/rock.f32",
+  "cloud": {}
+}

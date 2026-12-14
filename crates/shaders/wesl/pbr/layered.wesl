@@ -34,7 +34,7 @@ import shaders::pbr::microfacet::{
     MX_FLOAT_EPS, MX_PI_INV,
     mx_init_fresnel_dielectric, mx_init_fresnel_schlick, mx_compute_fresnel,
     mx_ggx_ndf, mx_ggx_smith_g2, mx_average_alpha, mx_ggx_dir_albedo, mx_ior_to_f0,
-    mx_ggx_energy_compensation, mx_oren_nayar_compensated_diffuse, mx_ggx_dir_albedo_fd,
+    mx_ggx_energy_compensation, mx_oren_nayar_compensated_diffuse, mx_ggx_dir_albedo_fd, mx_orthonormal_basis,
     mx_oren_nayar_compensated_diffuse_dir_albedo,
     mx_zeltner_sheen_brdf, mx_zeltner_sheen_dir_albedo, mx_fresnel_schlick_exp,
 };
@@ -131,12 +131,19 @@ fn layered_snow_rt(color: vec3f, thickness: f32, scattering: f32) -> SnowRadiati
     return SnowRadiativeTransfer(vec3f(r.x, g.x, b.x), vec3f(r.y, g.y, b.y));
 }
 
-// The snow surface normal, or the inherited geometry normal when the compact payload carries zero.
+// The snow surface normal, or the inherited geometry normal when the compact payload is too small to normalize reliably.
 fn layered_snow_normal(n: vec3f, v: vec3f, e: EnvLayer) -> vec3f {
     if dot(e.normal, e.normal) > 1e-12 {
         return layered_forward(normalize(e.normal), v);
     }
     return n;
+}
+
+fn layered_snow_volume_normal(interface_normal: vec3f, v: vec3f, e: EnvLayer) -> vec3f {
+    if dot(e.volume_normal, e.volume_normal) > 1e-12 {
+        return layered_forward(normalize(e.volume_normal), v);
+    }
+    return interface_normal;
 }
 
 // The full-coverage snow layer for one light direction, before horizontal coverage mixing.
@@ -148,12 +155,16 @@ struct SnowDirect {
 
 fn layered_snow_direct(n: vec3f, x: vec3f, l: vec3f, v: vec3f, e: EnvLayer) -> SnowDirect {
     let ns = layered_snow_normal(n, v, e);
+    if dot(ns, l) <= 0.0 {
+        return SnowDirect(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    }
     let rt = layered_snow_rt(e.color, e.thickness, e.scattering);
     let boundary = layered_dielectric(ns, x, l, v, 1.0, vec3f(1.0), e.ior, openpbr_alpha(e.roughness, 0.0), 0.0, 1.0);
-    let body = layered_oren_nayar(ns, l, v, 1.0, rt.reflectance, 0.0);
+    let nv = layered_snow_volume_normal(ns, v, e);
+    let body = layered_oren_nayar(nv, l, v, 1.0, rt.reflectance, 0.0);
     // Energy-neutral first-order forward redistribution (see the Rust mirror).
-    let tangent_dot = clamp(dot(l, v) - dot(ns, l) * dot(ns, v), -1.0, 1.0);
-    let forward_shape = 1.0 - e.forward * tangent_dot;
+    let tangent_dot = clamp(dot(l, v) - dot(nv, l) * dot(nv, v), -1.0, 1.0);
+    let forward_shape = 1.0 - (e.forward + e.grain_forward) * tangent_dot;
     return SnowDirect(body.response * boundary.throughput * forward_shape, boundary.response, rt.transmittance * boundary.throughput);
 }
 
@@ -177,9 +188,11 @@ fn layered_valid_snow_contract(e: EnvLayer) -> bool {
         && abs(e.normal.x) <= 3.4028235e38
         && abs(e.normal.y) <= 3.4028235e38
         && abs(e.normal.z) <= 3.4028235e38
+        && all(abs(e.volume_normal) <= vec3f(3.4028235e38))
         && e.scattering > 0.0
         && e.scattering <= 3.4028235e38
-        && layered_valid_unit(e.forward);
+        && layered_valid_unit(e.forward)
+        && abs(e.forward + e.grain_forward) <= 1.0;
 }
 
 // Applies one environment layer over `under`, with exact horizontal coverage interpolation.
@@ -214,6 +227,16 @@ fn layered_forward(n: vec3f, v: vec3f) -> vec3f {
 // energy as anisotropy grows (a white metal integrates to 1.10 at roughness 0.5, anisotropy
 // 0.5, n·v 0.3; 1.95 at anisotropy 0.9, n·v 0.1). This is the exact G2 for the anisotropic
 // D; it equals MaterialX's mx_ggx_smith_g2 when the alphas are equal.
+// Environment interface normals are independent of the substrate frame. Use a stable fallback
+// tangent when the inherited tangent is parallel to such a normal.
+fn layered_tangent_x(n: vec3f, x_in: vec3f) -> vec3f {
+    let projected = x_in - dot(x_in, n) * n;
+    if dot(projected, projected) > 1e-12 {
+        return normalize(projected);
+    }
+    return mx_orthonormal_basis(n)[0];
+}
+
 fn layered_smith_g2(lt: vec3f, vt: vec3f, n_dot_l: f32, n_dot_v: f32, alpha: vec2f) -> f32 {
     let a2 = alpha * alpha;
     let lambda_l = sqrt(n_dot_l * n_dot_l + a2.x * lt.x * lt.x + a2.y * lt.y * lt.y);
@@ -229,7 +252,7 @@ fn layered_dielectric(n: vec3f, x_in: vec3f, l: vec3f, v: vec3f, weight: f32, ti
     let f0 = mx_ior_to_f0(ior);
     let alpha = clamp(roughness, vec2f(MX_FLOAT_EPS), vec2f(1.0));
     let avg_alpha = mx_average_alpha(alpha);
-    let x = normalize(x_in - dot(x_in, n) * n);
+    let x = layered_tangent_x(n, x_in);
     let y = cross(n, x);
     let h = normalize(l + v);
     let n_dot_l = clamp(dot(n, l), MX_FLOAT_EPS, 1.0);
@@ -253,7 +276,7 @@ fn layered_schlick(n: vec3f, x_in: vec3f, l: vec3f, v: vec3f, weight: f32, color
     let fd = mx_init_fresnel_schlick(c0, c82, c90, exponent, tf_thickness, tf_ior);
     let alpha = clamp(roughness, vec2f(MX_FLOAT_EPS), vec2f(1.0));
     let avg_alpha = mx_average_alpha(alpha);
-    let x = normalize(x_in - dot(x_in, n) * n);
+    let x = layered_tangent_x(n, x_in);
     let y = cross(n, x);
     let h = normalize(l + v);
     let n_dot_l = clamp(dot(n, l), MX_FLOAT_EPS, 1.0);
@@ -324,9 +347,7 @@ fn layered_coat_base_tint(s: SurfaceSample, coat_weight: f32) -> vec3f {
     return modulated * attenuation;
 }
 
-// The whole stack for light arriving from `l` (unit, toward the light), seen from `v` (unit,
-// toward the viewer). Zero when the light is below the shading normal's horizon.
-fn layered_reflection(s: SurfaceSample, l: vec3f, v: vec3f) -> LayeredResponse {
+fn layered_substrate_reflection(s: SurfaceSample, l: vec3f, v: vec3f) -> LayeredResponse {
     let n = layered_forward(s.geom.normal, v);
     if dot(n, l) <= 0.0 { return LayeredResponse(vec3f(0.0), vec3f(0.0)); }
     let x = s.geom.tangent;
@@ -379,6 +400,18 @@ fn layered_reflection(s: SurfaceSample, l: vec3f, v: vec3f) -> LayeredResponse {
         out_specular = coat.response + out_specular * base_tint * coat.throughput;
     }
 
+    return LayeredResponse(out_diffuse, out_specular);
+}
+
+// A buried normal cannot veto direct light on a separate snow interface.
+// Geometric visibility belongs to the caller, before any shading normals.
+fn layered_reflection(s: SurfaceSample, l: vec3f, v: vec3f) -> LayeredResponse {
+    let n = layered_forward(s.geom.normal, v);
+    let x = s.geom.tangent;
+    let base = layered_substrate_reflection(s, l, v);
+    var out_diffuse = base.diffuse;
+    var out_specular = base.specular;
+
     // Environment layers sit over the coated base and under fuzz; env0 is the lower layer.
     if (s.profile & PROFILE_ENV) != 0u {
         let after_env0 = layered_env_apply_direct(LayeredResponse(out_diffuse, out_specular), n, x, l, v, s.env0);
@@ -387,7 +420,7 @@ fn layered_reflection(s: SurfaceSample, l: vec3f, v: vec3f) -> LayeredResponse {
         out_specular = after_env1.specular;
     }
 
-    if (s.profile & PROFILE_FUZZ) != 0u {
+    if (s.profile & PROFILE_FUZZ) != 0u && dot(n, l) > 0.0 {
         let fuzz = layered_sheen(n, l, v, s.fuzz.weight, s.fuzz.color, s.fuzz.roughness);
         out_diffuse *= fuzz.throughput;
         out_specular = fuzz.response + out_specular * fuzz.throughput;
@@ -534,7 +567,7 @@ fn layered_snow_indirect(n: vec3f, v: vec3f, e: EnvLayer) -> SnowIndirect {
     let rt = layered_snow_rt(e.color, e.thickness, e.scattering);
     let alpha = openpbr_alpha(e.roughness, 0.0);
     let boundary = layered_dielectric_indirect(ns, v, 1.0, vec3f(1.0), e.ior, alpha, 0.0, 1.0);
-    let body = layered_oren_nayar_indirect(ns, v, 1.0, rt.reflectance, 0.0);
+    let body = layered_oren_nayar_indirect(layered_snow_volume_normal(ns, v, e), v, 1.0, rt.reflectance, 0.0);
     return SnowIndirect(body.response * boundary.throughput, boundary.response, rt.transmittance * boundary.throughput);
 }
 

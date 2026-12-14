@@ -1,0 +1,12 @@
+[package]
+name = "trace"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Level 3: tracing interface (hardware ray query backend) and the reference path tracer (foundations §5)."
+
+[dependencies]
+render-core.workspace = true
+lighting.workspace = true
+bytemuck.workspace = true

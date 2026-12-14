@@ -1,0 +1,11 @@
+{
+  "bounds": [11.653, 46.443, 11.687, 46.467],
+  "origin": [11.67, 46.455],
+  "spacing_m": 1.0,
+  "seed": 78122,
+  "max_relief_m": 6.0,
+  "bed_spacing_m": 13.0,
+  "joint_spacing_m": 17.0,
+  "joint_azimuth_deg": 60.0,
+  "bed_gradient": [-0.09, 0.14]
+}

@@ -55,12 +55,15 @@ pub struct MaterialFrame {
     pub openpbr: BufferRes,
 }
 
-/// Adds the material modules to a shader library: `material::texture` and `material::openpbr`.
-/// Any feature that links material code calls it in `register` (adding the same text twice
-/// changes nothing).
+/// Adds the material modules to a shader library: `material::texture`, `material::openpbr`,
+/// `material::noise`, `material::rock` and `material::snow`. Any feature that links material
+/// code calls it in `register` (adding the same text twice changes nothing).
 pub fn add_modules(shaders: &mut ShaderLibrary) {
     shaders.add("material::texture", include_str!("texture.wesl"));
     shaders.add("material::openpbr", include_str!("openpbr.wesl"));
+    shaders.add("material::noise", include_str!("noise.wesl"));
+    shaders.add("material::rock", include_str!("rock.wesl"));
+    shaders.add("material::snow", include_str!("snow.wesl"));
 }
 
 /// Materials and their GPU tables. Add it to the renderer and keep its [`MaterialQueue`].

@@ -13,7 +13,10 @@ use glam::DVec3;
 use image::{ImageBuffer, Rgb};
 
 use crate::heightfield::HeightGrid;
-use crate::sky::{BentVisibility, HorizonMap, direct_bent_visibility, hemisphere_samples, integrate_cached_visibility, orient_to_normal};
+use crate::sky::{
+    HorizonMap, SkyMap, direct_bent_visibility, hemisphere_samples, integrate_cached_visibility,
+    orient_to_normal,
+};
 
 const LUMINANCE: [f64; 3] = [0.2126, 0.7152, 0.0722];
 
@@ -54,7 +57,14 @@ impl Camera {
 
 /// Converts a spherical latitude/longitude/altitude into the local orthographic grid frame used
 /// by `CookedTerrain::bake_local_grid`.
-pub fn latlon_to_grid(center_lat: f64, center_lon: f64, radius: f64, latitude: f64, longitude: f64, altitude_m: f64) -> DVec3 {
+pub fn latlon_to_grid(
+    center_lat: f64,
+    center_lon: f64,
+    radius: f64,
+    latitude: f64,
+    longitude: f64,
+    altitude_m: f64,
+) -> DVec3 {
     let (slat0, clat0) = center_lat.to_radians().sin_cos();
     let (slon0, clon0) = center_lon.to_radians().sin_cos();
     let up = DVec3::new(clat0 * clon0, clat0 * slon0, slat0);
@@ -136,6 +146,19 @@ pub fn classify_material(position: DVec3, normal: DVec3) -> Material {
 pub enum SkyMode<'a> {
     Direct { samples: usize },
     HorizonCache(&'a HorizonMap),
+    PreintegratedCache(&'a SkyMap),
+}
+
+/// How binary sun visibility is evaluated. Cache mode accepts the horizon outside an angular
+/// margin and exactly traces only marginal rays, matching the production refinement contract.
+#[derive(Clone, Copy, Debug)]
+pub enum SunMode<'a> {
+    Direct,
+    HorizonCacheRefined {
+        cache: &'a HorizonMap,
+        margin_degrees: f64,
+        cascade_distance_m: f64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -145,6 +168,7 @@ pub struct RenderOptions<'a> {
     pub camera: Camera,
     pub lighting: LabLighting,
     pub sky: SkyMode<'a>,
+    pub sun: SunMode<'a>,
     pub surface_offset_m: f64,
     pub include_cheap_indirect: bool,
 }
@@ -157,6 +181,11 @@ pub struct Pixel {
     pub sun_visibility: f32,
     /// First exact heightfield hit along the sun direction. Negative when fully visible.
     pub sun_hit_distance_m: f32,
+    /// One when the sun cache was close enough to the horizon edge to require direct tracing.
+    pub sun_refined: u8,
+    /// Diagnostics for the idealised near-cascade ownership experiment.
+    pub sun_near_shadowed: u8,
+    pub sun_near_owned_clear: u8,
     pub sky_cosine_visibility: f32,
     pub bent_normal: [f32; 3],
     pub direct: [f32; 3],
@@ -172,18 +201,23 @@ pub struct RenderedImage {
     pub pixels: Vec<Pixel>,
 }
 
-/// Renders the heightfield by exact primary ray intersection. Direct sun and sky visibility use
-/// the hierarchical exact tracer unless a horizon cache is explicitly selected for sky.
+/// Renders the heightfield by exact primary ray intersection. Direct sun uses the hierarchical exact tracer. Sky visibility uses the hierarchical exact
+/// tracer unless one of the cache modes is explicitly selected.
 pub fn render_reference_image(grid: &HeightGrid, options: RenderOptions<'_>) -> RenderedImage {
     let width = options.width;
     let height = options.height;
     let mut pixels = vec![Pixel::default(); width * height];
-    let threads = thread::available_parallelism().map(usize::from).unwrap_or(1).min(height);
+    let threads = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(height);
     let row_block = height.div_ceil(threads.max(1));
-    let mut chunks: Vec<(usize, &mut [Pixel])> = pixels.chunks_mut(row_block * width).enumerate().collect();
+    let mut chunks: Vec<(usize, &mut [Pixel])> =
+        pixels.chunks_mut(row_block * width).enumerate().collect();
     let canonical_samples = match options.sky {
         SkyMode::Direct { samples } => hemisphere_samples(samples),
         SkyMode::HorizonCache(_) => hemisphere_samples(24),
+        SkyMode::PreintegratedCache(_) => Vec::new(),
     };
     thread::scope(|scope| {
         for (block, chunk) in chunks.drain(..) {
@@ -196,7 +230,12 @@ pub fn render_reference_image(grid: &HeightGrid, options: RenderOptions<'_>) -> 
                     for x in 0..width {
                         let mut out = Pixel::default();
                         let ray = options.camera.ray(x, y, width, height);
-                        if let Some(hit) = grid.trace_hierarchical(options.camera.position, ray, 0.0, f64::INFINITY) {
+                        if let Some(hit) = grid.trace_hierarchical_persistent(
+                            options.camera.position,
+                            ray,
+                            0.0,
+                            f64::INFINITY,
+                        ) {
                             let p = hit.position;
                             let n = grid.normal(p.x, p.y);
                             let material = classify_material(p, n);
@@ -205,19 +244,129 @@ pub fn render_reference_image(grid: &HeightGrid, options: RenderOptions<'_>) -> 
                             let n_dot_l = n.dot(options.lighting.sun_direction).max(0.0);
                             let mut sun_visibility = 0.0;
                             let mut sun_hit_distance = -1.0;
+                            let mut sun_refined = 0u8;
+                            let mut sun_near_shadowed = 0u8;
+                            let mut sun_near_owned_clear = 0u8;
                             if n_dot_l > 0.0 {
-                                if let Some(sun_hit) = grid.trace_hierarchical(shadow_origin, options.lighting.sun_direction, 0.0, f64::INFINITY) {
-                                    sun_hit_distance = sun_hit.distance as f32;
-                                } else {
-                                    sun_visibility = 1.0;
+                                let mut trace_exactly = matches!(options.sun, SunMode::Direct);
+                                let mut trace_min_distance = 0.0;
+                                let mut cache_visibility = None;
+                                if let SunMode::HorizonCacheRefined {
+                                    cache,
+                                    margin_degrees,
+                                    cascade_distance_m,
+                                } = options.sun
+                                {
+                                    let horizontal = options
+                                        .lighting
+                                        .sun_direction
+                                        .x
+                                        .hypot(options.lighting.sun_direction.y);
+                                    let elevation =
+                                        options.lighting.sun_direction.z.atan2(horizontal);
+                                    let azimuth = options
+                                        .lighting
+                                        .sun_direction
+                                        .y
+                                        .atan2(options.lighting.sun_direction.x);
+                                    let horizon = cache.horizon_angle(
+                                        shadow_origin.x,
+                                        shadow_origin.y,
+                                        azimuth,
+                                    );
+                                    let mut far_cache_owns_ray = true;
+                                    if cascade_distance_m > 0.0 {
+                                        if grid.occluded_hierarchical_persistent(
+                                            shadow_origin,
+                                            options.lighting.sun_direction,
+                                            0.0,
+                                            cascade_distance_m,
+                                        ) {
+                                            // Idealised stand-in for the existing cascade shadow map. This
+                                            // oracle measures the architecture, not cascade texel artifacts.
+                                            sun_near_shadowed = 1;
+                                            far_cache_owns_ray = false;
+                                            cache_visibility = Some(0.0);
+                                        } else {
+                                            let horizon_distance = cache
+                                                .conservative_horizon_distance(
+                                                    shadow_origin.x,
+                                                    shadow_origin.y,
+                                                    azimuth,
+                                                );
+                                            let cascade_horizontal_m =
+                                                cascade_distance_m * horizontal;
+                                            if horizon_distance.is_some_and(|distance| {
+                                                f64::from(distance) < cascade_horizontal_m
+                                            }) {
+                                                // Optimistic ownership experiment, not a conservative proof:
+                                                // endpoint-maximum distances do not bound lower far horizons
+                                                // under interpolation. The skip measures the potential value
+                                                // of correct near/far ownership.
+                                                sun_near_owned_clear = 1;
+                                                far_cache_owns_ray = false;
+                                                cache_visibility = Some(1.0);
+                                            }
+                                        }
+                                        trace_min_distance = cascade_distance_m;
+                                    }
+                                    if far_cache_owns_ray {
+                                        if (elevation - horizon).abs()
+                                            <= margin_degrees.to_radians()
+                                        {
+                                            trace_exactly = true;
+                                        } else {
+                                            cache_visibility = Some(f64::from(cache.visible(
+                                                shadow_origin,
+                                                options.lighting.sun_direction,
+                                            )));
+                                        }
+                                    }
+                                }
+                                if trace_exactly {
+                                    sun_refined = u8::from(matches!(
+                                        options.sun,
+                                        SunMode::HorizonCacheRefined { .. }
+                                    ));
+                                    if let Some(sun_hit) = grid.trace_hierarchical_persistent(
+                                        shadow_origin,
+                                        options.lighting.sun_direction,
+                                        trace_min_distance,
+                                        f64::INFINITY,
+                                    ) {
+                                        sun_hit_distance = sun_hit.distance as f32;
+                                    } else {
+                                        sun_visibility = 1.0;
+                                    }
+                                } else if let Some(visibility) = cache_visibility {
+                                    sun_visibility = visibility;
                                 }
                             }
 
-                            let bent: BentVisibility = match options.sky {
-                                SkyMode::Direct { .. } => direct_bent_visibility(grid, p, n, canonical_samples, options.surface_offset_m, false),
+                            let (sky_cosine_visibility, bent_normal) = match options.sky {
+                                SkyMode::Direct { .. } => {
+                                    let visibility = direct_bent_visibility(
+                                        grid,
+                                        p,
+                                        n,
+                                        canonical_samples,
+                                        options.surface_offset_m,
+                                        false,
+                                    );
+                                    (visibility.cosine_fraction, visibility.bent_normal)
+                                }
                                 SkyMode::HorizonCache(cache) => {
                                     let origin = shadow_origin;
-                                    integrate_cached_visibility(n, canonical_samples, |direction| cache.visible(origin, direction))
+                                    let visibility = integrate_cached_visibility(
+                                        n,
+                                        canonical_samples,
+                                        |direction| cache.visible(origin, direction),
+                                    );
+                                    (visibility.cosine_fraction, visibility.bent_normal)
+                                }
+                                SkyMode::PreintegratedCache(cache) => {
+                                    let visibility = cache.sample(p.x, p.y);
+                                    (visibility.cosine_fraction, visibility.bent_normal)
                                 }
                             };
 
@@ -234,9 +383,9 @@ pub fn render_reference_image(grid: &HeightGrid, options: RenderOptions<'_>) -> 
                                 sky[channel] = albedo[channel] / consts::PI
                                     * options.lighting.sky_radiance_nits[channel]
                                     * consts::PI
-                                    * bent.cosine_fraction;
+                                    * sky_cosine_visibility;
                                 if options.include_cheap_indirect {
-                                    let blocked_cosine = consts::PI * (1.0 - bent.cosine_fraction);
+                                    let blocked_cosine = consts::PI * (1.0 - sky_cosine_visibility);
                                     indirect[channel] = albedo[channel] / consts::PI
                                         * options.lighting.mean_bounce_radiance_nits[channel]
                                         * blocked_cosine;
@@ -245,15 +394,33 @@ pub fn render_reference_image(grid: &HeightGrid, options: RenderOptions<'_>) -> 
                             out = Pixel {
                                 hit: true,
                                 depth_m: hit.distance as f32,
-                                material: match material { Material::Snow => 0, Material::Rock => 1, Material::Forest => 2 },
+                                material: match material {
+                                    Material::Snow => 0,
+                                    Material::Rock => 1,
+                                    Material::Forest => 2,
+                                },
                                 sun_visibility: sun_visibility as f32,
                                 sun_hit_distance_m: sun_hit_distance,
-                                sky_cosine_visibility: bent.cosine_fraction as f32,
-                                bent_normal: [bent.bent_normal.x as f32, bent.bent_normal.y as f32, bent.bent_normal.z as f32],
+                                sun_refined,
+                                sun_near_shadowed,
+                                sun_near_owned_clear,
+                                sky_cosine_visibility: sky_cosine_visibility as f32,
+                                bent_normal: [
+                                    bent_normal.x as f32,
+                                    bent_normal.y as f32,
+                                    bent_normal.z as f32,
+                                ],
                                 direct: direct.map(|v| v as f32),
                                 sky: sky.map(|v| v as f32),
                                 indirect: indirect.map(|v| v as f32),
-                                combined: direct.iter().zip(sky).zip(indirect).map(|((d, s), i)| (d + s + i) as f32).collect::<Vec<_>>().try_into().expect("three channels"),
+                                combined: direct
+                                    .iter()
+                                    .zip(sky)
+                                    .zip(indirect)
+                                    .map(|((d, s), i)| (d + s + i) as f32)
+                                    .collect::<Vec<_>>()
+                                    .try_into()
+                                    .expect("three channels"),
                             };
                         }
                         chunk[local_row * width + x] = out;
@@ -262,25 +429,75 @@ pub fn render_reference_image(grid: &HeightGrid, options: RenderOptions<'_>) -> 
             });
         }
     });
-    RenderedImage { width, height, pixels }
+    RenderedImage {
+        width,
+        height,
+        pixels,
+    }
 }
 
 /// Writes combined and separated debug views. The PNGs are display encodings of linear HDR data;
 /// JSON metrics remain the authority for numerical comparisons.
-pub fn write_debug_views(image: &RenderedImage, directory: impl AsRef<Path>, stem: &str, exposure: f64) -> std::io::Result<()> {
+pub fn write_debug_views(
+    image: &RenderedImage,
+    directory: impl AsRef<Path>,
+    stem: &str,
+    exposure: f64,
+) -> std::io::Result<()> {
     let directory = directory.as_ref();
     fs::create_dir_all(directory)?;
-    write_channel_png(image, directory.join(format!("{stem}-direct.png"), ), exposure, |p| p.direct)?;
-    write_channel_png(image, directory.join(format!("{stem}-sky.png")), exposure, |p| p.sky)?;
-    write_channel_png(image, directory.join(format!("{stem}-indirect.png")), exposure, |p| p.indirect)?;
-    write_channel_png(image, directory.join(format!("{stem}-combined.png")), exposure, |p| p.combined)?;
-    write_scalar_png(image, directory.join(format!("{stem}-sun-visibility.png")), |p| f64::from(p.sun_visibility))?;
-    write_scalar_png(image, directory.join(format!("{stem}-sky-visibility.png")), |p| f64::from(p.sky_cosine_visibility))?;
+    write_channel_png(
+        image,
+        directory.join(format!("{stem}-direct.png")),
+        exposure,
+        |p| p.direct,
+    )?;
+    write_channel_png(
+        image,
+        directory.join(format!("{stem}-sky.png")),
+        exposure,
+        |p| p.sky,
+    )?;
+    write_channel_png(
+        image,
+        directory.join(format!("{stem}-indirect.png")),
+        exposure,
+        |p| p.indirect,
+    )?;
+    write_channel_png(
+        image,
+        directory.join(format!("{stem}-combined.png")),
+        exposure,
+        |p| p.combined,
+    )?;
+    write_scalar_png(
+        image,
+        directory.join(format!("{stem}-sun-visibility.png")),
+        |p| f64::from(p.sun_visibility),
+    )?;
+    write_scalar_png(
+        image,
+        directory.join(format!("{stem}-sun-refined.png")),
+        |p| f64::from(p.sun_refined),
+    )?;
+    write_scalar_png(
+        image,
+        directory.join(format!("{stem}-sky-visibility.png")),
+        |p| f64::from(p.sky_cosine_visibility),
+    )?;
     write_bent_png(image, directory.join(format!("{stem}-bent-normal.png")))?;
     write_material_png(image, directory.join(format!("{stem}-material.png")))?;
-    write_scalar_png(image, directory.join(format!("{stem}-sun-hit-distance.png")), |p| {
-        if p.sun_hit_distance_m >= 0.0 { (f64::from(p.sun_hit_distance_m) / 20_000.0).min(1.0) } else { 0.0 }
-    })?;
+    write_scalar_png(
+        image,
+        directory.join(format!("{stem}-sun-hit-distance.png")),
+        |p| {
+            if p.sun_hit_distance_m >= 0.0 {
+                (f64::from(p.sun_hit_distance_m) / 20_000.0).min(1.0)
+            } else {
+                0.0
+            }
+        },
+    )?;
     Ok(())
 }
 
@@ -301,17 +518,21 @@ fn write_channel_png(
         };
         *pixel = Rgb(rgb);
     }
-    out.save(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    out.save(path).map_err(std::io::Error::other)
 }
 
-fn write_scalar_png(image: &RenderedImage, path: impl AsRef<Path>, value: impl Fn(&Pixel) -> f64) -> std::io::Result<()> {
+fn write_scalar_png(
+    image: &RenderedImage,
+    path: impl AsRef<Path>,
+    value: impl Fn(&Pixel) -> f64,
+) -> std::io::Result<()> {
     let mut out = ImageBuffer::<Rgb<u8>, Vec<u8>>::new(image.width as u32, image.height as u32);
     for (x, y, pixel) in out.enumerate_pixels_mut() {
         let p = &image.pixels[y as usize * image.width + x as usize];
         let v = (value(p).clamp(0.0, 1.0) * 255.0).round() as u8;
         *pixel = Rgb([v, v, v]);
     }
-    out.save(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    out.save(path).map_err(std::io::Error::other)
 }
 
 fn write_bent_png(image: &RenderedImage, path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -319,13 +540,14 @@ fn write_bent_png(image: &RenderedImage, path: impl AsRef<Path>) -> std::io::Res
     for (x, y, pixel) in out.enumerate_pixels_mut() {
         let p = &image.pixels[y as usize * image.width + x as usize];
         let rgb = if p.hit {
-            p.bent_normal.map(|v| ((f64::from(v) * 0.5 + 0.5) * 255.0).round() as u8)
+            p.bent_normal
+                .map(|v| ((f64::from(v) * 0.5 + 0.5) * 255.0).round() as u8)
         } else {
             [0, 0, 0]
         };
         *pixel = Rgb(rgb);
     }
-    out.save(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    out.save(path).map_err(std::io::Error::other)
 }
 
 fn write_material_png(image: &RenderedImage, path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -340,12 +562,14 @@ fn write_material_png(image: &RenderedImage, path: impl AsRef<Path>) -> std::io:
         };
         *pixel = Rgb(if p.hit { rgb } else { [0, 0, 0] });
     }
-    out.save(path).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    out.save(path).map_err(std::io::Error::other)
 }
 
 fn display_encode(linear: f64) -> u8 {
     let compressed = linear / (1.0 + linear);
-    (compressed.max(0.0).powf(1.0 / 2.2) * 255.0).round().min(255.0) as u8
+    (compressed.max(0.0).powf(1.0 / 2.2) * 255.0)
+        .round()
+        .min(255.0) as u8
 }
 
 fn luminance(rgb: [f64; 3]) -> f64 {
@@ -368,6 +592,14 @@ pub struct IndirectSignificance {
     pub rmse_approximation_error_nits: f64,
     pub mean_relative_approximation_error: f64,
     pub mean_bounce_estimate_nits: f64,
+    /// Number of samples classified as sun-shadowed snow. This is the visually important subset
+    /// for the snow-panorama shadow colour question.
+    pub shadowed_snow_points: usize,
+    pub shadowed_snow_reference_mean_luminance_nits: f64,
+    pub shadowed_snow_reference_p95_luminance_nits: f64,
+    pub shadowed_snow_mean_ratio_to_sky: f64,
+    pub shadowed_snow_p95_ratio_to_sky: f64,
+    pub shadowed_snow_mean_absolute_approximation_error_nits: f64,
 }
 
 /// Measures whether one-bounce light from sunlit terrain is large enough to justify an indirect
@@ -386,6 +618,9 @@ pub fn measure_indirect_significance(
     let mut ratios = Vec::with_capacity(points);
     let mut approximation_errors = Vec::with_capacity(points);
     let mut relative_errors = Vec::with_capacity(points);
+    let mut shadowed_snow_reference = Vec::new();
+    let mut shadowed_snow_ratios = Vec::new();
+    let mut shadowed_snow_approximation_errors = Vec::new();
     for i in 0..points {
         let x = grid.spacing() * (12.0 + lattice(i, 0.7548776662) * (grid.cells() - 24) as f64);
         let y = grid.spacing() * (12.0 + lattice(i, 0.5698402909) * (grid.cells() - 24) as f64);
@@ -398,7 +633,12 @@ pub fn measure_indirect_significance(
         for sample in &samples {
             let direction = orient_to_normal(sample.direction, n);
             let cosine = sample.direction.z;
-            let Some(hit) = grid.trace_hierarchical(offset_origin, direction, 0.0, bounce_distance_m) else {
+            let Some(hit) = grid.trace_hierarchical_persistent(
+                offset_origin,
+                direction,
+                0.0,
+                bounce_distance_m,
+            ) else {
                 continue;
             };
             let hp = hit.position;
@@ -409,29 +649,45 @@ pub fn measure_indirect_significance(
                 continue;
             }
             let hit_origin = hp + hn * 0.08;
-            let sunlit = !grid.occluded_hierarchical(hit_origin, lighting.sun_direction, 0.0, f64::INFINITY);
+            let sunlit = !grid.occluded_hierarchical_persistent(
+                hit_origin,
+                lighting.sun_direction,
+                0.0,
+                f64::INFINITY,
+            );
             if !sunlit {
                 continue;
             }
             for channel in 0..3 {
-                let emitter_radiance = hit_albedo[channel] / consts::PI
-                    * lighting.sun_illuminance_lux
-                    * hit_n_dot_l;
-                indirect[channel] += albedo[channel] / consts::PI
-                    * emitter_radiance
-                    * cosine
-                    * sample.solid_angle;
+                let emitter_radiance =
+                    hit_albedo[channel] / consts::PI * lighting.sun_illuminance_lux * hit_n_dot_l;
+                indirect[channel] +=
+                    albedo[channel] / consts::PI * emitter_radiance * cosine * sample.solid_angle;
             }
         }
 
         let n_dot_l = n.dot(lighting.sun_direction).max(0.0);
-        let sunlit = n_dot_l > 0.0 && !grid.occluded_hierarchical(offset_origin, lighting.sun_direction, 0.0, f64::INFINITY);
-        let sky_visibility = direct_bent_visibility(grid, p, n, &hemisphere_samples(16), 0.08, false).cosine_fraction;
+        let sunlit = n_dot_l > 0.0
+            && !grid.occluded_hierarchical_persistent(
+                offset_origin,
+                lighting.sun_direction,
+                0.0,
+                f64::INFINITY,
+            );
+        let sky_visibility =
+            direct_bent_visibility(grid, p, n, &hemisphere_samples(16), 0.08, false)
+                .cosine_fraction;
         let mut base = [0.0; 3];
         let mut approx = [0.0; 3];
         for channel in 0..3 {
-            let direct = albedo[channel] / consts::PI * lighting.sun_illuminance_lux * n_dot_l * f64::from(u8::from(sunlit));
-            let sky = albedo[channel] / consts::PI * lighting.sky_radiance_nits[channel] * consts::PI * sky_visibility;
+            let direct = albedo[channel] / consts::PI
+                * lighting.sun_illuminance_lux
+                * n_dot_l
+                * f64::from(u8::from(sunlit));
+            let sky = albedo[channel] / consts::PI
+                * lighting.sky_radiance_nits[channel]
+                * consts::PI
+                * sky_visibility;
             base[channel] = direct + sky;
             approx[channel] = albedo[channel] / consts::PI
                 * bounce_estimate[channel]
@@ -442,13 +698,43 @@ pub fn measure_indirect_significance(
         let base_lum = luminance(base);
         let approx_lum = luminance(approx);
         reference_values.push(reference_lum);
-        ratios.push(if base_lum > 1e-9 { reference_lum / base_lum } else { 0.0 });
+        ratios.push(if base_lum > 1e-9 {
+            reference_lum / base_lum
+        } else {
+            0.0
+        });
         approximation_errors.push(approx_lum - reference_lum);
         relative_errors.push((approx_lum - reference_lum).abs() / reference_lum.max(1.0));
+        if material == Material::Snow && !sunlit {
+            let sky_lum = luminance([
+                albedo[0] / consts::PI
+                    * lighting.sky_radiance_nits[0]
+                    * consts::PI
+                    * sky_visibility,
+                albedo[1] / consts::PI
+                    * lighting.sky_radiance_nits[1]
+                    * consts::PI
+                    * sky_visibility,
+                albedo[2] / consts::PI
+                    * lighting.sky_radiance_nits[2]
+                    * consts::PI
+                    * sky_visibility,
+            ]);
+            shadowed_snow_reference.push(reference_lum);
+            shadowed_snow_ratios.push(if sky_lum > 1e-9 {
+                reference_lum / sky_lum
+            } else {
+                0.0
+            });
+            shadowed_snow_approximation_errors.push((approx_lum - reference_lum).abs());
+        }
     }
     reference_values.sort_by(f64::total_cmp);
     ratios.sort_by(f64::total_cmp);
-    let mean_reference = reference_values.iter().sum::<f64>() / reference_values.len().max(1) as f64;
+    shadowed_snow_reference.sort_by(f64::total_cmp);
+    shadowed_snow_ratios.sort_by(f64::total_cmp);
+    let mean_reference =
+        reference_values.iter().sum::<f64>() / reference_values.len().max(1) as f64;
     IndirectSignificance {
         points,
         hemisphere_directions: directions,
@@ -459,18 +745,41 @@ pub fn measure_indirect_significance(
         reference_max_luminance_nits: reference_values.last().copied().unwrap_or(0.0),
         mean_ratio_to_direct_plus_sky: ratios.iter().sum::<f64>() / ratios.len().max(1) as f64,
         p95_ratio_to_direct_plus_sky: quantile_sorted(&ratios, 0.95),
-        mean_absolute_approximation_error_nits: approximation_errors.iter().map(|e| e.abs()).sum::<f64>() / approximation_errors.len().max(1) as f64,
-        rmse_approximation_error_nits: (approximation_errors.iter().map(|e| e * e).sum::<f64>() / approximation_errors.len().max(1) as f64).sqrt(),
-        mean_relative_approximation_error: relative_errors.iter().sum::<f64>() / relative_errors.len().max(1) as f64,
+        mean_absolute_approximation_error_nits: approximation_errors
+            .iter()
+            .map(|e| e.abs())
+            .sum::<f64>()
+            / approximation_errors.len().max(1) as f64,
+        rmse_approximation_error_nits: (approximation_errors.iter().map(|e| e * e).sum::<f64>()
+            / approximation_errors.len().max(1) as f64)
+            .sqrt(),
+        mean_relative_approximation_error: relative_errors.iter().sum::<f64>()
+            / relative_errors.len().max(1) as f64,
         mean_bounce_estimate_nits: luminance(bounce_estimate),
+        shadowed_snow_points: shadowed_snow_reference.len(),
+        shadowed_snow_reference_mean_luminance_nits: shadowed_snow_reference.iter().sum::<f64>()
+            / shadowed_snow_reference.len().max(1) as f64,
+        shadowed_snow_reference_p95_luminance_nits: quantile_sorted(&shadowed_snow_reference, 0.95),
+        shadowed_snow_mean_ratio_to_sky: shadowed_snow_ratios.iter().sum::<f64>()
+            / shadowed_snow_ratios.len().max(1) as f64,
+        shadowed_snow_p95_ratio_to_sky: quantile_sorted(&shadowed_snow_ratios, 0.95),
+        shadowed_snow_mean_absolute_approximation_error_nits: shadowed_snow_approximation_errors
+            .iter()
+            .sum::<f64>()
+            / shadowed_snow_approximation_errors.len().max(1) as f64,
     }
 }
 
 /// Independent mean sunlit terrain radiance estimate used by the one-tap bounce candidate.
-fn mean_sunlit_terrain_radiance(grid: &HeightGrid, lighting: LabLighting, points: usize) -> [f64; 3] {
+fn mean_sunlit_terrain_radiance(
+    grid: &HeightGrid,
+    lighting: LabLighting,
+    points: usize,
+) -> [f64; 3] {
     let mut sum = [0.0; 3];
     for i in 0..points {
-        let x = grid.spacing() * (8.0 + lattice(i, 0.3183098862) * (grid.cells() - 16) as f64);
+        let x = grid.spacing()
+            * (8.0 + lattice(i, std::f64::consts::FRAC_1_PI) * (grid.cells() - 16) as f64);
         let y = grid.spacing() * (8.0 + lattice(i, 0.6823278038) * (grid.cells() - 16) as f64);
         let p = DVec3::new(x, y, grid.sample(x, y));
         let n = grid.normal(x, y);
@@ -478,7 +787,12 @@ fn mean_sunlit_terrain_radiance(grid: &HeightGrid, lighting: LabLighting, points
         if cosine <= 0.0 {
             continue;
         }
-        if grid.occluded_hierarchical(p + n * 0.08, lighting.sun_direction, 0.0, f64::INFINITY) {
+        if grid.occluded_hierarchical_persistent(
+            p + n * 0.08,
+            lighting.sun_direction,
+            0.0,
+            f64::INFINITY,
+        ) {
             continue;
         }
         let albedo = classify_material(p, n).albedo();
@@ -519,7 +833,13 @@ mod tests {
 
     #[test]
     fn material_classifier_separates_steep_rock() {
-        assert_eq!(classify_material(DVec3::new(0.0, 0.0, 2500.0), DVec3::Z), Material::Snow);
-        assert_eq!(classify_material(DVec3::new(0.0, 0.0, 2500.0), DVec3::X.normalize()), Material::Rock);
+        assert_eq!(
+            classify_material(DVec3::new(0.0, 0.0, 2500.0), DVec3::Z),
+            Material::Snow
+        );
+        assert_eq!(
+            classify_material(DVec3::new(0.0, 0.0, 2500.0), DVec3::X.normalize()),
+            Material::Rock
+        );
     }
 }

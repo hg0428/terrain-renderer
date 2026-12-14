@@ -617,15 +617,18 @@ dependencies = [
  "env_logger",
  "glam",
  "gpu",
+ "half",
  "host",
  "image",
  "lighting",
+ "material",
  "post",
  "render-core",
  "serde",
  "serde_json",
  "sky",
  "terrain",
+ "trace",
  "winit",
 ]
 
@@ -1197,6 +1200,7 @@ name = "lighting"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "cull",
  "glam",
  "half",
  "log",
@@ -1298,8 +1302,10 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "image",
  "log",
  "render-core",
+ "serde",
 ]
 
 [[package]]
@@ -2395,6 +2401,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "snow"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "glam",
+ "host",
+ "libc",
+ "lod",
+ "serde",
+ "serde_json",
+ "terrain",
+]
+
+[[package]]
+name = "snow-grains"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "image",
+ "material",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "snow-validation"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "heightfield-tracing",
+ "image",
+ "material",
+ "serde",
+ "serde_json",
+ "shaders",
+ "snow",
+ "terrain",
+]
+
+[[package]]
 name = "spirv"
 version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2460,10 +2506,25 @@ dependencies = [
  "lighting",
  "lod",
  "log",
+ "material",
  "post",
  "render-core",
  "serde",
  "serde_json",
+ "trace",
+]
+
+[[package]]
+name = "terrain-refinement"
+version = "0.0.0"
+dependencies = [
+ "bytemuck",
+ "crc32fast",
+ "image",
+ "material",
+ "render-core",
+ "serde_json",
+ "terrain",
 ]
 
 [[package]]
@@ -2600,6 +2661,15 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "trace"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "lighting",
+ "render-core",
+]
 
 [[package]]
 name = "tracing"
