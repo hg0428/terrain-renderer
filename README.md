@@ -1,39 +1,40 @@
-# Renderer
+# Terrain Renderer
 
-A real-time rendering engine for planet-scale worlds, built as a library that games embed. The goal is images that are hard to tell from photographs, at a playable frame rate.
+An experimental Rust and wgpu renderer for planet-scale terrain. Explorer is the interactive viewer and offscreen capture tool. It streams terrain from a cube-sphere tile cache and uses camera-relative rendering for views from orbit to ground level.
 
-**Status: early prototype, not usable for a game yet.** What is on screen, what is being replaced and what hasn't been started are in [docs/plan.md §1](docs/plan.md#1-where-we-are). That file is the plan and the only status register.
+**Unfinished and discontinued.** This repository preserves the last research snapshot.
 
-## Start here
+![Snow-covered limestone ridgeline rendered in Explorer](docs/images/limestone-ridge.png)
 
-- [docs/philosophy.md](docs/philosophy.md): how we work. The picture and the frame time are the evidence.
-- [docs/plan.md](docs/plan.md): the slices, when each core part is built, and every known problem with where it is handled.
-- [docs/foundations.md](docs/foundations.md): the design of the core, and the measurements it rests on.
-- [CLAUDE.md](CLAUDE.md): the working rules every session follows.
-- [docs/architecture.md](docs/architecture.md): how the code is laid out and how a frame runs today.
-- [docs/plans/snow-panorama.md](docs/plans/snow-panorama.md): the current slice.
+*Explorer's limestone ridge and ledge scenes, rendered on Apple M3 Max (Metal) with a 128 MiB terrain mesh budget. Both use authored relief over TINITALY 1.1 elevation data by S. Tarquini, I. Isola, M. Favalli, and A. Battistini, published by INGV under CC BY 4.0.* [Ledge close-up](docs/images/limestone-ledge.png) · [Scene recipe](apps/explorer/README.md#limestone-ledge-and-ridge) · [Survey and attribution](https://doi.org/10.13127/tinitaly/1.1) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
 
-## Run it
+## Quickstart
 
-- [apps/explorer](apps/explorer/README.md): fly a planet, or view materials, in a window or as repeatable offscreen captures.
-- [crates/terrain](crates/terrain/README.md): cook elevation data into streamed tiles.
-- `./check.sh`: builds, runs the tests, and checks the crate layering.
+From the repository root, with a recent Rust toolchain and a compatible GPU, render the built-in material scene:
 
-Only Metal on an Apple M3 Max is tested. Vulkan and D3D12 are untested.
+```sh
+cargo run --locked -p explorer --bin explorer -- \
+  --shot target/explorer-captures/material-sandbox.png --width 1280 --height 720
+```
 
-## Other documents
+Explorer saves a PNG and a `.capture.json` file with camera, lighting, platform, and frame diagnostics. Run the same binary with no arguments for the interactive viewer. The default scene uses built-in geometry and materials. [Example capture](docs/images/material-sandbox.png) · [Explorer controls and capture recipes](apps/explorer/README.md)
 
-- Each crate's README says how that crate works now and what it lacks.
-- [docs/decisions/](docs/decisions/README.md): the few choices that are costly to reverse.
-- [docs/design/](docs/design/): one-page sketches of things not built yet.
-- [docs/build-vs-framework.md](docs/build-vs-framework.md): why this is not built on an existing engine.
-- [research/](research/) and [docs/research/](docs/research/): reference notes. They are not commitments.
-- `reference-images/`: photographs that show what real looks like. Slices build scenes of the same kind and are judged beside them; they are not copied (local only, not in Git).
+## What the prototype covers
 
-## Relationship to the simulation engine
+- **Terrain.** The cooker builds streamed elevation tiles. Explorer selects terrain detail by screen-space error and can render cooked surfaces with procedural limestone and layered snow. Detail changes can pop during flight. The alpine recipes call for separately prepared terrain and snow data. [Terrain assets](crates/terrain/README.md)
+- **Light and materials.** The real-time path includes atmospheric scattering, virtual shadow maps, local lights, and procedural materials. The reference path tracer shares material and lighting code and requires hardware ray queries. [Lighting](crates/lighting/README.md) · [Reference tracer](crates/trace/README.md)
+- **Platform and scope.** Development measurements were made on Apple M3 Max with Metal. Vulkan and D3D12 remain unverified. The architecture and plans record the intended game integration and the gaps left in the prototype. [Architecture](docs/architecture.md) · [Development status](docs/plan.md) · [Research experiments](research/README.md)
 
-The simulation engine lives in the parent project and stays render-free. The renderer has its own Cargo workspace and does not depend on `planet-core`; a separate adapter crate will connect them.
+## Verification
 
-## Platforms
+The material scene in the quickstart reproduced its PNG on macOS 27.2.1 with Rust 1.98, Apple M3 Max, and Metal. The workspace built and the crate-layering check passed. The broader checks found failures in relief filtering, snow detail, and the grazing-angle rectangular-light comparison against the path tracer.
 
-The renderer runs on wgpu and maintains no GPU backends of its own ([decision 0001](docs/decisions/0001-wgpu-only.md)). It accepts host-supplied wgpu handles. Console ports are the porter's work.
+## Companion simulation
+
+[Terrain Generation](https://github.com/hg0428/terrain-generation) produces planetary elevation and geology. The renderer builds as its own Cargo workspace. Its [terrain cooker](crates/terrain/README.md) turns the simulator's 16-bit elevation PNG and accompanying JSON sidecar into tiles for Explorer. This handoff was exercised with the simulator's Earth-like showcase, where the orbital preview showed visible banding.
+
+## Development credits
+
+The renderer work was done by **Fable 5.2** and **Astra 6.3**, with assistance from **Opus 5.5**, **Gemini 4 Neon**, **Grok 4.7**, **Kimi K3**, **Sonnet 5.5**, and **GPT 6.2 Sol**.
+
+Third-party code and its notices are listed in [THIRD_PARTY.md](THIRD_PARTY.md).

@@ -507,6 +507,10 @@ Step 10 depends only on the download, so it can run beside steps 3 to 9.
 
 ## Capture log
 
+### Repository snapshot captures
+
+The [ridge](../images/limestone-ridge.png) and [ledge](../images/limestone-ledge.png) use the local eight-quad cook in the [limestone recipe](../../apps/explorer/README.md#limestone-ledge-and-ridge), with `--mesh-mib 128` and a fixed still. The ridge was captured at 1600×900 and the ledge at 1280×720 on the M3 Max (Metal). Both settled with complete terrain coverage. The final projected terrain error was 2.58 px at the ridge and 2.10 px at the ledge, with refinement limited by the mesh budget. These stills were produced during concurrent build and test work.
+
 | Date | Step | Capture | CPU p50 / p99 ms | GPU p50 / p99 ms | What gives it away, beside the photograph |
 |---|---|---|---|---|---|
 | 2026-12-11 | 1 (partial) | `target/check/snow-panorama.png`, from `./check.sh` | 6.7 / 20.0 | 8.8 / 81.8 | The viewpoint is wrong: a valley floor looking up at one ridge, where the photograph looks across and down from a summit. No snow or rock: a green and tan colour ramp. No distant ranges, no valley haze, no visible ridge shadows. Smooth low-detail terrain. A dark wedge in the bottom-left corner is unexplained. |
