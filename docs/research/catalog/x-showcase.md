@@ -231,6 +231,69 @@ Read 2026-12-10. Each entry gives the post with its like count, what it shows, h
 - **wgpu:** two compute or fragment passes at fixed internal resolutions (or a resolution tied to the output size). BC4 3D textures need `TEXTURE_COMPRESSION_BC` (not on every backend; verify).
 - **Verdict:** **Adopt** the split-resolution pass as a budget lever when we build the cloud renderer. Read the deck first; the rest of Nubis³ (voxel modelling, SDF ray-march) is separate reading for the cloud work.
 
+### 54. Cloud Lab: a seeded WebGL 2 cloud renderer with a baked light cache (OdinLovis, 229 likes, 197 bookmarks)
+- **Post:** https://x.com/OdinLovis/status/2131825651758125216 (Dec 12, 1:56 PM ET; 22.5k impressions). The post quotes its prompt: "GPT-6.3-Astra, turn research papers on how clouds scatter light into a WebGL library you can fly through." Like Afterlight (#51), an agent wrote it. Unlike Afterlight, the full source is public. Hudson sent us the repo.
+- **Code (we read the source, not only the README):** [lovisdotio/cloud-lab](https://github.com/lovisdotio/cloud-lab) at commit `f248776` (Dec 12; repo created the same day). About 1,200 lines of engine JavaScript and GLSL ES 3.00, with no dependencies or build step. [Live demo](https://cloud-lab-lovis.vercel.app/). `node --test` passes (8 tests) on our box.
+- **Licence:** **none.** There's no LICENSE file, GitHub reports no licence, and `package.json` says `"private": true`. Default copyright applies: read it and learn from it, but don't copy code.
+- **How it works** (file:line references at `f248776`):
+  - **Platform:** WebGL 2 fragment shaders only, drawn as fullscreen triangles (`engine/index.mjs:6-9`). 3D volumes are baked by rendering 4 Z-slices per draw with multiple render targets (`index.mjs:150-166`). Units are kilometres, Y up (`engine/library.mjs:1`).
+  - **Shape, built at three levels:**
+    1. **CPU scaffold.** Each family's seeded recipe splats dozens to a few hundred ellipsoid "puffs", joined by a smooth-max union, into a 112×80×112 R8 distance field (`engine/forms.mjs:13-46`; recipes `49-183`). There are 8 families: cumulus, cumulonimbus, cirrus, lenticular, mammatus, stratocumulus, supercell and sea of clouds. The PRNG is Mulberry32-style (`forms.mjs:3-11`), and a test checks that each seed hashes to the same bytes (`tests/engine.test.mjs:37-38`).
+    2. **GPU bake.** `structure()` domain-warps the scaffold with 4 octaves from a tileable noise volume and adds terms for each family: cirrus fibres, supercell shelves, cumulus "entrained air" clefts and a flat condensation base. It writes a 160×112×160 RG8 volume of distance and density, with mips (`engine/volume.glsl:26-86`, `engine/bake.glsl:8-15`, `index.mjs:138`). It's rebaked only when the cloud, seed or erosion changes (`index.mjs:189-199`).
+    3. **Camera pass.** Near the surface only (`d<.39`), `boundary()` adds 2–3 more noise octaves that scroll with time (`engine/trace.glsl:60-74`, `152`). Density is `smoothstep(-.018,.181,d)` of the eroded distance (`volume.glsl:21`).
+  - **Noise:** one 96³ RGBA8 tile, baked offline by `engine/noise.mjs` from a fixed LCG seed. R is 4-octave value noise at 4, 8, 16 and 32 cells; G, B and A are Worley noise at 5, 11 and 23 cells (`noise.mjs:28-35`).
+  - **No weather or coverage map:** each formation lives in its own box, 11.6 to 24 km wide (`library.mjs:3-10`). The deck families (stratocumulus, sea) use mirrored-repeat wrapping over a 140 km box (`index.mjs:193`, `trace.glsl:118`).
+  - **Motion:** there's no fluid sim. `advect()` warps the lookup coordinates with shear, lift, swirl and noise eddies, tapering to zero at the box walls. Density and the light cache move together (`trace.glsl:36-59`).
+  - **Light cache (the core idea):** a 96×72×96 RGBA8 volume with mips, rebaked only when the sun or the density changes (`index.mjs:200-204`). Each texel stores four channels (`bake.glsl:17-45`):
+    - **R:** sun optical depth, stored as `1/(1+0.24τ)`. It comes from a **15-step march whose steps grow ×1.304** and whose mip level rises with distance, which acts as a cheap cone (`bake.glsl:23-31`).
+    - **G:** sky visibility, from 4 mip samples up a widening cone (`33-36`).
+    - **B:** "illuminated mass": density times two exponentials of τ (`38`). Its mips act as irradiance from lit neighbours (`trace.glsl:100-102`).
+    - **A:** lower and side visibility, so cloud undersides keep their shape under a thick deck (`41-43`).
+  - **Shading per sample** (`trace.glsl:80-113`): optical depth is three short live density taps toward the sun (the first at full erosion detail) plus the cache value. Then:
+    - **Single scattering:** Beer–Lambert, `phase·exp(-τ)` (`96`). **There's no Beer–Powder term.**
+    - **Phase:** a mix of three Henyey–Greenstein lobes, `0.22 + 0.335·HG(0.64) + 0.043·HG(0.89) + 0.13·HG(−0.28)` (`131`).
+    - **Multiple scattering:** Wrenninge-style octaves. Three terms, `exp(-0.32τ)`, `exp(-0.094τ)` and `exp(-0.034τ)`, with weights that flatten with angle (`97`), plus the neighbour-irradiance mips, sky fill and bounce fill.
+    - **"Shoulder":** a hand-tuned term that dims deep, back-lit pockets (`109-111`).
+  - **March:** the base step is 23, 45 or 62 m for quality 2, 1 or 0, growing with distance, up to 1,024 steps, with an early exit at T<0.004 (`trace.glsl:135-141`). **It skips no empty space, on purpose.** After erosion and advection the field "is not a safe distance. Skipping ahead can cross a thin wisp and shift every subsequent sample" (`146-151`; README line 54). Clear air costs one texture read per step.
+  - **Extras:**
+    - Shadowed air shafts, integrated along the view ray against the light cache with 13, 16 or 28 samples (`180-199`), plus a screen-space radial shaft pass that uses transmittance stored in alpha (`index.mjs:34-49`).
+    - A near-camera fade that keeps flight inside a cloud readable (`trace.glsl:159-165`).
+    - An analytic gradient sky with no atmosphere model and no ground (`11-34`).
+    - A built-in tone curve (`317-321`), bloom and grain.
+  - **Resolution and temporal:** it renders at full canvas resolution with **no upsampling and no reprojection.**
+    - Frames accumulate only while nothing changes. Each frame blends in at `min(0.88, n/(n+1))` into an RGBA8 history, and any camera or parameter change resets it (`index.mjs:213-225`).
+    - Sub-pixel offsets follow the R2 sequence. The per-pixel step jitter is interleaved gradient noise plus a golden-ratio offset each frame (`index.mjs:222-223`, `trace.glsl:329`).
+    - While the camera moves, the example uses quality 0 with no accumulation and a 3×3 range-weighted blur (`examples/index.html:32`, `index.mjs:18-31, 246`).
+    - `still(…, N)` resets the history and averages N jittered passes (`index.mjs:251-254`).
+  - **Diagnostics:** debug passes show the scaffold field, a density cut-away, sun visibility, direct light only, the seed ellipsoids and the voxels. There's also a 256-sample GPU readback probe (`engine/README.md:82-88`).
+  - **Stability test:** a WebGL test renders 10 frames of a moving back-lit wisp at 1920×1080. It fails if a 16×13 px patch's mean luminance falls outside 115 to 190, or jumps by more than 12 (out of 255) between frames (`tests/stability.mjs:1-27`).
+- **Performance:** **the repo, README and post give no numbers.** Our reading is that it's expensive: full resolution, small steps and no skipping. Treat it as a quality reference, not a budget reference.
+- **Planet:** **flat only.** Each formation is a local box, with Y up, no curvature, no atmosphere LUTs and no ground.
+- **Determinism:** good for a browser demo.
+  - The shape is bit-exact per seed on the CPU, and the noise tile can be regenerated from a fixed seed.
+  - The jitter depends only on the pixel and the frame index, so `still()` repeats on one machine. The README admits "small pixel differences possible across GPU drivers" (`engine/README.md:94`).
+  - Watch-outs: interactive `draw()` output depends on how many frames have built up since the last reset, and the 8-bit history quantises the average.
+- **Quality:** the preview cumulus (`preview.jpg`) looks close to an offline render. Its eroded edges are crisp, the silver lining is warm, and the interior stays soft rather than turning grey. The light cache plus octave multiple scattering gives the "airy" look that #11 says is 90% of the job. Much of it is hand-tuned constants for each family and light, so it's art-directed rather than physically derived.
+- **For us:**
+  - **Port:** nothing verbatim, because there's no licence. We could ask the author for MIT (see accounts.md, Round 6).
+  - **Rebuild in WGSL:**
+    1. **Light-cache volume:** a compute bake of sun transmittance (growing steps with a mip cone), sky visibility, lower visibility and illuminated mass. Rebuild it only when the sun or the shape changes, and sample its mips for neighbour irradiance. On a planet, keep one per hero formation or per cloud-shell brick. The sun moves slowly, so rebakes can be spread over several frames.
+    2. **Three-octave multiple scattering and a multi-lobe HG phase:** a drop-in for the cloud rules (must-integrate #9).
+    3. **Hero formations from seeded ellipsoid recipes,** eroded with tileable value and Worley noise. These suit close-up "named" clouds placed by a coverage map in the spherical shell. The shell itself still needs a Nubis-style weather map.
+    4. **The "density isn't a distance" rule:** skip empty space only with a conservative bound built before erosion (scaffold distance minus the largest erosion and advection displacement). Otherwise use fixed steps.
+    5. **A wisp stability test** in the headless suite.
+    6. **Debug views:** a density cut, sun visibility and direct light only.
+  - **Compared with Nubis³ (#45):** they complement each other.
+    - Nubis³ supplies the budget: split resolution (480×270 near, 960×540 far; 4 ms → 2.1 ms), an SDF for skipping and compressed voxel density.
+    - Cloud Lab supplies the look: the lighting cache, the phase and scattering terms and the shape recipes. It runs at full resolution with no budget.
+    - Combined plan: Cloud Lab-style lighting inside a Nubis-style split-resolution march, with Cloud Lab's warning about skipping handled by a conservative SDF.
+- **wgpu:**
+  - 3D textures with mips. Compute bakes write `rgba8unorm` storage. R8 and RG8 storage need adapter-specific format features in wgpu, so pack the channels or render into slices.
+  - At 96×72×96 (about 0.66 M texels × 15 steps), a light-cache rebake is small.
+  - For the spherical shell, replace the box intersection with a shell intersection and map cache bricks onto the shell.
+- **Headless/RL caveat:** use `still`-style accumulation with a fixed N seeded from the frame index, keep the history in float, and drive advection time from the simulation clock. Keying rebakes by their inputs, as `index.mjs:189-204` does, keeps results independent of frame history.
+- **Verdict:** **Reference (ideas only; no licence).** **Adopt** the light-cache volume, octave multiple scattering, multi-lobe phase and the wisp stability test for the cloud work. **Ask** the author for a licence if we want to port shader code.
+
 ---
 
 ## Lighting and GI
