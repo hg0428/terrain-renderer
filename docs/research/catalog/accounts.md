@@ -187,3 +187,39 @@ Found by tracing posts that the dedicated account's For You feed surfaced. Follo
 - **@starburstw_, @gensfx:** Roblox cloud demo posts with no technique, repo or write-up (x-showcase, Round 5 skips). @gensfx's profile says sound designer, with 175 followers.
 - **@janekm:** DemoBench, a coding benchmark for 4 KiB demos on a fictional machine. Not a rendering technique.
 - **@VFX_Therapy:** reposts VFX clips with one-line captions. No technique.
+
+## Round 6 accounts (added 2026-12-12, from a repo Hudson sent)
+
+### Sky and clouds
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@OdinLovis](https://x.com/OdinLovis) | Lovis Odin, GitHub [lovisdotio](https://github.com/lovisdotio) (11.9k followers on 2026-12-12; profile: "AI / Technical Artist / ComfyUI expert", ML creative engineer, San Francisco; a third-party page names his employer as fal). He posts agent-built graphics demos with the prompt and source. **Cloud Lab** is a high-quality WebGL 2 volumetric cloud renderer with **no licence**, so it's ideas only. Ask him for MIT if we want to port shader code. Mostly ComfyUI and generative-AI posts otherwise. | [Cloud Lab post](https://x.com/OdinLovis/status/2131825651758125216) (229 likes, 197 bookmarks) · [repo](https://github.com/lovisdotio/cloud-lab) · [demo](https://cloud-lab-lovis.vercel.app/). See x-showcase #54. |
+
+## Round 7 accounts (added 2026-12-12, from @RealismRenderer's timeline, For You and search)
+
+Follower counts are from X's profile fields on 2026-12-12. Existing rows: @SamGCoder (Smart Clouds and Smart World, #55 and #57; TreeGen 2.6, #61), @OdinLovis (Living Trees, #60), @benhouston3d (BVH and GI trio, #64), @vidar_0208 (Voronoi tiling, #58), @miketuritzin (virtual shadow maps, #63), @andkalysh (approximate Mie, #56), @WrongNebula (Jolteon, #66), @GPUOpen (TetCage, #65) and @MochieShaders (caustics) already have rows above or are already followed; this round adds notes only.
+
+### New authors worth following
+
+| Handle | Focus | Best links |
+|---|---|---|
+| [@toncijukic](https://x.com/toncijukic) | Handle only for the name (profile: rendering, optimisation, architecture; Kapi Engine; engineering director at Fury Studios, previously CD Projekt Red; 2.2k followers, about 36k posts). Builds a custom engine and applies new research quickly. | [TetCage in Kapi Engine](https://x.com/toncijukic/status/2131339561418780721) (claims half the path-tracing time with PTLAS + CLAS + TetCage) |
+| [@maxliani](https://x.com/maxliani) | Max Liani (profile: raytracing director at NVIDIA; previously RenderMan tech lead at Pixar). Posts microfacet and ray-tracing experiments. | [Glancing-angle microfacet thread](https://x.com/maxliani/status/2053277761587028027) (the idea behind @themikepan's roughness-at-grazing note) |
+| [@yiningkarlli](https://x.com/yiningkarlli) | Yining Karl Li (profile: rendering engineer on Disney's Hyperion; 7.8k followers). Offline rendering; useful as a reference for physical correctness. | The thread [quoted by Liani](https://x.com/yiningkarlli/status/2053231643662647613); we didn't read it |
+| [@lyzzz97](https://x.com/lyzzz97) | Gaussian Splat Lite (profile: 3D web and WebGIS tools with Three.js, CesiumJS, 3D Tiles and gaussian splatting; 223 followers). Streaming splat scenes and a coming shader-modifier API. | [Bubble portals demo](https://x.com/lyzzz97/status/2129759578246238487) · [3DGS water simulation](https://x.com/lyzzz97/status/2131384983483023707) · [repo](https://github.com/WilliamLiu-1997/Gaussian-Splat-Lite) (Apache-2.0; its 2.0 modifiers are not in the public repo yet) |
+| [@kimmokaunela](https://x.com/kimmokaunela) | Kimmo Kaunela (profile: environment and tech artist, procedural tools and biomes for UE5; 6.4k followers). Commercial biome assets (closed). Useful for what a finished vegetation system exposes. | [Nordic Forest Biome overview](https://x.com/kimmokaunela/status/2129946533613228128) (PCG, Nanite foliage) |
+| [@unrealpaulo](https://x.com/unrealpaulo) | Game developer, formerly at Epic (profile; 1.8k followers), posts in Portuguese and English. Ports new techniques into Godot. | [CORTAO in Godot](https://x.com/unrealpaulo/status/2131726149445456053) |
+| [@CgMort](https://x.com/CgMort) | Creator of X-Ray Engine and Easy Terrain (profile; 1.5k followers). Closed, sold on Gumroad. | [X-Ray 4 ocean preview](https://x.com/CgMort/status/2130776892936491185) (no mechanism given) |
+
+### Also noted, not in the main list
+
+- **Daniel Isheden (GitHub [theagentd](https://github.com/theagentd))**: author of the CORTAO reference code (#62) and [Carbon Engine variant](https://github.com/carbonengine/CORTAO). No X account was found under that handle.
+- **[graphics-programming.org](https://graphics-programming.org/blog/virtual-shadow-maps) (the Graphics Programming Discord blog)**: source of the virtual shadow map article (#63) with Timberdoodle, Frogfood and StratusGFX implementations. Worth reading its blog index, not an X account.
+- [@RobloxCreators](https://x.com/RobloxCreators) (693k followers): announcement channel only; follow if you want terrain news (#59).
+- [@xikhar](https://x.com/xikhar) (26k followers; profile: creative engineer at fal): posts agent-built browser demos such as a sketch-to-terrain tool; nothing traceable yet (round 7 skips).
+
+### Checked and skipped
+
+- **@0xDeliriumm** (11k followers): hype post about an AI-built "solarpunk city" with no repo or write-up.
+- **@egeozin, @softpoo, @TokenGremlin, @prasenx, @gofelixpy:** AI-agent game demos or prompt packs with no mechanism we can trace (details in x-showcase, Round 7 skips).
