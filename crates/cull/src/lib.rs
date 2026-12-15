@@ -2,8 +2,7 @@
 //!
 //! A drawing feature keeps its own items: one [`CullItem`] per instance, patch or cluster, a
 //! bounding sphere at a fixed-point position in a frame (decision 0004). Each frame it gives a
-//! [`Culler`] the cull views it draws into (its camera views and, for shadow casters, the
-//! shadow views), the [`FrameEntry`] table that brings each frame to each view's render space,
+//! [`Culler`] the cull views it draws into (its camera views), the [`FrameEntry`] table that brings each frame to each view's render space,
 //! and its [`Batch`]es (one indexed draw each). The culler tests every (item, cull view) pair
 //! on the GPU and fills, per output row, one `DrawIndexedIndirect` per batch and a visible list
 //! of payloads; the feature draws each row with one `multi_draw_indexed_indirect` (or one
@@ -65,7 +64,7 @@ pub use culler::{
 };
 pub use gpu::{
     Batch, CullItem, CullView, FRAME_PREVIOUS_EQUALS_CURRENT, FrameEntry, ITEM_CASTS_SHADOWS,
-    VIEW_SHADOW, frustum_planes,
+    frustum_planes,
 };
 pub use hiz::{HIZ_KEY, HiZ, HiZBuild, HiZDepth, HiZPyramid, mip_chain_len};
 

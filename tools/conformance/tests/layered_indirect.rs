@@ -8,7 +8,7 @@
 //! WGSL that unpacks them is generated from the same list, so the two cannot drift apart.
 
 use conformance::*;
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use shaders::compose::{Library, Link, link};
 use shaders::pbr::layered::{IndirectLobe, IndirectQuery, layered_indirect};
 use shaders::surface::{EnvLayer, SurfaceSample, env, profile};
@@ -86,6 +86,14 @@ fn install_targeted_cases(cases: &mut [Case]) -> std::ops::Range<usize> {
     filtered_volume.s.env0.volume_normal = Vec3::Z;
     filtered_volume.s.env0.grain_forward = -0.24;
     cases[k] = filtered_volume;
+    k += 1;
+
+    // A resolved crystal face must agree on both sides, including the indirect lobe it shifts.
+    let mut crystal = targeted_case(1.0, 0.55, 0.08);
+    let face = Vec3::new(0.2, 0.05, 1.0).normalize();
+    crystal.s.env0.normal = face;
+    crystal.s.env0.interface_facets[0] = (face * 0.22).extend(0.09);
+    cases[k] = crystal;
     k += 1;
 
     // Contract violations are poisoned identically on both implementations, not silently ignored.
@@ -240,6 +248,7 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
     let s = &c.s;
     let f = |x: f32| vec![x];
     let v3 = |v: Vec3| vec![v.x, v.y, v.z];
+    let v4 = |v: Vec4| vec![v.x, v.y, v.z, v.w];
     vec![
         ("v", 'f', v3(c.v)),
         ("s.geom.normal", 'f', v3(s.geom.normal)),
@@ -302,6 +311,11 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.env0.scattering", 'f', f(s.env0.scattering)),
         ("s.env0.forward", 'f', f(s.env0.forward)),
         ("s.env0.grain_forward", 'f', f(s.env0.grain_forward)),
+        ("s.env0.interface_facets[0]", 'f', v4(s.env0.interface_facets[0])),
+        ("s.env0.interface_facets[1]", 'f', v4(s.env0.interface_facets[1])),
+        ("s.env0.interface_facets[2]", 'f', v4(s.env0.interface_facets[2])),
+        ("s.env0.interface_facets[3]", 'f', v4(s.env0.interface_facets[3])),
+        ("s.env0.grain_coverage", 'f', v4(s.env0.grain_coverage)),
         ("s.env1.kind", 'u', f(s.env1.kind as f32)),
         ("s.env1.coverage", 'f', f(s.env1.coverage)),
         ("s.env1.color", 'f', v3(s.env1.color)),
@@ -313,6 +327,11 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.env1.scattering", 'f', f(s.env1.scattering)),
         ("s.env1.forward", 'f', f(s.env1.forward)),
         ("s.env1.grain_forward", 'f', f(s.env1.grain_forward)),
+        ("s.env1.interface_facets[0]", 'f', v4(s.env1.interface_facets[0])),
+        ("s.env1.interface_facets[1]", 'f', v4(s.env1.interface_facets[1])),
+        ("s.env1.interface_facets[2]", 'f', v4(s.env1.interface_facets[2])),
+        ("s.env1.interface_facets[3]", 'f', v4(s.env1.interface_facets[3])),
+        ("s.env1.grain_coverage", 'f', v4(s.env1.grain_coverage)),
         ("s.profile", 'u', f(s.profile as f32)),
     ]
 }
@@ -354,6 +373,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         let rhs = match (conv, vals.len()) {
             ('f', 1) => reads[0].clone(),
             ('f', 3) => format!("vec3f({})", reads.join(", ")),
+            ('f', 4) => format!("vec4f({})", reads.join(", ")),
             ('u', 1) => format!("u32({})", reads[0]),
             ('b', 1) => format!("({} > 0.5)", reads[0]),
             _ => unreachable!(),

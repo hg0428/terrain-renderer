@@ -36,12 +36,10 @@ struct CullView {
     previous_clip_from_render: mat4x4f, // raw last-frame matrix, used with FrameEntry.previous
     planes: array<vec4f, 6>, // xyz unit normal (inside positive), w offset; zero normal = skip
     view: u32,             // the camera view whose render space this is (frame table row)
-    flags: u32,            // VIEW_SHADOW
+    _pad0: u32,
     hiz: i32,              // occlusion participant index, or −1
     _pad: u32,
 }
-
-const VIEW_SHADOW: u32 = 1u;
 
 // A batch's draw, and where its lists start.
 struct Batch {
@@ -121,12 +119,7 @@ fn sphere_visible(v: CullView, c: vec3f, r: f32) -> bool {
     return true;
 }
 
-fn participant(v: CullView) -> bool {
-    return v.hiz >= 0 && (v.flags & VIEW_SHADOW) == 0u;
-}
-
 fn item_may_be_visible(item: CullItem, v: CullView, f: FrameEntry) -> bool {
-    if (v.flags & VIEW_SHADOW) != 0u && (item.flags & ITEM_CASTS_SHADOWS) == 0u { return false; }
     return f.valid != 0u;
 }
 
@@ -147,8 +140,7 @@ fn write_slot(row: u32, item: CullItem, passes: bool) {
     visible[at] = select(NONE, item.payload, passes);
 }
 
-// Whether item i survives cull view vi without occlusion (the complete single-phase test, and
-// the test used for shadow views in two-phase operation).
+// Whether item i survives cull view vi without occlusion (the complete single-phase test).
 fn test_item(i: u32, vi: u32) -> bool {
     let item = items[i];
     let v = views[vi];
@@ -342,45 +334,31 @@ fn dispatch_view(fallback_y: u32) -> u32 {
     return select(fallback_y, params.one_view, (params.flags & FLAG_ONE_VIEW) != 0u);
 }
 
-// The broad dispatch (FLAG_ONE_VIEW clear) covers only non-participant views; participant
-// views are dispatched one at a time with their own pyramid bound. Without this gate they would
-// be culled twice in one pass, racing the visibility bits and output atomics.
-fn participant_dispatch() -> bool {
-    return (params.flags & FLAG_ONE_VIEW) != 0u;
-}
-
-// Phase 1, realtime. Shadow views (and any camera view not participating in occlusion) receive
-// a full frustum cull. Participant camera views test only items whose old bit is set. Passers
-// write phase-1 output and bit 1; failures write bit 0 and may be retested in phase 2.
+// Phase 1, realtime. Every view of an occlusion frame participates and is dispatched alone
+// (FLAG_ONE_VIEW) with its own pyramid bound. Only items whose old bit is set are tested.
+// Passers write phase-1 output and bit 1; failures write bit 0 and may be retested in phase 2.
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase1(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     let vi = dispatch_view(id.y);
     if i >= params.item_count || vi >= params.view_count { return; }
     let v = views[vi];
-    if participant(v) != participant_dispatch() { return; }
-    if participant(v) {
-        if read_old_bit(i, v.hiz) == 0u { return; }
-        let passes = test_item_occlusion(i, vi, true);
-        write_bit(i, v.hiz, passes);
-        if passes { write_payload(vi, items[i]); }
-    } else if test_item(i, vi) {
-        write_payload(vi, items[i]);
-    }
+    if read_old_bit(i, v.hiz) == 0u { return; }
+    let passes = test_item_occlusion(i, vi, true);
+    write_bit(i, v.hiz, passes);
+    if passes { write_payload(vi, items[i]); }
 }
 
-// Phase 2, realtime. Every participant item still at bit 0 is tested against the fresh pyramid:
-// both previously invisible items and phase-1 rejections (the second write is ordered by the
-// pass boundary). Passers write the appended phase-2 rows. Non-participant views finished in
-// phase 1 and have no phase-2 output.
+// Phase 2, realtime. Every item still at bit 0 is tested against the fresh pyramid: both
+// previously invisible items and phase-1 rejections (the second write is ordered by the pass
+// boundary). Passers write the appended phase-2 rows.
 @compute @workgroup_size(64, 1, 1)
 fn cull_phase2(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
     let vi = dispatch_view(id.y);
     if i >= params.item_count || vi >= params.view_count { return; }
     let v = views[vi];
-    if participant(v) != participant_dispatch() { return; }
-    if !participant(v) || read_bit_raw(i, v.hiz) != 0u { return; }
+    if read_bit_raw(i, v.hiz) != 0u { return; }
     let passes = test_item_occlusion(i, vi, false);
     write_bit(i, v.hiz, passes);
     if passes { write_payload(params.view_count + u32(v.hiz), items[i]); }

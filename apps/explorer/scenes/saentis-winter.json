@@ -9,12 +9,10 @@
   "valley_fog": {
     "density": 0.00022,
     "top_altitude_m": 1360.0,
-    "falloff_m": 110.0,
-    "min_distance_m": 4500.0
+    "falloff_m": 110.0
   },
   "patch_budget": 3584,
   "mesh_mib": 80,
-  "shadow_distance_m": 45000.0,
   "latitude": 47.2485,
   "longitude": 9.3422,
   "altitude_m": 2532.0,

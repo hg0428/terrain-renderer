@@ -4,7 +4,7 @@
 //! toward the viewer (by reciprocity of the integrand's meaning: energy out per energy in, for
 //! light from everywhere): 1 for a white, lossless stack, never more.
 
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use shaders::pbr::layered::{
     IndirectQuery, LayeredResponse, layered_emission, layered_indirect, layered_oren_nayar,
     layered_reflection, layered_snow_rt, layered_snow_rt_scattering,
@@ -97,28 +97,18 @@ fn energy_preserving_oren_nayar_needs_the_signed_l_dot_v() {
 }
 
 #[test]
-fn known_gap_an_interface_of_index_one_still_takes_grazing_energy() {
-    // specular_weight 0 makes the interface index 1: nothing reflects, so the base should get
-    // everything. MaterialX's throughput uses the GGX albedo fit with F90 = 1 whatever the
-    // index, so the diffuse still loses its grazing share. Pinned at the measurement until the
-    // dielectric albedo is tabulated by index (THIRD_PARTY.md, plan).
+fn an_interface_of_index_one_takes_no_grazing_energy() {
+    // Guards the F90 = 1 assumption of the MaterialX throughput: at specular_weight 0 nothing
+    // reflects, so a white diffuse base must return everything (it returned 0.75 at n.v 0.2).
     let mut s = sample();
     s.base.color = Vec3::ONE;
     s.base.specular_weight = 0.0;
     s.base.specular_roughness = 0.25;
     let (d, sp) = albedo(&s, view(0.2));
     assert!(sp.max_element() < 1e-9, "nothing reflects at index 1: {sp}");
-    eprintln!(
-        "specular_weight 0, n.v 0.2: diffuse albedo {:.4} (should be 1)",
-        d.x
-    );
-    assert!(d.x > 0.70 && d.x < 0.80, "{}", d.x);
+    assert!((d.x - 1.0).abs() < 0.01, "grazing diffuse albedo {}", d.x);
     let (d, _) = albedo(&s, view(0.9));
-    assert!(
-        d.x > 0.97,
-        "near normal incidence the loss is small: {}",
-        d.x
-    );
+    assert!((d.x - 1.0).abs() < 0.01, "{}", d.x);
 }
 
 #[test]
@@ -492,6 +482,177 @@ fn snow_volume_normal_keeps_the_ice_highlight() {
     assert!((interface.diffuse - volume.diffuse).length() > 1e-3);
 }
 
+// A Lambert lobe about a tilted volume or grain normal is only partly inside the interface
+// hemisphere. The indirect weight has to follow that clip, or a wide sky keeps energy the
+// direct response never returns. An aligned volume stays on the inherited path.
+#[test]
+fn tilted_volume_and_grains_keep_the_wide_sky_average() {
+    fn deep_snow() -> SurfaceSample {
+        let mut s = sample();
+        s.base.color = Vec3::ZERO;
+        s.base.specular_weight = 0.0;
+        s.env0 = snow(1.0, 0.5);
+        s.env0.color = Vec3::ONE;
+        s.env0.roughness = 0.92;
+        s.env0.normal = Vec3::Z;
+        s.profile = profile::ENV;
+        s
+    }
+    fn diffuse_upper(s: &SurfaceSample, v: Vec3) -> Vec3 {
+        let (nc, np) = (160, 160);
+        let mut sum = Vec3::ZERO;
+        for i in 0..nc {
+            let cz = (i as f32 + 0.5) / nc as f32;
+            let sn = (1.0 - cz * cz).sqrt();
+            for j in 0..np {
+                let phi = (j as f32 + 0.5) / np as f32 * std::f32::consts::TAU;
+                let l = Vec3::new(sn * phi.cos(), sn * phi.sin(), cz);
+                sum += layered_reflection(s, l, v).diffuse;
+            }
+        }
+        sum * std::f32::consts::TAU / (nc * np) as f32
+    }
+
+    let v = view(0.65);
+    let light = Vec3::new(0.2, 0.1, 0.9).normalize();
+    let aligned = deep_snow();
+    let mut explicit = aligned;
+    explicit.env0.volume_normal = Vec3::Z * 4.0;
+    assert_vec_close(
+        layered_reflection(&explicit, light, v).total(),
+        layered_reflection(&aligned, light, v).total(),
+        1e-5,
+        "an aligned volume normal matches the inherited one",
+    );
+    assert_vec_close(
+        layered_indirect(&explicit, v).diffuse.weight,
+        layered_indirect(&aligned, v).diffuse.weight,
+        1e-5,
+        "an aligned volume normal keeps the sky weight",
+    );
+
+    let tilt = 58.0_f32.to_radians();
+    let nv = Vec3::new(tilt.sin(), 0.0, tilt.cos());
+    let mut tilted = aligned;
+    tilted.env0.volume_normal = nv;
+    let horizon = 0.5 * (1.0 + nv.dot(Vec3::Z));
+    let w0 = layered_indirect(&aligned, v).diffuse.weight;
+    let w1 = layered_indirect(&tilted, v).diffuse.weight;
+    assert_vec_close(w1, w0 * horizon, 2e-4, "sky weight follows the clipped volume lobe");
+    assert!(
+        (layered_indirect(&tilted, v).env0.weight - layered_indirect(&aligned, v).env0.weight)
+            .abs()
+            .max_element()
+            < 1e-5,
+        "the volume normal does not move the ice lobe"
+    );
+
+    let d0 = diffuse_upper(&aligned, v);
+    let d1 = diffuse_upper(&tilted, v);
+    let ratio = d1.x / d0.x;
+    assert!(
+        (ratio - horizon).abs() < 0.04,
+        "direct integral {ratio:.4} vs horizon {horizon:.4} (aligned {d0}, tilted {d1})"
+    );
+
+    // Full grain coverage on a steep face. The sky weight and the direct integral move
+    // together, and the tilt does not create energy relative to the flat aggregate.
+    let face = Vec3::new(65.0_f32.to_radians().sin(), 0.04, 65.0_f32.to_radians().cos()).normalize();
+    let mut grains = aligned;
+    grains.env0.interface_facets[0] = (face * 0.2).extend(0.92);
+    grains.env0.grain_coverage = Vec4::new(1.0, 0.0, 0.0, 0.0);
+    let wg = layered_indirect(&grains, v).diffuse.weight;
+    let dg = diffuse_upper(&grains, v);
+    let sky_ratio = wg.x / w0.x;
+    let sun_ratio = dg.x / d0.x;
+    assert!(
+        (sky_ratio - sun_ratio).abs() < 0.06,
+        "full-coverage grain sky {sky_ratio:.4} vs direct {sun_ratio:.4}"
+    );
+    assert!(
+        sky_ratio < 0.98 && sun_ratio < 0.98,
+        "a steep grain must not add energy: sky {sky_ratio:.4} sun {sun_ratio:.4}"
+    );
+}
+
+// A crystal face is a share of the ice reflection, not an extra light. The same normal and
+// roughness must reproduce the smooth lobe; a face on the half vector is brighter, and a face
+// turned away from it is darker.
+#[test]
+fn snow_crystal_face_reallocates_the_ice_reflection() {
+    let mut s = sample();
+    s.env0 = snow(1.0, 0.2);
+    s.env0.normal = Vec3::Z;
+    s.env0.roughness = 0.45;
+    s.profile = profile::ENV;
+    let l = Vec3::new(0.15, 0.0, 0.9).normalize();
+    let v = view(0.85);
+    let plain = layered_reflection(&s, l, v);
+    let plain_indirect = layered_indirect(&s, v);
+
+    s.env0.interface_facets[0] = (Vec3::Z * 0.37).extend(0.45);
+    s.env0.grain_coverage = Vec4::new(0.5, 0.0, 0.0, 0.0);
+    let matched = layered_reflection(&s, l, v);
+    assert_vec_close(matched.specular, plain.specular, 2e-5, "matching face keeps the highlight");
+    assert_vec_close(matched.diffuse, plain.diffuse, 2e-5, "matching face keeps the volume");
+    let matched_indirect = layered_indirect(&s, v);
+    assert_vec_close(
+        matched_indirect.env0.weight,
+        plain_indirect.env0.weight,
+        2e-5,
+        "matching face keeps the indirect ice lobe",
+    );
+
+    let h = (l + v).normalize();
+    s.env0.interface_facets[0] = (h * 0.3).extend(0.08);
+    let aligned = layered_reflection(&s, l, v);
+    assert!(
+        aligned.specular.x > plain.specular.x * 2.0,
+        "aligned face is the brighter highlight: {} vs {}",
+        aligned.specular.x,
+        plain.specular.x
+    );
+
+    s.env0.interface_facets[0] = (h * 0.15).extend(0.08);
+    s.env0.interface_facets[1] = (h * 0.15).extend(0.08);
+    let split = layered_reflection(&s, l, v);
+    assert_vec_close(
+        split.specular,
+        aligned.specular,
+        2e-5,
+        "two coincident faces match one face of the summed area",
+    );
+    assert_vec_close(
+        split.diffuse,
+        aligned.diffuse,
+        2e-5,
+        "two coincident faces match the volume of the summed area",
+    );
+    s.env0.interface_facets[1] = Vec4::ZERO;
+
+    let away = Vec3::new(0.92, 0.0, 0.39).normalize();
+    assert!(away.dot(l) > 0.0);
+    s.env0.interface_facets[0] = (away * 0.3).extend(0.08);
+    let missed = layered_reflection(&s, l, v);
+    assert!(
+        missed.specular.x < plain.specular.x * 0.85,
+        "a missed face returns less ice reflection: {} vs {}",
+        missed.specular.x,
+        plain.specular.x
+    );
+
+    s.env0.interface_facets[0] = Vec4::new(1.5, 0.0, 0.0, 0.1);
+    assert!(validate_environment_layers(&s).is_err());
+    assert_eq!(layered_reflection(&s, l, v).total(), Vec3::ZERO);
+
+    s.env0 = snow(1.0, 0.2);
+    s.env0.normal = Vec3::Z;
+    s.env0.interface_facets[0] = (Vec3::Z * 0.6).extend(0.2);
+    s.env0.interface_facets[1] = (Vec3::Z * 0.6).extend(0.2);
+    assert!(validate_environment_layers(&s).is_err());
+    assert_eq!(layered_reflection(&s, l, v).total(), Vec3::ZERO);
+}
+
 #[test]
 fn snow_layer_normals_shade_the_snow_without_rotating_the_substrate() {
     let tilted_n = Vec3::new(0.45, 0.0, 1.0).normalize();
@@ -729,6 +890,8 @@ fn env_none_leaves_every_layer_behaviour_bit_exactly_unchanged() {
         normal: Vec3::ZERO,
         volume_normal: Vec3::ZERO,
         scattering: 300.0,
+        interface_facets: [Vec4::ZERO; 4],
+        grain_coverage: Vec4::ZERO,
         grain_forward: 0.0,
         forward: 0.0,
     };
@@ -1195,27 +1358,30 @@ const INDIRECT_VIEWS: [f32; 5] = [0.1, 0.3, 0.6, 0.9, 1.0];
 /// - white metal r0.1 (6.8 %): the GGX albedo fit says E(n·v 0.1, alpha 0.01) = 0.930; the true
 ///   single-scatter albedo of a near-mirror is 0.993 (the direct integral, 1.068, is the fit's
 ///   energy compensation 1/0.930 times it). The weights then sum to exactly 1 (comp · E_fit).
-/// - white dielectric r0.1 (3.3 %) and coated dielectric (6.7 %, a coat of alpha 0.01): the
-///   albedo fit is Schlick's F0·A + F90·B, which at grazing incidence is above the exact dielectric
-///   Fresnel the direct response uses (0.61 against 0.56 at n·v 0.1, ior 1.5).
+/// - white dielectric r0.1 (4.9 %) and coated dielectric (6.7 %, a coat of alpha 0.01): the dielectric
+///   albedo is the Fresnel-free fit A + B (the same fit as the metal's) times the exact Fresnel at one
+///   effective angle (`mx_dielectric_fresnel_angle`), so at a near-mirror roughness and grazing view it
+///   inherits the metal's 7 % error; before that (Schlick's F0·A + F90·B) the dielectric also missed
+///   the exact Fresnel by 20 % at 60 degrees, and every other dielectric row here is within 1.3 % at
+///   grazing views. The sums are 1 at most (weights clamp), the integrals up to 1.049.
 /// - thin film (18 % dielectric, 11 % metal): MaterialX's mirror-roughness blend takes the Airy
 ///   reflectance at n·v (0.538) as the albedo of a lobe whose Fresnel varies fast across its width
 ///   at grazing incidence (the direct integral of the specular is 0.301 against 0.482); it is
 ///   good (within 2.5 % dielectric, 5 % metal) from n·v 0.3.
 const INDIRECT_TOLERANCE: [(&str, f32, f32); 18] = [
-    ("white dielectric r0.1", 0.023, 0.049),
-    ("white dielectric r0.5", 0.015, 0.004),
+    ("white dielectric r0.1", 0.023, 0.074),
+    ("white dielectric r0.5", 0.015, 0.012),
     ("white dielectric r1.0", 0.010, 0.010),
     ("coloured dielectric r0.3 dr0.5", 0.020, 0.032),
     ("white metal r0.1", 0.010, 0.103),
     ("white metal r0.5", 0.014, 0.012),
     ("coated dielectric", 0.042, 0.100),
     ("coated metal, darkening", 0.041, 0.052),
-    ("fuzz", 0.013, 0.002),
+    ("fuzz", 0.013, 0.006),
     ("thin film dielectric", 0.037, 0.275),
     ("thin film metal", 0.074, 0.161),
-    ("subsurface", 0.017, 0.010),
-    ("subsurface thin-walled", 0.017, 0.010),
+    ("subsurface", 0.017, 0.019),
+    ("subsurface thin-walled", 0.017, 0.019),
     ("partial transmission", 0.020, 0.032),
     ("deep snow, full coverage", 0.020, 0.025),
     ("thin snow, partial coverage", 0.018, 0.018),

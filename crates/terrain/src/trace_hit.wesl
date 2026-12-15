@@ -12,7 +12,10 @@ import material::rock::RockDescriptorGpu;
 import material::snow::SnowForm;
 import terrain::surface::recover_surface;
 import terrain::material::{evaluate_terrain_with_cavity, face_viewer};
-import trace::geometry::{TraceSurface, trace_attribute, trace_constant, trace_triangle, trace_vertex};
+import trace::geometry::{
+    TraceSurface, trace_attribute, trace_constant, trace_triangle, trace_vertex,
+    primitive_base, vertex_base, from_anchor_point, from_anchor_dir,
+};
 
 struct HitVertex {
     radial: vec3f,
@@ -108,17 +111,19 @@ fn trace_snow_form(base: u32) -> SnowForm {
     );
 }
 
-fn trace_hit_surface(primitive: u32, bary: vec2f, p: Dual3, geometric_normal: vec3f, v: vec3f) -> TraceSurface {
-    let tri = trace_triangle(primitive);
-    let a = hit_vertex(tri.x);
-    let b = hit_vertex(tri.y);
-    let c = hit_vertex(tri.z);
+fn trace_hit_surface(primitive: u32, bary: vec2f, p: Dual3, geometric_normal: vec3f, v: vec3f, instance: u32) -> TraceSurface {
+    let tri = trace_triangle(primitive_base(instance) + primitive);
+    let base = vertex_base(instance);
+    let a = hit_vertex(tri.x + base);
+    let b = hit_vertex(tri.y + base);
+    let c = hit_vertex(tri.z + base);
     let w = vec3f(1.0 - bary.x - bary.y, bary.x, bary.y);
 
     // The barycentric change for a step d on the triangle's plane, to carry the position's
-    // footprint over to the region offset, which the material filters by.
-    let e1 = trace_vertex(tri.y) - trace_vertex(tri.x);
-    let e2 = trace_vertex(tri.z) - trace_vertex(tri.x);
+    // footprint over to the region offset, which the material filters by. Positions are stored
+    // in the export anchor; the footprint arrives in the current view.
+    let e1 = from_anchor_point(trace_vertex(tri.y + base)) - from_anchor_point(trace_vertex(tri.x + base));
+    let e2 = from_anchor_point(trace_vertex(tri.z + base)) - from_anchor_point(trace_vertex(tri.x + base));
     let n = cross(e1, e2);
     let nn = max(dot(n, n), 1e-30);
     let bx = vec2f(dot(cross(p.dx, e2), n), dot(cross(e1, p.dx), n)) / nn;
@@ -128,8 +133,8 @@ fn trace_hit_surface(primitive: u32, bary: vec2f, p: Dual3, geometric_normal: ve
     let r2 = c.region.xyz - a.region.xyz;
     let offset = dual3(region.xyz, r1 * bx.x + r2 * bx.y, r1 * by.x + r2 * by.y);
 
-    let radial = normalize(a.radial * w.x + b.radial * w.y + c.radial * w.z);
-    let normal = normalize(a.shape * w.x + b.shape * w.y + c.shape * w.z);
+    let radial = normalize(from_anchor_dir(a.radial) * w.x + from_anchor_dir(b.radial) * w.y + from_anchor_dir(c.radial) * w.z);
+    let normal = normalize(from_anchor_dir(a.shape) * w.x + from_anchor_dir(b.shape) * w.y + from_anchor_dir(c.shape) * w.z);
     let axis = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), abs(normal.z) > 0.92);
     let tangent = vec4f(normalize(cross(axis, normal)), 1.0);
     let uv = dual2_const(vec2f(0.0));
@@ -137,7 +142,7 @@ fn trace_hit_surface(primitive: u32, bary: vec2f, p: Dual3, geometric_normal: ve
     let height = a.height * w.x + b.height * w.y + c.height * w.z;
     let weighted_snow = a.weighted_snow * w.x + b.weighted_snow * w.y + c.weighted_snow * w.z;
     var terrain = recover_surface(height, weighted_snow);
-    let axes = mat3x3f(constant_vec3(0u), constant_vec3(4u), constant_vec3(8u));
+    let axes = mat3x3f(from_anchor_dir(constant_vec3(0u)), from_anchor_dir(constant_vec3(4u)), from_anchor_dir(constant_vec3(8u)));
     var authored = trace_constant(16u) != 0u;
     var covered = region.w;
     if trace_constant(17u) != 0u {
@@ -145,24 +150,31 @@ fn trace_hit_surface(primitive: u32, bary: vec2f, p: Dual3, geometric_normal: ve
         covered = 0.0;
         authored = true;
     }
-    let eval = evaluate_terrain_with_cavity(surface, radial, terrain, authored, offset, covered, axes, constant_vec3(12u), constant_f32(15u), trace_rock_descriptor(32u), trace_snow_form(20u));
+    // The raster passes its temporal jitter as `sample_offset_px` so TAA does not average a
+    // snow-crystal glint back into the smooth lobe. The reference samples the actual random
+    // subpixel position instead, so zero is the material point it shaded.
+    // The regional origin is body-fixed, not a position relative to the export camera.
+    let eval = evaluate_terrain_with_cavity(surface, radial, terrain, authored, offset, covered, axes, constant_vec3(12u), constant_f32(15u), trace_rock_descriptor(32u), trace_snow_form(20u), vec2f(0.0));
+    var sample = face_viewer(eval.sample, v);
+    sample.geom.geometric_normal = geometric_normal;
     // Match the raster light response: even optically thin snow softens the bed/crack shadowing
     // of the rock beneath it. The cavity value already carries the material's own snow fade.
-    let e = eval.sample.env0;
+    let e = sample.env0;
     let snow_opacity = e.coverage * (1.0 - 1.0 / (1.0 + e.scattering * e.thickness));
     var micro = eval.micro;
     micro.bed_h *= 1.0 - snow_opacity;
     micro.crevice *= 1.0 - snow_opacity;
-    return TraceSurface(face_viewer(eval.sample, v), eval.rock_cavity, micro);
+    return TraceSurface(sample, eval.rock_cavity, micro);
 }
 
 // The smooth surface's normals at the triangle's corners (the raster's shape normals), for the
 // tracer's terminator offset.
-fn trace_hit_vertex_normals(primitive: u32) -> mat3x3f {
-    let tri = trace_triangle(primitive);
+fn trace_hit_vertex_normals(primitive: u32, instance: u32) -> mat3x3f {
+    let tri = trace_triangle(primitive_base(instance) + primitive);
+    let base = vertex_base(instance);
     return mat3x3f(
-        normalize(attribute_vec3(16u * tri.x + 8u)),
-        normalize(attribute_vec3(16u * tri.y + 8u)),
-        normalize(attribute_vec3(16u * tri.z + 8u)),
+        normalize(from_anchor_dir(attribute_vec3(16u * (tri.x + base) + 8u))),
+        normalize(from_anchor_dir(attribute_vec3(16u * (tri.y + base) + 8u))),
+        normalize(from_anchor_dir(attribute_vec3(16u * (tri.z + base) + 8u))),
     );
 }

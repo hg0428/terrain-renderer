@@ -23,9 +23,6 @@ use crate::culler::DRAW_ARGS_SIZE;
 /// [`Binner::execute`]: reset, count, scan, write.
 pub const BIN_PASSES: u32 = 4;
 
-/// Rotated spaces a list can name (`BinList::spaces`).
-pub const BIN_MAX_SPACES: usize = 8;
-
 /// Rectangles are read in chunks of this many, one workgroup row each.
 const CHUNK: u32 = 256;
 
@@ -48,35 +45,39 @@ pub struct BinHeader {
     pub pad: u32,
 }
 
-/// `BinSpace` in `bin.wesl` (64 bytes): a rotation of a camera view's render axes, origin at
-/// its camera.
+/// `BinSpace` in `bin.wesl` (64 bytes): a rotation of a camera view's render axes, shifted by
+/// each row's w (zero: origin at the camera). A perspective space has its rectangles in tangent
+/// units (x / d, y / d with d the distance along −z).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct BinSpace {
-    /// Rows of the rotation from render axes (xyz; w unused).
+    /// Rows of the rotation from render axes (xyz), and the shift added after it (w).
     pub rows: [[f32; 4]; 3],
     /// The camera view (frame-table row).
     pub view: u32,
+    /// 1 for a perspective space (pages of a pinhole view from the origin along −z), else 0.
+    pub perspective: u32,
     /// Padding.
-    pub pad: [u32; 3],
+    pub pad: [u32; 2],
 }
 
 /// `BinRect` in `bin.wesl` (32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct BinRect {
-    /// Min x, min y, max x, max y in the space, metres.
+    /// Min x, min y, max x, max y in the space, metres (perspective: of x / d and y / d).
     pub rect: [f32; 4],
     /// Index into the list's spaces.
     pub space: u32,
-    /// Items entirely below this z (the space's third axis) don't touch it.
+    /// Items entirely below this z (the space's third axis) don't touch it (perspective: entirely
+    /// nearer than this distance along −z).
     pub z_min: f32,
     /// Padding.
     pub pad: [u32; 2],
 }
 
-/// Byte offset of the rectangles in a list: the header, then [`BIN_MAX_SPACES`] spaces.
-pub const BIN_RECTS_OFFSET: u64 = 16 + BIN_MAX_SPACES as u64 * 64;
+/// Byte offset of the rectangles in a list: after the header.
+pub const BIN_RECTS_OFFSET: u64 = 16;
 
 /// Bytes of a list of `capacity` rectangles.
 pub fn bin_list_bytes(capacity: u32) -> u64 {
@@ -112,8 +113,11 @@ pub struct BinFrame {
     pub batches: BufferRes,
     /// Batches in it.
     pub batch_count: u32,
-    /// The rectangle list (`BinList`): a [`BinHeader`], spaces, then rectangles.
+    /// The rectangle list (`BinList`): a [`BinHeader`], then rectangles.
     pub list: BufferRes,
+    /// The spaces the rectangles name (`array<BinSpace>`), as many as the header's
+    /// `space_count`: any number.
+    pub spaces: BufferRes,
     /// Rectangles the list holds (its header says the same; this sizes the dispatch).
     pub list_capacity: u32,
 }
@@ -169,7 +173,7 @@ impl Binner {
         let storage = |read_only| BindingKind::Storage { read_only };
         let layout = device.create_binding_layout(&BindingLayoutDesc {
             label: "cull bin",
-            entries: &[storage(true), storage(true), storage(true), storage(true), storage(false), storage(false), storage(false)],
+            entries: &[storage(true), storage(true), storage(true), storage(true), storage(false), storage(false), storage(false), storage(true)],
         })?;
         let make = |label: &'static str, entry: &'static str| {
             device.create_compute_pipeline(&ComputePipelineDesc {
@@ -212,6 +216,7 @@ impl Binner {
                 .buffer(input.items, BufferAccess::StorageRead)
                 .buffer(input.frames, BufferAccess::StorageRead)
                 .buffer(input.list, BufferAccess::StorageRead)
+                .buffer(input.spaces, BufferAccess::StorageRead)
                 .buffer(input.batches, BufferAccess::StorageRead)
                 .buffer(counts, BufferAccess::StorageWrite)
                 .buffer(args, BufferAccess::StorageWrite)
@@ -236,6 +241,7 @@ impl Binner {
                 PassBinding::Buffer(out.counts),
                 PassBinding::Buffer(out.args),
                 PassBinding::Buffer(out.instances),
+                PassBinding::Buffer(input.spaces),
             ],
         )?;
         let (pipeline, groups) = match pass {

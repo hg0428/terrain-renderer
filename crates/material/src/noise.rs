@@ -138,6 +138,98 @@ pub fn noise3(p: Vec3, seed: u32) -> Noise3 {
     }
 }
 
+/// Per-corner pseudo-random gradient direction in the cube `[-1, 1]^3` from bit slices of the
+/// same integer hash as the value noise. Components are not normalised: identical bit-exact
+/// arithmetic on CPU and GPU matters more here than exact isotropy of the direction distribution.
+fn gradient_dir(x: i32, y: i32, z: i32, seed: u32) -> Vec3 {
+    let h = hash3i(x, y, z, seed);
+    const SCALE: f32 = 2.0 / 1023.0;
+    Vec3::new(
+        (h & 1023) as f32 * SCALE - 1.0,
+        ((h >> 10) & 1023) as f32 * SCALE - 1.0,
+        ((h >> 20) & 1023) as f32 * SCALE - 1.0,
+    )
+}
+
+/// Perlin-style gradient noise in roughly `[-1, 1]` with exact analytic derivatives per input
+/// unit. Value noise's interpolated gradient is forced to zero on every lattice plane, so a
+/// heightfield built from it shades as an axis-aligned quilt of rectangular patches; gradient
+/// noise has continuous non-degenerate derivatives everywhere and no lattice-aligned structure.
+/// Uses the quintic interpolant so the second derivative is continuous as well.
+pub fn gradient_noise3(p: Vec3, seed: u32) -> Noise3 {
+    let pf = p.floor();
+    let i = pf.as_ivec3();
+    let f = p - pf;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = f * f * (f * (f - 2.0) + 1.0) * 30.0;
+
+    let (x, y, z) = (i.x, i.y, i.z);
+    let g000 = gradient_dir(x, y, z, seed);
+    let g100 = gradient_dir(x + 1, y, z, seed);
+    let g010 = gradient_dir(x, y + 1, z, seed);
+    let g110 = gradient_dir(x + 1, y + 1, z, seed);
+    let g001 = gradient_dir(x, y, z + 1, seed);
+    let g101 = gradient_dir(x + 1, y, z + 1, seed);
+    let g011 = gradient_dir(x, y + 1, z + 1, seed);
+    let g111 = gradient_dir(x + 1, y + 1, z + 1, seed);
+
+    let v000 = g000.dot(f);
+    let v100 = g100.dot(f - Vec3::new(1.0, 0.0, 0.0));
+    let v010 = g010.dot(f - Vec3::new(0.0, 1.0, 0.0));
+    let v110 = g110.dot(f - Vec3::new(1.0, 1.0, 0.0));
+    let v001 = g001.dot(f - Vec3::new(0.0, 0.0, 1.0));
+    let v101 = g101.dot(f - Vec3::new(1.0, 0.0, 1.0));
+    let v011 = g011.dot(f - Vec3::new(0.0, 1.0, 1.0));
+    let v111 = g111.dot(f - Vec3::new(1.0, 1.0, 1.0));
+
+    // Trilinear interpolation in coefficient form; the same coefficient combinations apply to
+    // the corner gradient vectors for the derivative's interpolation part.
+    let k0 = v000;
+    let k1 = v100 - v000;
+    let k2 = v010 - v000;
+    let k3 = v001 - v000;
+    let k4 = v000 - v100 - v010 + v110;
+    let k5 = v000 - v010 - v001 + v011;
+    let k6 = v000 - v100 - v001 + v101;
+    let k7 = -v000 + v100 + v010 - v110 + v001 - v101 - v011 + v111;
+
+    let value = k0
+        + k1 * u.x
+        + k2 * u.y
+        + k3 * u.z
+        + k4 * u.x * u.y
+        + k5 * u.y * u.z
+        + k6 * u.z * u.x
+        + k7 * u.x * u.y * u.z;
+
+    let g0 = g000;
+    let g1 = g100 - g000;
+    let g2 = g010 - g000;
+    let g3 = g001 - g000;
+    let g4 = g000 - g100 - g010 + g110;
+    let g5 = g000 - g010 - g001 + g011;
+    let g6 = g000 - g100 - g001 + g101;
+    let g7 = -g000 + g100 + g010 - g110 + g001 - g101 - g011 + g111;
+
+    let gi = g0
+        + g1 * u.x
+        + g2 * u.y
+        + g3 * u.z
+        + g4 * (u.x * u.y)
+        + g5 * (u.y * u.z)
+        + g6 * (u.z * u.x)
+        + g7 * (u.x * u.y * u.z);
+
+    let dwx = du.x * (k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z);
+    let dwy = du.y * (k2 + k4 * u.x + k5 * u.z + k7 * u.x * u.z);
+    let dwz = du.z * (k3 + k5 * u.y + k6 * u.x + k7 * u.x * u.y);
+
+    Noise3 {
+        value,
+        gradient: gi + Vec3::new(dwx, dwy, dwz),
+    }
+}
+
 /// Sine of a phase measured in turns, with integer turns removed before the transcendental
 /// evaluation. Keeping periodic phases in turns avoids error accumulation from a separate
 /// radians conversion in large material coordinates. The derivative of the caller's phase is
@@ -165,9 +257,7 @@ pub fn filter_weight(feature_m: f32, footprint_m: f32) -> f32 {
     if footprint_m <= 0.0 {
         return 1.0;
     }
-    // Mirror of `material_filter_weight` in noise.wesl: reconstruction-limited ramp, see the
-    // shader for why detail at 1–2 px per wavelength must not shade.
-    smoothstep(2.25, 4.0, feature_m / footprint_m.max(1e-6))
+    smoothstep(1.0, 2.0, feature_m / footprint_m.max(1e-6))
 }
 
 /// A small fixed-persistence fractal sum with per-octave footprint filtering. `base_scale_m` is
@@ -216,3 +306,117 @@ pub fn folded_roughness(base_roughness: f32, folded_slope_variance: f32) -> f32 
     let a2 = base_roughness.powi(4) + folded_slope_variance.max(0.0);
     a2.max(0.0).sqrt().sqrt()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Catches a broken analytic-derivative expansion in `gradient_noise3`: the gradient feeds
+    // shading normals directly, and a wrong term shows up as directional shading artifacts.
+    #[test]
+    fn gradient_noise3_derivatives_match_finite_differences() {
+        let mut worst = 0.0f32;
+        for t in 0..2000u32 {
+            let tf = t as f32;
+            let p = Vec3::new(
+                (tf * 0.731) % 5.7 - 2.0,
+                (tf * 1.113) % 6.3 - 3.0,
+                (tf * 0.517) % 4.1 - 1.5,
+            );
+            let g = gradient_noise3(p, 42);
+            let h = 1e-3;
+            for axis in 0..3 {
+                let dp = match axis {
+                    0 => Vec3::new(h, 0.0, 0.0),
+                    1 => Vec3::new(0.0, h, 0.0),
+                    _ => Vec3::new(0.0, 0.0, h),
+                };
+                let fd = (gradient_noise3(p + dp, 42).value - gradient_noise3(p - dp, 42).value)
+                    / (2.0 * h);
+                let an = match axis {
+                    0 => g.gradient.x,
+                    1 => g.gradient.y,
+                    _ => g.gradient.z,
+                };
+                worst = worst.max((fd - an).abs());
+            }
+        }
+        assert!(worst < 2e-2, "worst finite-difference deviation {worst}");
+    }
+
+    // Catches a regression in the statistical range of the noise: callers scale amplitudes for
+    // the measured RMS, and a hash or interpolation regression silently halves relief depth.
+    #[test]
+    fn gradient_noise3_statistics_are_centred_and_isotropic() {
+        let mut vsum = 0.0f64;
+        let mut v2sum = 0.0f64;
+        let mut g2sum = [0.0f64; 3];
+        let mut count = 0u64;
+        for ix in 0..24 {
+            for iy in 0..24 {
+                for iz in 0..24 {
+                    let p = Vec3::new(
+                        ix as f32 * 0.37 + 0.13,
+                        iy as f32 * 0.41 + 0.71,
+                        iz as f32 * 0.29 + 0.37,
+                    );
+                    let g = gradient_noise3(p, 7);
+                    count += 1;
+                    vsum += g.value as f64;
+                    v2sum += (g.value * g.value) as f64;
+                    g2sum[0] += (g.gradient.x * g.gradient.x) as f64;
+                    g2sum[1] += (g.gradient.y * g.gradient.y) as f64;
+                    g2sum[2] += (g.gradient.z * g.gradient.z) as f64;
+                }
+            }
+        }
+        let c = count as f64;
+        let mean = vsum / c;
+        let value_rms = (v2sum / c).sqrt();
+        let grms = [
+            (g2sum[0] / c).sqrt(),
+            (g2sum[1] / c).sqrt(),
+            (g2sum[2] / c).sqrt(),
+        ];
+        let mut vv2 = 0.0f64;
+        let mut vg2 = [0.0f64; 3];
+        let mut vn = 0u64;
+        for ix in 0..24 {
+            for iy in 0..24 {
+                for iz in 0..24 {
+                    let p = Vec3::new(
+                        ix as f32 * 0.37 + 0.13,
+                        iy as f32 * 0.41 + 0.71,
+                        iz as f32 * 0.29 + 0.37,
+                    );
+                    let v = noise3(p, 7);
+                    vn += 1;
+                    vv2 += ((v.value - 0.5) * (v.value - 0.5)) as f64;
+                    vg2[0] += (v.gradient.x * v.gradient.x) as f64;
+                    vg2[1] += (v.gradient.y * v.gradient.y) as f64;
+                    vg2[2] += (v.gradient.z * v.gradient.z) as f64;
+                }
+            }
+        }
+        let vc = vn as f64;
+        eprintln!(
+            "value noise centered rms {:.4} gradient rms [{:.4}, {:.4}, {:.4}]",
+            (vv2 / vc).sqrt(),
+            (vg2[0] / vc).sqrt(),
+            (vg2[1] / vc).sqrt(),
+            (vg2[2] / vc).sqrt()
+        );
+        eprintln!("gradient noise mean {mean:.4} value rms {value_rms:.4} gradient rms {grms:?}");
+        assert!(mean.abs() < 0.02, "mean {mean}");
+        assert!(value_rms > 0.1 && value_rms < 0.45, "value rms {value_rms}");
+        for r in grms {
+            assert!(r > 0.3 && r < 1.6, "gradient rms {r}");
+        }
+        let max_dev = grms
+            .iter()
+            .map(|r| (r / grms[0]).ln().abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_dev < 0.2, "gradient anisotropy {grms:?}");
+    }
+}
+

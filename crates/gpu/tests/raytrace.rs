@@ -114,17 +114,20 @@ fn heightfield_blas_tlas_ray_query_matches_analytic_distances() {
     let shader = device.create_shader(&ShaderDesc { label: "trace", source: SHADER }).expect("ray query WGSL compiles through the prelude path");
     let pipeline = device.create_compute_pipeline(&ComputePipelineDesc { label: "trace", shader: &shader, entry: "main", sets: &[&layout], immediate_size: 0 }).unwrap();
 
-    // Rebuild the TLAS (and once the BLAS) many times: the spike's all-miss state cleared only on
-    // a rebuild, so every round must hit, not just the first.
+    // Like the production tracer, finish the BLAS before a TLAS can reference it. On Metal
+    // a same-encoder build intermittently missed every ray on round 0, with no device error.
+    let mut build = device.encoder("field BLAS");
+    build.build_blas(&blas, std::slice::from_ref(&geometry)).unwrap();
+    assert!(build.build_tlas(&tlas).is_err(), "a same-encoder TLAS can silently miss on Metal");
+    let submitted = device.submit(QueueKind::Compute, build);
+    device.wait(&submitted).unwrap();
+    // Every round must hit, including the first build and later instance updates.
     for round in 0..24 {
         let mut enc = device.encoder("build and trace");
-        if round == 0 {
-            enc.build_blas(&blas, std::slice::from_ref(&geometry)).unwrap();
-        }
         if round % 3 == 1 {
             tlas.set_instances(&instances).unwrap();
         }
-        enc.build_tlas(&tlas);
+        enc.build_tlas(&tlas).unwrap();
         {
             let mut pass = enc.compute_pass("trace", false);
             pass.set_pipeline(&pipeline);

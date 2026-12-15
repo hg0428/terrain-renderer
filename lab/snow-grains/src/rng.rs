@@ -66,8 +66,19 @@ impl Rng {
     }
 }
 
+static THREAD_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Caps every `par_chunks` fan-out. `SNOW_GRAINS_THREADS` does the same from the environment.
+/// The machine is shared with other renders, so a study sets this instead of taking every core.
+pub fn set_threads(n: usize) {
+    THREAD_CAP.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get())
+    let capped = THREAD_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    let from_env = std::env::var("SNOW_GRAINS_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0);
+    let auto = std::thread::available_parallelism().map_or(4, |n| n.get());
+    from_env.unwrap_or(auto).min(capped)
 }
 
 /// Runs `f(start, end)` over `n` items in chunks and returns the results in chunk order, so any

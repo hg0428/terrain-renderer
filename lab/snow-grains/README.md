@@ -242,6 +242,309 @@ Compared with `reference-images/real-snow/all/40-closeup-macro-snow.png` (a phot
 - **Plate**: large bright white facets (flat plates mirroring the low sun toward a camera facing it). Mean radiance is 2.1× the sphere's. Not like the photo's fine sparkle.
 - The explicit tracer at the real sun size does not by itself reproduce the photo's sparkle count. It would need grain shapes with curved or rough faces, or a much larger set of sun-seeking samples. This is stated as a limit, not a finding about snow.
 
+## Curved patch under a low sun
+
+Can the same packed grains produce fine texture in direct sun and a quiet
+hollow behind a crest? The patch command crops the packing with a periodic
+ridge envelope in grain-centre space. Grain normals and refraction remain
+unchanged. The camera and emitter rays intersect the same grains, including
+on either side of the crest. The first control uses a 12 mm crest with a 64 mm
+wavelength and an orthographic camera at 24° elevation. It is a small geometry
+control for 09. Its light, lens and dimensions are independent of the photograph.
+
+```sh
+cargo build --release -p snow-grains --locked
+for depth in 256 512; do
+    target/release/snow-grains patch --shape cluster --phi 0.1636 --r-mm 0.18 \
+        --cell-mm 8 --crest-cells 8 --width 36 --height 24 --pixel-mm 1.2 \
+        --spp 384 --nx "$depth" --grain-rays 50 --disc-samples 0 \
+        --out "target/snow-patch-review/cluster-events-$depth"
+done
+for samples in 32 128; do
+    target/release/snow-grains patch --shape cluster --phi 0.1636 --r-mm 0.18 \
+        --cell-mm 8 --crest-cells 8 --width 128 --height 96 --pixel-mm 0.30 \
+        --spp 1 --nx 2 --disc-samples "$samples" --grain-rays 50 \
+        --out "target/snow-patch-review/disc-$samples"
+done
+```
+
+The first loop measures camera-path convergence. It saves skylight, first
+solar reflection, later solar interactions and combined linear films. A 16°
+diagnostic source uses the same paths. It gives a readable shadow control and
+cannot be used to extrapolate glint counts for the 0.53° sun. The green weight
+still in flight at the cutoff is saved separately. The 256 to 512 event
+comparison raised skylight 12.3% and wide-source direct radiance 7.5%, so the
+camera films are unconverged.
+
+The second loop isolates first-interface solar reflection. Use
+`conditioned-first.radiance.f32` from this run. Its 1-spp camera films are
+smoke tests only. For sphere and cluster packs the estimator samples the
+finite sun and maps incident directions to mirror points on the sphere
+surfaces. It tests internal surfaces in the unions and occlusion along the
+camera and light directions. Sphere projected area supplies the weight.
+Flat facets and refraction require separate estimators. Mean return between
+32 and 128 samples per sphere changed 0.05% on this pack. The source visibility
+and projected area have an analytic, single-sphere test.
+
+The [slice notes](../../docs/plans/snow-panorama.md#powder-patch-and-pore-slope-experiment)
+record the independent Explorer ablation and the remaining acceptance gates.
+
+## Forward photon films for the 09 texture study
+
+Can the same grain pack explain the dense shoulder texture and the flatter,
+directional bands in 09? `photon-film` launches from the 0.53° solar disc and
+the sky. It records first reflection, transmission through one spherical
+component, and the other paths separately. The camera is orthographic. It bins
+the last interaction in the central view and records results for several
+acceptance cones. Finite cones blur directional response and can include
+surfaces hidden from the central camera. The stored images include independent
+raw component films at each cone radius.
+
+```sh
+target/release/snow-grains photon-film --shape cluster --phi 0.1636 \
+    --r-mm 0.18 --cell-mm 10 --crest-mm 13 --crest-cells 6 --across-cells 3 \
+    --bend 0.14 --width 168 --height 112 --pixel-mm 0.22 --view-zen 70 \
+    --view-az 170 --sun-zen 76 --sun-az 10 --nx 384 --photons 3600000 \
+    --sky-photons 1200000 --disc-samples 24 --grain-rays 48 \
+    --out target/snow-photon-film/reproduction
+```
+
+Add `--ripple-mm 0.18 --ripple-count 21` for shallow geometric bands.
+`--disc-samples` estimates the first reflection and single-sphere transmission
+in the exact camera direction. Both entry and exit are visibility tested
+against the pack. The transmission estimator uses the analytic inversion of
+Snell refraction through a sphere and weights by the projected-area Jacobian.
+When compositing the conditioned films, omit the corresponding solar photon
+films. Retain the solar `other` component and all the sky components. The
+conditioned single-sphere film excludes any intervening boundary between two
+separate grains.
+
+`--roulette-after` starts probabilistic continuation in 64-event intervals.
+Survivors carry reciprocal probability weights. The final `--nx` cap still
+drops unfinished paths. The sidecar reports that remaining weight by
+illuminant. The received-photo comparison and current measurements are in
+the [slice notes](../../docs/plans/snow-panorama.md#reference-09-texture-reconstruction).
+
+### Paired bank study
+
+Does halving the radius still help when every optical component uses the
+same pack? Does the crest carry texture beyond the bright points?
+Rebuild from the renderer root. The analysis needs NumPy and Pillow.
+
+```sh
+cargo build --release -p snow-grains
+for case in coarse fine wave drift shoulder variable; do
+    SNOW_GRAINS_THREADS=10 sh lab/snow-grains/study.sh "$case"
+    p=lab/out/powder-pairs/$case
+    for cone in 1 2; do
+        ../.venv/bin/python lab/snow-grains/reconstruct.py "$p/451" "$p/672" \
+            "$p/disc" "$p/eye$cone" --cone "$cone" --eye-sky "$p/207" "$p/819"
+    done
+    ../.venv/bin/python lab/snow-grains/reconstruct.py "$p/451" "$p/672" \
+        "$p/disc" "$p/c2" --cone 2
+done
+cargo test --release -p snow-grains
+../.venv/bin/python lab/snow-grains/test_reconstruct.py
+```
+
+Each case has two independent forward traces, a conditioned finite-disc
+trace and two uniform sky camera traces. `--camera-sky-spp` traces each
+subpixel along the viewing direction. An escaping ray sees the uniform sky
+in every direction. Save unfinished throughput separately. `--eye-sky`
+substitutes both camera estimates for all forward sky terms. The `c2`
+comparison retains the forward sky, including its angular projection error.
+An auxiliary run can specify zero forward photons. The reconstruction checks
+the two film seeds, path limits, camera, field size, light, pack, relief and
+medium before reading radiance. Render all components from the same revision.
+
+`coarse` and `fine` compare scaled packs with identical bank geometry and
+physical depth to the continuum. `wave` and `drift` explore field size and
+lighting. `shoulder` and `variable` isolate phase variation at fixed ripple
+height and carrier frequency. `--phase-rms` controls a periodic displacement
+of the phase using orthogonal modes. This tests a geometric hypothesis about
+crest spacing. The pack has no wind history.
+
+For each broad source, estimate power shared across two traces and noise
+from their half-difference in a multiscale decomposition. Reject chance
+agreement with a stationary white-noise approximation, then constrain the
+result to a convex combination of low-pass estimates. This is a biased
+display reconstruction. Inspect the raw samples and `report.json` before
+interpreting a band. The exact-direction solar terms bypass this filter.
+`sharp` combines them with the broad estimate, `preview` also applies a
+0.63 px Gaussian lens. Both use the previous study's exposure 1.5 and
+exponential display curve. Linear RGBA files precede display mapping.
+
+The [paired results](../../docs/plans/snow-panorama.md#paired-grain-and-relief-study)
+show denser transmission highlights and a sky-only bias in the forward
+estimate. The broad component still lacks the fine detail seen in 09.
+
+### Native solar film
+
+Can the grain pack predict texture between highlights on a fresh solar
+trace? Reuse the previous `variable` disc and sky films. Change only ripple
+relief for the `soft` control. Run from the renderer root after the paired
+study. The `plain` control removes all small ripples. The `mound` case
+replaces the periodic ridge with a round bump and frames just its shoulder.
+These runs require several minutes per bank on an M3 Max.
+
+```sh
+export SNOW_GRAINS_THREADS=10
+for bank in variable soft plain mound deposited grazing; do
+    if [ "$bank" != variable ]; then
+        sh lab/snow-grains/study.sh "$bank" disc
+        sh lab/snow-grains/study.sh "$bank" eye
+    fi
+    sh lab/snow-grains/study.sh "$bank" native
+    sh lab/snow-grains/study.sh "$bank" repeat
+    p=lab/out/powder-pairs/$bank
+    for cone in 0 1 2; do
+        for run in guided repeat; do
+            seed=6412
+            if [ "$run" = repeat ]; then seed=7329; fi
+            ../.venv/bin/python -B lab/snow-grains/reconstruct.py "$p/1223" "$p/9887" \
+                "$p/disc" "$p/$run$cone" --cone "$cone" --eye-sky "$p/207" "$p/819" \
+                --guides "$p/guide" "$p/escape-$seed" --holdout "$p/29105"
+        done
+    done
+done
+../.venv/bin/python -B lab/snow-grains/compare.py
+../.venv/bin/python -B lab/snow-grains/compare.py --layer
+../.venv/bin/python -B lab/snow-grains/compare.py --grazing
+```
+
+The two 3.2M-photon films now measure the remaining solar paths at 504 × 336.
+At each pixel, measure geometry with 32 camera samples and estimate escape
+toward a 9° neighbourhood of the sun with 384 rays stopped after nine events.
+Exclude the same two conditioned path classes from both the solar target and
+the escape channels. Never use the truncated sky estimate as illumination.
+The sky still uses the separate 1024-event camera pair at 168 × 112.
+
+Use the multiscale estimate as a pilot. Fit a single log-linear gain across
+the film by matching photon-weighted moments of local guide detail at two
+scales. The Poisson objective approximates weighted photon arrivals. It
+preserves positivity and renormalizes each channel to the raw pair total.
+This remains a biased estimator. `broad-preview` omits both conditioned
+terms under the same lens as `preview`. The validation film (2.4M launches)
+never enters the fit. Compare all candidates against its 3° measurement
+in linear luminance. Positive MSE gain in `native.json` means a reduction
+relative to the unguided 3° pilot, in squared lab units. The two seeds
+only reroll the short escape paths. Correlation measures their added detail
+after subtracting the common pilot and a 6 px Gaussian mean.
+
+The [results](../../docs/plans/snow-panorama.md#native-solar-film) separate
+this transport check from display comparisons against 09. The photograph
+is only input to `compare.py`. In each 504 × 336 shoulder view discard 24 px
+at each edge. Divide inverse-sRGB luminance by its local 6 px Gaussian mean,
+subtract one, measure the RMS and compute normalized autocovariance in
+one-pixel annuli. This measures the width of fine bright groups without
+assuming a preferred direction. The lens sweep uses three Gaussian widths
+on exactly the same linear film. A photo can't fix the physical grain size
+or lens response from these measurements alone.
+
+`shoulder-7.png` shows the fixed-source comparison. `grain-7.png` uses
+one estimated uniform sky RGB from a separate shadow region of 09. The
+incident color is recovered by inverting the lab exposure curve and
+dividing by mean camera sky throughput. Reuse that throughput for the
+new source before adding sunlight. The measurement file records the
+region and estimated source. No photographic pixel supplies grain texture.
+The directional cases show why the earlier ripple interpretation fails
+for 09. Use the single mound for follow-up cluster measurements.
+
+### Accumulation and pixel footprint
+
+Does admitting adjacent exposed grains together keep groups visible under
+minification? Compare `mound` to `deposited`, then lower the camera from
+20° to 14° in `grazing` without resampling the layer. Use the same 7° detector
+setting chosen in the preceding study. Each run reuses the source RGB
+estimated on the original mound. Physical scale, camera response and sun
+direction are still estimates.
+
+The layer consists of independent randomly placed circular deposits on the
+periodic domain. A deposit of radius R and peak height H contributes
+H(1 − r²/R²)² inside its footprint. The integral is πR²H/3. Truncate the
+last load to preserve the requested volume before discretization. Bin
+periodic images and query this envelope once per grain column. The occupancy
+table feeds camera rays, sunlight, intersections inside ice and both exact
+solar terms. No additional material response or image-space modulation.
+
+The study adds 0.18 mm mean bulk depth with 0.13 mm peaks and uniformly
+distributed radii of 0.36–1.08 mm. This is a spatial hypothesis about
+accumulation. It retains the original packed grain positions and does not
+solve impact, contact, compaction or subsequent bonding. Volume conservation
+of the envelope does not imply exact conservation after including whole grains.
+
+Inspect `guided1/scales.png`, `guided1/detail.png` and `scales.json` in
+each bank directory. For 1, 2, 4 and 8 px footprints, average inverse-sRGB
+luminance and its local 6 px Gaussian mean separately before division.
+Keep the same cutoff in the native image. Centre statistics cover
+[128,84,376,252), two pixels inside each side of the magnified crop so
+all blocks are complete. These are display-size tests, not new physical
+distances. The separate `narrow_gain_over_same_angle_pilot` measurement
+averages linear solar radiance before computing squared error at each
+footprint. Both repeats share the same geometry and forward photons.
+See the [results and limitations](../../docs/plans/snow-panorama.md#accumulation-and-pixel-footprint).
+
+### Connected highlights
+
+Do individual highlights share an irregular region of moderately bright
+pixels? Can changing grain geometry restore the missing regions? Run
+the accumulation study first, including its 14° view. From the renderer root
+run the following commands to add the faceted bank and the paired camera measurements.
+
+```sh
+cargo build --release -p snow-grains
+sh lab/snow-grains/study.sh facets forward
+sh lab/snow-grains/study.sh facets eye
+for bank in deposited facets grazing; do
+    sh lab/snow-grains/study.sh "$bank" short
+    sh lab/snow-grains/study.sh "$bank" reciprocal
+done
+sh lab/snow-grains/study.sh deposited prefix
+sh lab/snow-grains/study.sh deposited middle
+../.venv/bin/python -B lab/snow-grains/test_reconstruct.py
+../.venv/bin/python -B lab/snow-grains/paths.py
+```
+
+Replay each forward launch with the original seed and a stop at nine
+explicit interface events. The walk checks the limit before testing for
+escape. Exits with zero through eight events therefore belong to the prefix.
+Tail visits can occur within this interval. The split measures event count,
+which does not specify physical depth. Subtract the replay from the original
+measurement before filtering the later exits. The first two conditioned
+terms must cancel exactly. The two training films supply the late transport
+at the 7° detector. Preserve their mean in each channel. The third film
+is reserved for checking the predictions.
+
+For early exits, both cameras measure **all** path classes including direct
+reflections and refractions. Do not add the separate conditioned films.
+Each of the two independent seeds traces 384 paths per pixel. The same paths
+measure three source radii with constant angular integral. Only the early
+paths see the enlarged source. This is an angular sensitivity test. A broad
+source at the light and a broad detector at the eye do not have identical
+responses. Keep the same complete 1024-event sky pair per bank, using the
+illumination estimate saved in `deposited/scales.json`. Neither the photograph
+nor the measurements of its highlights participate in transport.
+
+The `paths-{3,7,9}.png` comparisons repeat the 20° round-grain test with
+an additional camera interval. Two independent 160-sample films record
+exits after 9 through 32 interface events. Subtract the forward prefix
+ending before event 33 so the tail contains only exits at event 33 or later.
+Apply the paired estimator independently to this middle interval and the
+tail, preserving each measured mean. Compare the sum to the unsplit later
+estimate on the held-out forward film for events 9 and above. Positive
+`mse_gain_over_unsplit` indicates less squared error. Entries for each
+footprint are in order of increasing detector radius (3°, 7°, 13°).
+
+Compare `grains-{3,7,9}.png` and `angles-{3,7,9}.png` in
+`lab/out/powder-pairs`. The paired difference in `paths.json` estimates
+sampling noise in the mean early radiance after the lens and before display
+encoding. It cannot detect angular bias or errors in the shared late estimate.
+The connected-area test uses the central window defined above. Join pixels
+at least 15% above the local mean in eight directions and keep a region
+only if it contains a pixel at least 50% above the mean. Count each region
+once regardless of peak count. Repeat at 10% and 20% support and with the
+brightest 20% and 5% by rank. See the [findings](../../docs/plans/snow-panorama.md#connected-highlights).
+
 ## Limits and approximations
 
 - **Optics.** Ray optics only. No diffraction (so extinction is the geometric 0.75 c/r and g is g_ray), no polarisation (unpolarised Fresnel), no dispersion, no thin-film or interference, no scattering inside ice, no impurities. The sun is a uniform disc.

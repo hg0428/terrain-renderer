@@ -6,12 +6,12 @@ use render_core::{Allocator, Updates, ViewId};
 
 use crate::atmosphere::{AtmosphereDesc, AtmosphereId};
 use crate::environment::{EnvironmentDesc, EnvironmentId};
-use crate::light::{DirectionalLight, LightId};
+use crate::light::{LightDesc, LightId};
 
 #[derive(Debug)]
 pub(crate) enum LightUpdate {
-    Create(LightId, DirectionalLight),
-    Set(LightId, DirectionalLight),
+    Create(LightId, LightDesc),
+    Set(LightId, LightDesc),
     Remove(LightId),
     CreateEnvironment(EnvironmentId, EnvironmentDesc),
     SetEnvironment(EnvironmentId, EnvironmentDesc),
@@ -37,15 +37,15 @@ pub struct LightQueue {
 
 impl LightQueue {
     /// Creates a light. The handle can be used at once.
-    pub fn create(&self, light: DirectionalLight) -> LightId {
+    pub fn create(&self, light: impl Into<LightDesc>) -> LightId {
         let id = self.ids.reserve();
-        self.updates.push(LightUpdate::Create(id, light));
+        self.updates.push(LightUpdate::Create(id, light.into()));
         id
     }
 
     /// Replaces a light's description. A removed or unknown light is reported, not created.
-    pub fn set(&self, id: LightId, light: DirectionalLight) {
-        self.updates.push(LightUpdate::Set(id, light));
+    pub fn set(&self, id: LightId, light: impl Into<LightDesc>) {
+        self.updates.push(LightUpdate::Set(id, light.into()));
     }
 
     /// Removes a light.

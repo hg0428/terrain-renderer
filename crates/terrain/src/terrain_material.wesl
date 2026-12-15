@@ -178,7 +178,7 @@ fn micro_relief_none() -> RockMicroRelief {
 fn evaluate_terrain_with_cavity(
     input: SurfaceInput, radial: vec3f, terrain: TerrainSurface, authored: bool,
     offset: Dual3, covered: f32, axes: mat3x3f, anchor: vec3f, radius_m: f32,
-    rock_desc: RockDescriptorGpu, snow_form: SnowForm,
+    rock_desc: RockDescriptorGpu, snow_form: SnowForm, sample_offset_px: vec2f,
 ) -> TerrainEval {
     var sample = regional(input, radial, terrain, authored);
     if !authored && radius_m <= 0.0 { return TerrainEval(sample, 1.0, micro_relief_none()); }
@@ -266,12 +266,15 @@ fn evaluate_terrain_with_cavity(
         // The material point is only metre-accurate inside the regional frame; relief fades
         // out with it at the region's edge.
         let optics = snow_optics(state, snow_default_optics_params());
-        var detail = SnowSurfaceDetail(shape.normal, shape.normal, 0.0, 0.0);
+        var detail = SnowSurfaceDetail(shape.normal, shape.normal, 0.0, 0.0, array<vec4f, 4>(), vec4f(0.0));
         if weight > 0.0 {
-            detail = snow_surface_relief(point, shape.normal, state, snow_form, cover.covered_depth_m * weight, optics.scattering);
+            detail = snow_surface_relief(point, shape.normal, state, snow_form, cover.covered_depth_m * weight, optics.scattering, sample_offset_px);
         }
         detail.normal = render * detail.normal;
         detail.volume_normal = render * detail.volume_normal;
+        for (var i = 0u; i < 4u; i++) {
+            detail.facet[i] = vec4f(render * detail.facet[i].xyz, detail.facet[i].w);
+        }
         sample = snow_apply_detail(sample, optics, cover, detail, 0u);
     }
 
@@ -366,7 +369,7 @@ fn evaluate_terrain(
     rock_desc: RockDescriptorGpu, snow_form: SnowForm,
 ) -> SurfaceSample {
     return evaluate_terrain_with_cavity(
-        input, radial, terrain, authored, offset, covered, axes, anchor, radius_m, rock_desc, snow_form,
+        input, radial, terrain, authored, offset, covered, axes, anchor, radius_m, rock_desc, snow_form, vec2f(0.0),
     ).sample;
 }
 

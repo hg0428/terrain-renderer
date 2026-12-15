@@ -4,11 +4,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec4, Mat4};
 use render_core::precision::{FrameView, GpuPos};
 
-/// `CullItem::flags`: the item casts shadows (shadow cull views skip items without it).
+/// `CullItem::flags`: the item casts shadows (the shadow page binner skips items without it).
 pub const ITEM_CASTS_SHADOWS: u32 = 1;
-
-/// `CullView::flags`: a shadow view.
-pub const VIEW_SHADOW: u32 = 1;
 
 /// A bounding sphere in a frame, and what to draw if it is visible (48 bytes).
 #[repr(C)]
@@ -87,7 +84,7 @@ impl FrameEntry {
     }
 }
 
-/// A view to cull against (240 bytes): a camera view or one shadow cascade.
+/// A camera view to cull against (240 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct CullView {
@@ -100,8 +97,8 @@ pub struct CullView {
     pub planes: [[f32; 4]; 6],
     /// The camera view whose render space this is: the frame table's row.
     pub view: u32,
-    /// [`VIEW_SHADOW`].
-    pub flags: u32,
+    /// Padding.
+    pub pad0: u32,
     /// Occlusion participant index: an index into `CullOcclusion::pyramids`, or −1. Shadow
     /// views always use −1 and never occlude. When occlusion is supplied every camera view of
     /// the frame participates, so the indices are dense and double as the visibility-bit rows.
@@ -118,7 +115,7 @@ impl CullView {
             previous_clip_from_render: clip_from_render.to_cols_array_2d(),
             planes: frustum_planes(clip_from_render),
             view,
-            flags: 0,
+            pad0: 0,
             hiz: -1,
             pad: 0,
         }
@@ -132,14 +129,6 @@ impl CullView {
         self.hiz = hiz as i32;
         self.previous_clip_from_render = previous_clip_from_render.to_cols_array_2d();
         self
-    }
-
-    /// A shadow view (a cascade) of camera view `view`: only shadow casters survive.
-    pub fn shadow(view: u32, clip_from_render: Mat4) -> Self {
-        CullView {
-            flags: VIEW_SHADOW,
-            ..CullView::camera(view, clip_from_render)
-        }
     }
 }
 

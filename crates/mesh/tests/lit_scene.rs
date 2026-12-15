@@ -1,12 +1,12 @@
 //! The lit path end to end: a sphere resting on a plane under the Sun, seen from above.
-//! Materials, lighting, the shadow atlas, the meshes feature and the renderer together; the
+//! Materials, lighting, virtual shadow pages, the meshes feature and the renderer together; the
 //! HDR view colour is captured and compared with the Rust mirrors of the same shading
 //! (`material::openpbr::evaluate`, `shaders::pbr::layered`), pixel by pixel where the geometry
 //! is known analytically.
 
 use glam::{DQuat, DVec3, Vec2, Vec3, Vec4};
 use lighting::environment::{cube_direction, horizon_fade, sh_irradiance, sh_project, sh_radiance};
-use lighting::{CascadeConfig, DirectionalLight, EnvironmentDesc, Illuminance, LightId, Lighting, PROBE_MIPS, PROBE_SIZE, Radiance, Source, VirtualShadowConfig};
+use lighting::{DirectionalLight, EnvironmentDesc, Illuminance, LightId, LightShadows, Lighting, PROBE_MIPS, PROBE_SIZE, Radiance, Source};
 use material::{Materials, OpenPbr, openpbr};
 use mesh::{MeshData, MeshInstance, Meshes};
 use render_core::determinism::{Seed, SimTime};
@@ -52,26 +52,16 @@ fn toward_sun() -> DVec3 {
     DVec3::new(0.8, 0.35, 0.55).normalize()
 }
 
-fn scene_cascades() -> CascadeConfig {
-    CascadeConfig { count: 2, near: 0.1, first_far: 12.0, max_distance: 40.0, map_size: 1024, caster_reach: 50.0, ..Default::default() }
-}
-
 fn scene() -> Scene {
     scene_sized(W, H)
 }
 
 fn scene_sized(w: u32, h: u32) -> Scene {
-    scene_with(w, h, None)
-}
-
-fn scene_with(w: u32, h: u32, virtual_shadows: Option<VirtualShadowConfig>) -> Scene {
     let device = Device::new(&DeviceDesc { label: "lit scene".into(), ..Default::default() }).expect("a GPU");
     let mut renderer = Renderer::new(&device, RendererDesc::default()).unwrap();
     let out = device.create_buffer(&BufferDesc { label: "capture", size: (w * h * 16) as u64, usage: BufferUsage::STORAGE | BufferUsage::COPY_SRC, pool: MemoryPool::BUFFERS }).unwrap();
     let materials = renderer.add_feature(Materials::new()).unwrap();
-    let mut lights = Lighting::new();
-    lights.set_virtual_shadows(virtual_shadows).unwrap();
-    let lighting = renderer.add_feature(lights).unwrap();
+    let lighting = renderer.add_feature(Lighting::new()).unwrap();
     let meshes = renderer.add_feature(Meshes::new()).unwrap();
     let capture = renderer.add_feature(Capture::new(out, (w, h))).unwrap();
     renderer.add_feature(post::Tonemap::new(&[Format::Rgba8Unorm], post::Display::default())).unwrap();
@@ -84,12 +74,11 @@ fn scene_with(w: u32, h: u32, virtual_shadows: Option<VirtualShadowConfig>) -> S
     let mq = renderer.feature(materials).unwrap().queue();
     let (plane_m, sphere_m) = (mq.create(plane.clone()), mq.create(sphere.clone()));
     let lq = renderer.feature(lighting).unwrap().queue();
-    let shadows = scene_cascades();
     let sun = lq.create(DirectionalLight {
         source: Source::Direction { space: world, toward: toward_sun() },
         illuminance: Illuminance::Lux(LUX),
         color: [1.0, 1.0, 1.0],
-        shadows: Some(shadows),
+        shadows: Some(LightShadows::default()),
     });
     let gq = renderer.feature(meshes).unwrap().queue();
     let (plane_mesh, sphere_mesh) = (gq.create_mesh(MeshData::plane(40.0, 8)), gq.create_mesh(MeshData::sphere(1.0, 96)));
@@ -279,29 +268,49 @@ fn a_wider_disc_softens_the_penumbra_and_preserves_the_umbra() {
         source: Source::Body { space: star, radius: 50.0 },
         illuminance: Illuminance::Lux(LUX),
         color: [1.0; 3],
-        shadows: Some(scene_cascades()),
+        shadows: Some(LightShadows::default()),
     });
     let pixels = scene.render();
     let disc = plane_visibility(&scene, &pixels, 16.0);
+    // Where no ray from the pixel toward any point of the disc can meet the sphere, the plane is
+    // fully lit; the disc's outer penumbra legitimately darkens pixels the point sun left lit.
+    // Exact for a sphere: the cone toward the disc (half-angle asin(R / distance)) misses the
+    // cone the sphere subtends, widened by the pixel's half-diagonal on the plane.
+    let centre = Vec3::new(0.0, 0.0, 1.0 - HEIGHT as f32);
+    let star_at = toward_sun().as_vec3() * 1000.0;
+    let footprint = 2.0 * HEIGHT as f32 * (FOV * 0.5).tan() / H as f32;
+    let clear_of_disc_shadow = |i: usize| {
+        let d = ray(i as u32 % W, i as u32 / W);
+        let p = d * (-(HEIGHT as f32) / d.z);
+        let (to_sphere, to_star) = (centre - p, star_at - p);
+        let between = to_sphere.angle_between(to_star);
+        between > (1.0 / to_sphere.length()).asin() + (50.0 / to_star.length()).asin() + 0.71 * footprint / to_sphere.length()
+    };
     let mut edge = [0.0; 2];
     let mut dark = 0;
-    for (a, b) in point.into_iter().zip(disc) {
+    let (mut checked, mut darkest) = (0, 1.0f32);
+    for (i, (a, b)) in point.into_iter().zip(disc).enumerate() {
         let (Some(a), Some(b)) = (a, b) else { continue };
         for (sum, v) in edge.iter_mut().zip([a, b]) {
             *sum += (v * (1.0 - v)).max(0.0);
         }
         if a < 0.001 && b < 0.001 { dark += 1; }
-        if a > 0.999 { assert!(b > 0.90, "unexpected darkening on the plane: {b}"); }
+        if clear_of_disc_shadow(i) {
+            checked += 1;
+            darkest = darkest.min(b);
+            // Fully lit: the lit plane matches the mirror within 1% (step 1 of the first test).
+            assert!(b > 0.99, "unexpected darkening on the plane outside the disc's penumbra at ({}, {}): {b}", i as u32 % W, i as u32 / W);
+        }
     }
-    eprintln!("integrated edge weights {edge:?}, shared umbra {dark} px");
+    eprintln!("integrated edge weights {edge:?}, shared umbra {dark} px, {checked} px outside the disc's penumbra checked, darkest {darkest:.4}");
     assert!(dark > 100);
     assert!(edge[1] > 1.15 * edge[0], "penumbra failed to broaden: {edge:?}");
 }
 
 #[test]
 fn a_moving_camera_keeps_the_shadow_still() {
-    // Cascades are snapped to a grid fixed in the world (the anchor), so a world point's shadow
-    // does not depend on where the camera is: no shimmer. Move the camera sideways by exactly
+    // Virtual shadow pages are snapped to a grid fixed in the world (the anchor), so a world
+    // point's shadow does not depend on where the camera is: no shimmer. Move the camera sideways by exactly
     // one pixel's footprint on the plane, so the plane's image moves by exactly one column, and
     // compare shadow visibility column-shifted. The footprint (8.5 cm) is not a whole number of
     // shadow texels, so a grid that moved with the camera would resample every shadow edge.
@@ -334,7 +343,7 @@ fn a_moving_camera_keeps_the_shadow_still() {
 // keeps the old shadow).
 #[test]
 fn virtual_shadow_pages_shadow_meshes_and_follow_a_moved_caster() {
-    let mut scene = scene_with(W, H, Some(VirtualShadowConfig::default()));
+    let mut scene = scene();
     let toward = scene.toward;
     let pixel = |p: Vec3| {
         let ndc = Vec2::new(p.x / -p.z, p.y / -p.z) / (FOV * 0.5).tan();
@@ -371,6 +380,202 @@ fn virtual_shadow_pages_shadow_meshes_and_follow_a_moved_caster() {
     eprintln!("after the move: old shadow visibility {old:.4}, new {new:.4}");
     assert!((old - 1.0).abs() < 0.01, "the old shadow is gone: visibility {old}");
     assert!(new < 0.01, "the moved sphere casts its shadow: visibility {new}");
+}
+
+// Guards the stale-shadow bug where a caster whose *space* moved (a vehicle, an orbiting body)
+// was never reported to the shadow page cache, because its bound in its own space did not change.
+#[test]
+fn virtual_shadow_pages_follow_a_caster_whose_space_moved() {
+    let mut scene = scene();
+    let toward = scene.toward;
+    let pixel = |p: Vec3| {
+        let ndc = Vec2::new(p.x / -p.z, p.y / -p.z) / (FOV * 0.5).tan();
+        (((ndc.x + 1.0) * 0.5 * W as f32) as u32, ((1.0 - ndc.y) * 0.5 * H as f32) as u32)
+    };
+    let shadow_of = |c: Vec3| c - toward * (c.z / toward.z) - Vec3::new(0.0, 0.0, HEIGHT as f32);
+    let plane = scene.plane.clone();
+    let visibility = |pixels: &[Vec4], p: Vec3| {
+        let (x, y) = pixel(p);
+        let lit = predict(&plane, p, Vec3::Z, Vec3::X, toward);
+        pixels[(y * W + x) as usize].truncate().dot(Vec3::ONE) / lit.dot(Vec3::ONE)
+    };
+    // The sphere moves into a driven child space of the world, at the same place.
+    let vehicle = scene.renderer.queue().create_space(SpaceDesc { label: "vehicle".into(), parent: Some(scene.world), motion: SpaceMotion::Driven(Pose::WORLD) });
+    let gq = scene.renderer.feature(scene.meshes).unwrap().queue();
+    let at = Placement { space: vehicle, position: DVec3::new(0.0, 0.0, 1.0), rotation: DQuat::IDENTITY };
+    gq.set_instance(scene.sphere_instance, MeshInstance { mesh: scene.sphere_mesh, material: scene.sphere_m, placement: at, scale: Vec3::ONE, cast_shadows: true });
+    scene.render();
+    let pixels = scene.render();
+    let first = shadow_of(Vec3::new(0.0, 0.0, 1.0));
+    let dark = visibility(&pixels, first);
+    eprintln!("space at rest: shadow centre visibility {dark:.4}");
+    assert!(dark < 0.01, "the sphere shadows the plane: visibility {dark}");
+    let resets = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap().resets;
+
+    // Move the space (not the instance) 3 m along -y, across the light's ground direction.
+    scene.renderer.queue().set_space_motion(vehicle, SpaceMotion::Driven(Pose::new(DVec3::new(0.0, -3.0, 0.0), DQuat::IDENTITY)));
+    let pixels = scene.render();
+    let (old, new) = (visibility(&pixels, first), visibility(&pixels, shadow_of(Vec3::new(0.0, -3.0, 1.0))));
+    eprintln!("after the space moved: old shadow visibility {old:.4}, new {new:.4}");
+    assert!((old - 1.0).abs() < 0.01, "the old shadow is gone: visibility {old}");
+    assert!(new < 0.01, "the moved space's sphere casts its shadow: visibility {new}");
+    // Only the pages under the space were redrawn, not every cached page.
+    let stats = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap();
+    assert_eq!(stats.resets, resets, "a moved space invalidates its own pages, not all of them: {stats:?}");
+}
+
+// Guards the stale-shadow bug where the shadow anchor moved relative to still casters (a camera
+// riding a vehicle with the camera's space as anchor, over terrain): pages fixed to the anchor
+// kept the shadows where the world used to be.
+#[test]
+fn virtual_shadow_pages_follow_an_anchor_that_moved_past_still_casters() {
+    let mut scene = scene();
+    let toward = scene.toward;
+    let pixel = |p: Vec3| {
+        let ndc = Vec2::new(p.x / -p.z, p.y / -p.z) / (FOV * 0.5).tan();
+        (((ndc.x + 1.0) * 0.5 * W as f32) as u32, ((1.0 - ndc.y) * 0.5 * H as f32) as u32)
+    };
+    let shadow_of = |c: Vec3| c - toward * (c.z / toward.z) - Vec3::new(0.0, 0.0, HEIGHT as f32);
+    let plane = scene.plane.clone();
+    let visibility = |pixels: &[Vec4], p: Vec3| {
+        let (x, y) = pixel(p);
+        let lit = predict(&plane, p, Vec3::Z, Vec3::X, toward);
+        pixels[(y * W + x) as usize].truncate().dot(Vec3::ONE) / lit.dot(Vec3::ONE)
+    };
+    // The light's page grid is fixed to a driven space; the sphere and the plane stay in the world.
+    let rig = scene.renderer.queue().create_space(SpaceDesc { label: "rig".into(), parent: Some(scene.world), motion: SpaceMotion::Driven(Pose::WORLD) });
+    let light = DirectionalLight {
+        source: Source::Direction { space: scene.world, toward: toward_sun() },
+        illuminance: Illuminance::Lux(LUX),
+        color: [1.0, 1.0, 1.0],
+        shadows: Some(LightShadows { anchor: Some(rig) }),
+    };
+    scene.renderer.feature(scene.lighting).unwrap().queue().set(scene.sun, light);
+    scene.render();
+    let pixels = scene.render();
+    let shadow = shadow_of(Vec3::new(0.0, 0.0, 1.0));
+    let ground = Vec3::new(toward.x, toward.y, 0.0).normalize();
+    let (dark, beyond) = (visibility(&pixels, shadow), visibility(&pixels, shadow - ground * 3.5));
+    eprintln!("anchor at rest: shadow centre visibility {dark:.4}, 3.5 m beyond {beyond:.4}");
+    assert!(dark < 0.01, "the sphere shadows the plane: visibility {dark}");
+    let resets = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap().resets;
+
+    // The anchor moves 3 m along -y; the sphere, the plane and the sun stay where they were.
+    scene.renderer.queue().set_space_motion(rig, SpaceMotion::Driven(Pose::new(DVec3::new(0.0, -3.0, 0.0), DQuat::IDENTITY)));
+    let pixels = scene.render();
+    let shifted = shadow + Vec3::new(0.0, -3.0, 0.0);
+    let (still, stale) = (visibility(&pixels, shadow), visibility(&pixels, shifted));
+    eprintln!("after the anchor moved: shadow centre visibility {still:.4}, where a stale page puts it {stale:.4}");
+    assert!(still < 0.01, "the shadow stays under the sphere: visibility {still}");
+    assert!((stale - 1.0).abs() < 0.01, "no stale shadow 3 m off: visibility {stale}");
+    let stats = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap();
+    assert_eq!(stats.resets, resets, "a moved anchor invalidates the pages under the casters, not all of them: {stats:?}");
+}
+
+// Guards the stale-shadow bug for the default anchor (the camera's space) when that space moves
+// past still casters: a camera riding a vehicle over the world (terrain on a planet).
+#[test]
+fn virtual_shadow_pages_follow_a_camera_space_that_moved_past_still_casters() {
+    let mut scene = scene();
+    let toward = scene.toward;
+    let pixel = |p: Vec3| {
+        let ndc = Vec2::new(p.x / -p.z, p.y / -p.z) / (FOV * 0.5).tan();
+        (((ndc.x + 1.0) * 0.5 * W as f32) as u32, ((1.0 - ndc.y) * 0.5 * H as f32) as u32)
+    };
+    let shadow_of = |c: Vec3| c - toward * (c.z / toward.z) - Vec3::new(0.0, 0.0, HEIGHT as f32);
+    let plane = scene.plane.clone();
+    let visibility = |pixels: &[Vec4], p: Vec3| {
+        let (x, y) = pixel(p);
+        let lit = predict(&plane, p, Vec3::Z, Vec3::X, toward);
+        pixels[(y * W + x) as usize].truncate().dot(Vec3::ONE) / lit.dot(Vec3::ONE)
+    };
+    let vehicle = scene.renderer.queue().create_space(SpaceDesc { label: "vehicle".into(), parent: Some(scene.world), motion: SpaceMotion::Driven(Pose::WORLD) });
+    scene.camera.placement = Placement { space: vehicle, ..scene.camera.placement };
+    scene.render();
+    let pixels = scene.render();
+    let shadow = shadow_of(Vec3::new(0.0, 0.0, 1.0));
+    let dark = visibility(&pixels, shadow);
+    eprintln!("vehicle at rest: shadow centre visibility {dark:.4}");
+    assert!(dark < 0.01, "the sphere shadows the plane: visibility {dark}");
+    let resets = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap().resets;
+
+    // The vehicle (camera and anchor) drives 3 m along -y: the sphere's shadow slides 3 m along +y
+    // in the camera's render space.
+    scene.renderer.queue().set_space_motion(vehicle, SpaceMotion::Driven(Pose::new(DVec3::new(0.0, -3.0, 0.0), DQuat::IDENTITY)));
+    let pixels = scene.render();
+    let (new, stale) = (visibility(&pixels, shadow + Vec3::new(0.0, 3.0, 0.0)), visibility(&pixels, shadow));
+    eprintln!("after the vehicle moved: shadow visibility {new:.4}, where a stale page puts it {stale:.4}");
+    assert!(new < 0.01, "the shadow stays under the sphere: visibility {new}");
+    assert!((stale - 1.0).abs() < 0.01, "no stale shadow riding with the camera: visibility {stale}");
+    let stats = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap();
+    eprintln!("resets before {resets}, after {}; {stats:?}", stats.resets);
+}
+
+/// A scene lit only by `count` shadowed directional lights spread in azimuth, each with its own
+/// virtual map, in a page table sized for all of them (`lights[i]` is the i-th of `all`).
+fn scene_with_suns(count: usize, only: Option<usize>) -> Scene {
+    let mut scene = scene();
+    let levels = 8;
+    let config = lighting::VirtualShadowConfig { levels, coarse_levels: 1, coarse_radius: 1, page_table_entries: (count as u32 + 1) * levels * 16384, ..Default::default() };
+    scene.renderer.feature_mut(scene.lighting).unwrap().set_virtual_shadows(config).unwrap();
+    let lights = scene.renderer.feature(scene.lighting).unwrap().queue();
+    lights.remove(scene.sun);
+    for i in (0..count).filter(|&i| only.is_none_or(|o| o == i)) {
+        let azimuth = std::f64::consts::TAU * i as f64 / count as f64;
+        let elevation = 0.6 + 0.12 * (i % 3) as f64;
+        let toward = DVec3::new(azimuth.cos() * elevation.cos(), azimuth.sin() * elevation.cos(), elevation.sin());
+        lights.create(DirectionalLight { source: Source::Direction { space: scene.world, toward }, illuminance: Illuminance::Lux(LUX), color: [1.0; 3], shadows: Some(LightShadows::default()) });
+    }
+    scene
+}
+
+// Guards virtual maps beyond the old four (and beyond the binner's eight cached spaces): nine
+// shadowed lights, each with its own map, must render exactly the sum of nine single-light
+// renders (light adds linearly and each shadow comes from its own map); and when the caster
+// moves, every map's cached pages under it are redrawn (the invalidation names levels by their
+// index in the level table, not by a clipmap number).
+#[test]
+fn nine_shadowed_lights_with_their_own_maps_match_nine_single_light_renders() {
+    let count = 9;
+    let mut sum = vec![Vec4::ZERO; (W * H) as usize];
+    for i in 0..count {
+        for (s, p) in sum.iter_mut().zip(scene_with_suns(count, Some(i)).render()) {
+            *s += p;
+        }
+    }
+    let mut scene = scene_with_suns(count, None);
+    scene.render();
+    let multi = scene.render();
+    let stats = scene.renderer.feature(scene.lighting).unwrap().virtual_shadow_stats(&scene.device).unwrap().unwrap();
+    assert_eq!((stats.overflow, stats.level_bias), (0, 0.0), "the pool holds every requested page, so no level is coarsened: {stats:?}");
+    // Most of the image is the open plane lit by all nine lights; a pixel under any light's shadow is darker.
+    let mut lit: Vec<f32> = sum.iter().map(|p| p.x).collect();
+    lit.sort_by(f32::total_cmp);
+    let open = lit[lit.len() / 2];
+    let mut worst = 0.0f32;
+    let mut shadowed = 0;
+    for (m, s) in multi.iter().zip(&sum) {
+        let (m, s) = (m.truncate(), s.truncate());
+        worst = worst.max((m - s).abs().max_element() / s.max_element().max(1e-3));
+        shadowed += (s.x < 0.98 * open) as u32;
+    }
+    eprintln!("nine maps against nine renders: worst relative difference {worst:.2e}, {shadowed} px darker than the open plane; {stats:?}");
+    assert!(shadowed > 500, "the comparison covers shadows ({shadowed} px)");
+    // The HDR target is f16, so nine rounded single-light images differ from one rounded sum by a few f16 steps (7.8e-4 each at 2 to 4); a wrong map would differ by about a ninth.
+    assert!(worst < 5e-3, "the nine-map image differs from the sum of single-light images by {worst}");
+
+    // Move the caster: the warm nine-map image must equal one rendered cold with the sphere there.
+    let moved = Placement { space: scene.world, position: DVec3::new(2.5, -1.5, 1.0), rotation: DQuat::IDENTITY };
+    let after = |scene: &mut Scene| {
+        let gq = scene.renderer.feature(scene.meshes).unwrap().queue();
+        gq.set_instance(scene.sphere_instance, MeshInstance { mesh: scene.sphere_mesh, material: scene.sphere_m, placement: moved, scale: Vec3::ONE, cast_shadows: true });
+        scene.render()
+    };
+    let warm = after(&mut scene);
+    let cold = after(&mut scene_with_suns(count, None));
+    let worst = warm.iter().zip(&cold).map(|(w, c)| (w.truncate() - c.truncate()).abs().max_element() / c.truncate().max_element().max(1e-3)).fold(0.0f32, f32::max);
+    eprintln!("after the caster moved: warm against cold, worst relative difference {worst:.2e}");
+    assert!(worst < 1e-6, "cached pages under the moved caster were not redrawn: {worst}");
 }
 
 /// Writes a tonemapped view of the scene from an oblique camera to `$LIT_SCENE_PNG`, for looking

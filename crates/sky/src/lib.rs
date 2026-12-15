@@ -36,5 +36,5 @@
 
 mod feature;
 
-pub use feature::{MAX_AERIAL_SLICES, MAX_RAYMARCH_STEPS, Sky, SkySettings, ValleyFog};
-pub use lighting::CloudLayer;
+pub use feature::{MAX_AERIAL_SLICES, MAX_RAYMARCH_STEPS, Sky, SkySettings};
+pub use lighting::{CloudLayer, FogLayer};

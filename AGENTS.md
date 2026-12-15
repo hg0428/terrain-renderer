@@ -16,11 +16,12 @@ As far as is possible, **all changes must be general engine improvements** that 
 
 ## Gate before adding a pass/shader or calling work done
 
-Before adding any new render pass, shader module, or binding, you must be able to answer all three cleanly (if not, fix the underlying system instead):
+Before adding any new render pass, shader module, or binding, you must be able to answer all four cleanly (if not, fix the underlying system instead):
 
 1. What **general** engine capability does this provide across arbitrary worlds and scenes?
 2. Why does this belong as a new pass/module rather than inside the planned shared foundation (`docs/foundations.md`, `docs/plan.md` §4)?
 3. How is it shared with or validated against the reference path tracer (`crates/trace`)?
+4. Does it work under path tracing too? Full path tracing draws from the same description without raster passes, so what this shows must appear there, or the gap gets a row in `docs/plan.md` §7 ([plan §2](docs/plan.md) item 7).
 
 A step is **not complete** until:
 

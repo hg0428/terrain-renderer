@@ -2,7 +2,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/gpu", "crates/precision", "crates/lod", "crates/shaders", "crates/determinism", "crates/host", "crates/graph", "crates/render-core", "crates/lighting", "crates/cull", "crates/trace", "crates/material", "crates/mesh", "crates/post", "crates/sky", "crates/terrain", "crates/snow", "apps/explorer", "lab/first-light", "lab/bindless-spike", "lab/rayquery-spike", "lab/precision-spike",
-    "lab/timing-spike", "lab/wesl-spike", "lab/valley-fog", "lab/heightfield-tracing", "lab/snow-validation", "lab/snow-grains","lab/terrain-refinement", "tools/check-layers", "tools/conformance"]
+    "lab/timing-spike", "lab/wesl-spike", "lab/valley-fog", "lab/heightfield-tracing", "lab/snow-validation", "lab/snow-grains","lab/terrain-refinement", "lab/ltc-fit", "tools/check-layers", "tools/conformance"]
 
 [workspace.package]
 edition = "2024"

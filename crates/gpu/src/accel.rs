@@ -277,8 +277,7 @@ impl Encoder {
     /// Building again replaces the contents. Fails with `Error::Invalid` on a mismatch or an
     /// input `create_blas` would refuse; wgpu validation errors surface at submit
     /// (`Device::take_errors`). The inputs must hold their final data by the time this
-    /// encoder's commands run; a TLAS that uses the BLAS must be built after it (same encoder,
-    /// later call, or a later submission).
+    /// encoder's commands run. Complete this submission before building a dependent TLAS.
     pub fn build_blas(&mut self, blas: &Blas, geometries: &[TriangleGeometry]) -> Result<()> {
         if geometries.len() != blas.shapes.len() {
             return Err(Error::Invalid(format!("blas '{}': {} geometries given, created with {}", blas.label, geometries.len(), blas.shapes.len())));
@@ -305,12 +304,18 @@ impl Encoder {
             .collect();
         let entry = wgpu::BlasBuildEntry { blas: &blas.raw, geometry: wgpu::BlasGeometries::TriangleGeometries(triangle_geometries) };
         self.raw.build_acceleration_structures(std::iter::once(&entry), std::iter::empty::<&wgpu::Tlas>());
+        self.recorded_blas = true;
         Ok(())
     }
 
     /// Records a build of `tlas` from its current instances. Every BLAS it refers to must have
-    /// been built by then. Always a full rebuild.
-    pub fn build_tlas(&mut self, tlas: &Tlas) {
+    /// completed building in a prior submission. Always a full rebuild. The encoder does not
+    /// track the indirect dependencies, so keep TLAS builds separate from BLAS builds.
+    pub fn build_tlas(&mut self, tlas: &Tlas) -> Result<()> {
+        if self.recorded_blas {
+            return Err(Error::Invalid("finish the BLAS submission before building a TLAS; same-encoder builds can silently miss on Metal".into()));
+        }
         self.raw.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), std::iter::once(&tlas.raw));
+        Ok(())
     }
 }

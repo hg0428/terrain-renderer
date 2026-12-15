@@ -64,8 +64,10 @@
 //   sheen mx_orthonormal_basis_ltc @117                -> same name
 //   sheen mx_zeltner_sheen_brdf @135                   -> same name
 //   NEW   mx_lambert_diffuse (color / pi; MaterialX has no function, its BSDF wrapper writes it inline)
+//   NEW   mx_ggx_vndf_sample, mx_ggx_vndf_pdf, mx_ggx_reflection_pdf: Dupuy and Benyoub 2023
+//         spherical-cap visible GGX (Heitz's distribution). Not the MaterialX sampler.
 //
-// NOT PORTED: GGX VNDF importance sampling and its PDF (spec @42, @65); the table-lookup and Monte
+// NOT PORTED: the table-lookup and Monte
 // Carlo directional-albedo variants (spec @111, @124; diff/sheen likewise); qualitative Oren-Nayar
 // and its albedo fit (diff @8, @21); Burley diffuse, its albedo fit and the Burley SSS profile
 // (diff @140 and later); Imageworks (Conty-Kulla) sheen (sheen @5 to @91); Zeltner importance
@@ -214,6 +216,64 @@ fn mx_ggx_smith_g1(cos_theta: f32, alpha: f32) -> f32 {
     return 2.0 / (1.0 + sqrt(1.0 + mx_square(alpha) * tan_theta2));
 }
 
+// Anisotropic Smith G1 for the visible-normal distribution. The isotropic form's
+// alpha^2 * tan^2(theta) becomes (alpha.x^2 v.x^2 + alpha.y^2 v.y^2) / v.z^2 (Heitz 2014).
+fn mx_ggx_smith_g1_aniso(v: vec3<f32>, alpha: vec2<f32>) -> f32 {
+    let vz = max(v.z, MX_FLOAT_EPS);
+    let a2 = mx_square(alpha.x) * mx_square(v.x) + mx_square(alpha.y) * mx_square(v.y);
+    return 2.0 / (1.0 + sqrt(1.0 + a2 / mx_square(vz)));
+}
+
+// Dupuy and Benyoub 2023: sample a visible GGX normal by stretching the view, drawing a
+// spherical cap, and unstretching. `v` is the unit view in the tangent frame (z up, v.z > 0).
+// `alpha` is the GGX alpha pair, as in `mx_ggx_ndf`. `u` is two uniform numbers in [0, 1).
+fn mx_ggx_vndf_sample(v: vec3<f32>, alpha: vec2<f32>, u: vec2<f32>) -> vec3<f32> {
+    let stretched = vec3<f32>(alpha.x * v.x, alpha.y * v.y, v.z);
+    let len_sq = dot(stretched, stretched);
+    if (len_sq <= MX_FLOAT_EPS) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    let vh = stretched * inverseSqrt(len_sq);
+    let phi = 2.0 * MX_PI * u.x;
+    let z = (1.0 - u.y) * (1.0 + vh.z) - vh.z;
+    let sin_theta = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    let nh = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), z) + vh;
+    let h = vec3<f32>(alpha.x * nh.x, alpha.y * nh.y, max(nh.z, 0.0));
+    let h_len = dot(h, h);
+    if (h_len <= MX_FLOAT_EPS) {
+        return vec3<f32>(0.0, 0.0, 1.0);
+    }
+    return h * inverseSqrt(h_len);
+}
+
+// Solid-angle pdf of the half-vector from `mx_ggx_vndf_sample`: D(h) G1(v) max(v·h, 0) / v.z.
+fn mx_ggx_vndf_pdf(v: vec3<f32>, h: vec3<f32>, alpha: vec2<f32>) -> f32 {
+    if (h.z <= 0.0) {
+        return 0.0;
+    }
+    let vz = max(v.z, MX_FLOAT_EPS);
+    return mx_ggx_ndf(h, alpha) * mx_ggx_smith_g1_aniso(v, alpha) * max(dot(v, h), 0.0) / vz;
+}
+
+// Solid-angle pdf of a reflection `l` produced by that half-vector. The v·h terms cancel,
+// leaving D(h) G1(v) / (4 v.z). Zero below the horizon.
+fn mx_ggx_reflection_pdf(v: vec3<f32>, l: vec3<f32>, alpha: vec2<f32>) -> f32 {
+    if (l.z <= 0.0) {
+        return 0.0;
+    }
+    let h = v + l;
+    let h_len = dot(h, h);
+    if (h_len <= MX_FLOAT_EPS) {
+        return 0.0;
+    }
+    let hn = h * inverseSqrt(h_len);
+    if (hn.z <= 0.0 || dot(v, hn) <= 0.0) {
+        return 0.0;
+    }
+    let vz = max(v.z, MX_FLOAT_EPS);
+    return mx_ggx_ndf(hn, alpha) * mx_ggx_smith_g1_aniso(v, alpha) / (4.0 * vz);
+}
+
 // Height-correlated Smith masking-shadowing (isotropic only; MaterialX has no anisotropic form).
 fn mx_ggx_smith_g2(n_dot_l: f32, n_dot_v: f32, alpha: f32) -> f32 {
     let alpha2 = mx_square(alpha);
@@ -262,11 +322,48 @@ fn mx_ggx_dir_albedo_scalar(n_dot_v: f32, alpha: f32, f0: f32, f90: f32) -> f32 
     return mx_ggx_dir_albedo(n_dot_v, alpha, vec3<f32>(f0), vec3<f32>(f90)).x;
 }
 
+// Directional albedo of single-scatter GGX under the exact dielectric Fresnel. MaterialX uses
+// F0 A + F90 B, a Schlick shape the dielectric does not follow: 2 % high at normal incidence and
+// up to 20 % low at 60 degrees for a smooth surface (n·v 0.5, alpha 0.04, index 1.5; measured
+// by quadrature). The lobe's Fresnel-weighted albedo is its Fresnel-free albedo A + B (the same
+// fit) times the exact Fresnel at one effective angle, which depends on n·v and alpha only
+// (within 0.01 across indices 1.1 to 2.5) and is fitted below by least squares on the quadrature
+// albedo for indices 1.1, 1.33, 1.5, 2 and 2.5 (mean error 1.6 %, worst 10 % at n·v 0.05; the
+// MaterialX form: 6.8 % and 24 %). It equals n·v at alpha 0, the mirror.
+fn mx_dielectric_fresnel_angle(n_dot_v: f32, alpha: f32) -> f32 {
+    let x = n_dot_v;
+    let s = sqrt(max(alpha, 0.0));
+    let g1 = 0.11022 + x * (-2.1376 + x * (4.6566 + x * -2.7828));
+    let g2 = 1.3402 + x * (1.4957 + x * (-9.5977 + x * 6.7354));
+    let g3 = -0.98216 + x * (0.17079 + x * (4.765 + x * -3.9067));
+    return clamp(x + s * (g1 + s * (g2 + s * g3)), 0.001, 1.0);
+}
+
+fn mx_ggx_dir_albedo_dielectric(n_dot_v: f32, alpha: f32, ior: f32) -> f32 {
+    let ab = mx_ggx_dir_albedo_ab(n_dot_v, alpha);
+    return (ab.x + ab.y) * mx_fresnel_dielectric(mx_dielectric_fresnel_angle(n_dot_v, alpha), max(ior, 1.0));
+}
+
 // ---------------------------------------------------------------------------------------------
 // IOR conversions and Fresnel.
 // ---------------------------------------------------------------------------------------------
 fn mx_ior_to_f0(ior: f32) -> f32 {
     return mx_square((ior - 1.0) / (ior + 1.0));
+}
+
+// Grazing reflectance of the Schlick-form dielectric whose cosine-weighted average equals the
+// dielectric's own. MaterialX takes 1 here for every IOR, which is right near 1.5 and wrong as the
+// IOR approaches 1: a surface with no specular still lost up to 15 % of its diffuse light at n·v
+// 0.08 to a lobe whose Fresnel is exactly zero. The average of the exact Fresnel is Egan and
+// Hilgeman's polynomial for the internal reflectance (accurate to about 0.002 over 1 to 3) mapped
+// to external incidence by the radiance scaling 1 - eta^2 (1 - internal); the Schlick average is
+// f0 + (f90 - f0) / 21.
+fn mx_dielectric_f90(ior: f32) -> f32 {
+    let eta = max(ior, 1.0);
+    let f0 = mx_ior_to_f0(eta);
+    let inner = min(-1.440 / (eta * eta) + 0.710 / eta + 0.668 + 0.0636 * eta, 1.0);
+    let outer = 1.0 - eta * eta * (1.0 - inner);
+    return clamp(f0 + 21.0 * (outer - f0), f0, 1.0);
 }
 
 fn mx_f0_to_ior(f0: f32) -> f32 {
@@ -507,8 +604,7 @@ fn mx_ggx_dir_albedo_fd(n_dot_v: f32, alpha: f32, fd: MxFresnelData) -> vec3<f32
         let rough_dir_albedo = mx_ggx_dir_albedo(n_dot_v, alpha, f0, vec3<f32>(1.0));
         return mix(mirror_dir_albedo, rough_dir_albedo, sqrt(alpha));
     } else if (fd.model == MX_FRESNEL_MODEL_DIELECTRIC) {
-        let f0 = mx_ior_to_f0(fd.ior.x);
-        return mx_ggx_dir_albedo(n_dot_v, alpha, vec3<f32>(f0), vec3<f32>(1.0));
+        return vec3<f32>(mx_ggx_dir_albedo_dielectric(n_dot_v, alpha, fd.ior.x));
     } else if (fd.model == MX_FRESNEL_MODEL_CONDUCTOR) {
         let f0 = mx_fresnel_conductor(1.0, fd.ior, fd.extinction);
         return mx_ggx_dir_albedo(n_dot_v, alpha, f0, vec3<f32>(1.0));
@@ -524,6 +620,9 @@ fn mx_fresnel_average(fd: MxFresnelData) -> vec3<f32> {
     var f90 = vec3<f32>(1.0);
     if (fd.model == MX_FRESNEL_MODEL_SCHLICK && !fd.airy) {
         f90 = fd.f90;
+    }
+    if (fd.model == MX_FRESNEL_MODEL_DIELECTRIC && !fd.airy) {
+        f90 = vec3<f32>(mx_dielectric_f90(fd.ior.x));
     }
     return f0 + (f90 - f0) * 0.047619047619047616;
 }

@@ -218,12 +218,39 @@ pub fn mx_ggx_dir_albedo_scalar(n_dot_v: f32, alpha: f32, f0: f32, f90: f32) -> 
     mx_ggx_dir_albedo(n_dot_v, alpha, Vec3::splat(f0), Vec3::splat(f90)).x
 }
 
+/// See `mx_dielectric_fresnel_angle` in microfacet.wesl.
+pub fn mx_dielectric_fresnel_angle(n_dot_v: f32, alpha: f32) -> f32 {
+    let x = n_dot_v;
+    let s = alpha.max(0.0).sqrt();
+    let g1 = 0.11022 + x * (-2.1376 + x * (4.6566 + x * -2.7828));
+    let g2 = 1.3402 + x * (1.4957 + x * (-9.5977 + x * 6.7354));
+    let g3 = -0.98216 + x * (0.17079 + x * (4.765 + x * -3.9067));
+    (x + s * (g1 + s * (g2 + s * g3))).clamp(0.001, 1.0)
+}
+
+/// Directional albedo of single-scatter GGX under the exact dielectric Fresnel (see
+/// `mx_ggx_dir_albedo_dielectric` in microfacet.wesl).
+pub fn mx_ggx_dir_albedo_dielectric(n_dot_v: f32, alpha: f32, ior: f32) -> f32 {
+    let ab = mx_ggx_dir_albedo_ab(n_dot_v, alpha);
+    (ab.x + ab.y) * mx_fresnel_dielectric(mx_dielectric_fresnel_angle(n_dot_v, alpha), ior.max(1.0))
+}
+
 // ---------------------------------------------------------------------------------------------
 // IOR conversions and Fresnel.
 // ---------------------------------------------------------------------------------------------
 
 pub fn mx_ior_to_f0(ior: f32) -> f32 {
     mx_square((ior - 1.0) / (ior + 1.0))
+}
+
+/// Grazing reflectance of the Schlick-form dielectric whose cosine-weighted average equals the
+/// dielectric's own (see `mx_dielectric_f90` in microfacet.wesl).
+pub fn mx_dielectric_f90(ior: f32) -> f32 {
+    let eta = ior.max(1.0);
+    let f0 = mx_ior_to_f0(eta);
+    let inner = (-1.440 / (eta * eta) + 0.710 / eta + 0.668 + 0.0636 * eta).min(1.0);
+    let outer = 1.0 - eta * eta * (1.0 - inner);
+    (f0 + 21.0 * (outer - f0)).clamp(f0, 1.0)
 }
 
 pub fn mx_f0_to_ior(f0: f32) -> f32 {
@@ -499,8 +526,7 @@ pub fn mx_ggx_dir_albedo_fd(n_dot_v: f32, alpha: f32, fd: &MxFresnelData) -> Vec
         let rough_dir_albedo = mx_ggx_dir_albedo(n_dot_v, alpha, f0, Vec3::ONE);
         mix3(mirror_dir_albedo, rough_dir_albedo, alpha.sqrt())
     } else if fd.model == MX_FRESNEL_MODEL_DIELECTRIC {
-        let f0 = mx_ior_to_f0(fd.ior.x);
-        mx_ggx_dir_albedo(n_dot_v, alpha, Vec3::splat(f0), Vec3::ONE)
+        Vec3::splat(mx_ggx_dir_albedo_dielectric(n_dot_v, alpha, fd.ior.x))
     } else if fd.model == MX_FRESNEL_MODEL_CONDUCTOR {
         let f0 = mx_fresnel_conductor(1.0, fd.ior, fd.extinction);
         mx_ggx_dir_albedo(n_dot_v, alpha, f0, Vec3::ONE)
@@ -517,6 +543,9 @@ pub fn mx_fresnel_average(fd: &MxFresnelData) -> Vec3 {
     let mut f90 = Vec3::ONE;
     if fd.model == MX_FRESNEL_MODEL_SCHLICK && !fd.airy {
         f90 = fd.f90;
+    }
+    if fd.model == MX_FRESNEL_MODEL_DIELECTRIC && !fd.airy {
+        f90 = Vec3::splat(mx_dielectric_f90(fd.ior.x));
     }
     f0 + (f90 - f0) * 0.047619047619047616
 }

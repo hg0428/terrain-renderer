@@ -2,18 +2,29 @@
 // allocation, page drawing and lookups). Mirrored in Rust by `lighting::vsm`. No bindings here:
 // each user declares its own.
 //
-// A clipmap is one directional light's shadow for one camera view: `level_count` levels of
-// 128 × 128 pages of 128² texels, centred on the camera, texels doubling per level. The light's
-// axes and the page grid are fixed to an anchor at rest with the receivers, so a page keeps its
-// place (and its contents) while the camera moves. A page-table entry is addressed by its page
-// coordinates modulo 128 (toroidally), so a window that slides by a page reuses every other entry.
+// A virtual map is one shadow projection of one light for one camera view: a descriptor
+// (`VsmMap`) and a chain of levels (`VsmLevel`, in `vsm_levels` from the map's first level),
+// each a grid of pages of 128² texels with its own run of page-table entries. Both live in
+// runtime-sized storage arrays, so the number of maps is limited only by the page-table budget.
+// A clipmap (`VSM_KIND_CLIPMAP`, a directional light) has `level_count` levels of 128 × 128
+// pages centred on the camera, texels doubling per level. The light's axes and the page grid
+// are fixed to an anchor at rest with the receivers, so a page keeps its place (and its
+// contents) while the camera moves. A level's page-table entry is addressed by its page
+// coordinates modulo the level's width (toroidally), so a window that slides by a page reuses
+// every other entry; a level whose grid doesn't slide has origin 0 and the modulo does nothing.
+// A perspective face (`VSM_KIND_FACE`, a local light) is a pinhole view from the light along
+// one axis: a level is a fixed grid of (128 >> level)² pages covering the face's tangent range,
+// texels doubling per level, depth stored reversed as near / z. Its levels' `cam` is the
+// face's centre texel, `texel` the tangent of one texel (a texel is that times the distance
+// along the axis wide) and `depth_range` the near distance. A light has up to six faces, which
+// are consecutive maps; a receiver reads the one its dominant axis from the light selects.
 
 const VSM_PAGE: u32 = 128u;            // texels per page side
-const VSM_WINDOW: i32 = 128;           // pages per level window side
-const VSM_LEVEL_ENTRIES: u32 = 16384u; // page-table entries per level
-const VSM_MAX_LEVELS: u32 = 16u;
-const VSM_MAX_CLIPMAPS: u32 = 4u;
-const VSM_NO_CLIPMAP: u32 = 0xffffffffu;
+const VSM_WINDOW: i32 = 128;           // pages per clipmap level's window side
+const VSM_MAX_LEVELS: u32 = 16u;       // levels per map at most
+const VSM_NO_CLIPMAP: u32 = 0xffffffffu; // a light record's map when it has no shadows
+const VSM_KIND_CLIPMAP: u32 = 0u;      // orthographic levels whose windows slide with the camera
+const VSM_KIND_FACE: u32 = 1u;         // a perspective face of a local light: fixed grids, nothing slides
 // Texels around a lookup that its filter may read (marking asks for the pages under them).
 const VSM_FILTER_REACH: f32 = 6.0;
 
@@ -37,6 +48,10 @@ struct VsmLevel {
     depth_range: f32,      // metres of light-space z spanned by depth 0..1
     z_page: i32,           // the camera's light-space z from the anchor: whole page widths...
     z_in_page: f32,        // ...plus metres, in [0, one page width)
+    entry_base: u32,       // first page-table entry of this level
+    pages: u32,            // page-grid width: pages × pages entries from `entry_base`
+    map: u32,              // the map this level belongs to
+    kind: u32,             // VSM_KIND_*, the map's
 }
 
 // Page widths below the camera's a new page's depth base is set: a pixel picks a level whose
@@ -44,32 +59,31 @@ struct VsmLevel {
 // window of the camera along the light.
 const VSM_BASE_DROP: i32 = 32;
 
-// A clipmap's own parameters, loaded on their own: a shader reads these and the one level it
-// needs (`vsm_params.clipmaps[i].levels[l]`), never a copy of the whole clipmap, which a
-// dynamically indexed level array would force into slow per-thread memory.
-struct VsmClip {
+// A map's own parameters, loaded on their own: a shader reads this descriptor
+// (`vsm_params.maps[m]`) and the one level it needs (`vsm_levels[map.first_level + l]`), never
+// a copy of every level, which a dynamically indexed array would force into slow per-thread
+// memory.
+struct VsmMap {
     rows: array<vec4f, 3>, // render axes → light axes: x, y across the light, z toward it
+    kind: u32,             // VSM_KIND_*
     view: u32,
     level_count: u32,
-    entry_base: u32,       // first page-table entry of level 0
+    first_level: u32,      // index of level 0 in `vsm_levels`
     lod_scale: f32,        // log2(distance × lod_scale) is the level whose texel matches a pixel
     filter_levels: u32,    // coarser levels each pixel also asks for (filtering, penumbrae)
     coarse_from: u32,      // levels from here up ask for the pages around the camera
     coarse_radius: u32,    // in pages
     record: u32,           // the light record it shadows
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
-    _pad3: u32,
-}
-
-struct VsmClipmap {
-    clip: VsmClip,
-    levels: array<VsmLevel, 16>,
+    reach: f32,            // face: metres from the light past which nothing is lit (no pixel asks for a page there)
+    faces: u32,            // face: how many consecutive maps (this one first, when a record names it) belong to the light
+    dominant: f32,         // face: a receiver belongs to it while |x|, |y| <= dominant × distance along its axis
 }
 
 struct VsmHeader {
-    clipmap_count: u32,
+    map_count: u32,
+    level_count: u32,      // levels of every map; entry bases rise with the level index
+    used_entries: u32,     // page-table entries the levels use (the end of the last map's run; runs may leave gaps)
+    entries: u32,          // page-table entries the table holds; each entry's frame stamp follows them all
     pool_pages: u32,       // physical pages
     pool_row: u32,         // physical pages per pool row
     pool_texels: u32,      // the pool's side in texels
@@ -77,15 +91,23 @@ struct VsmHeader {
     retain: u32,           // frames an unrequested page is kept
     max_draws: u32,        // pages drawn per frame at most (the rest wait)
     flags: u32,            // VSM_CACHE
-    entries: u32,          // page-table entries; each entry's frame stamp follows them all
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
 struct VsmParams {
     header: VsmHeader,
-    clipmaps: array<VsmClipmap, 4>,
+    maps: array<VsmMap>,
+}
+
+// A page listed for drawing this frame (`vsm_info[k]` for the k-th rectangle of the list).
+struct VsmDraw {
+    physical: u32,         // the physical page
+    level: u32,            // index into `vsm_levels`
+    page: vec2i,           // the page's coordinates in the level's grid
+    base: i32,             // its depth base
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 // Counters in front of the free-page stack (u32 words).
@@ -103,13 +125,30 @@ const VSM_PEAK_PENDING: u32 = 13u; // most pages left for later in one frame sin
 const VSM_BIAS_COPY: u32 = 14u;    // this frame's level bias (f32 bits), for statistics
 const VSM_STACK: u32 = 16u;     // the stack
 
-fn vsm_light(c: VsmClip, p: vec3f) -> vec3f {
-    return vec3f(dot(c.rows[0].xyz, p), dot(c.rows[1].xyz, p), dot(c.rows[2].xyz, p));
+// A render-space position in the map's light axes: a clipmap's are a rotation, a face's also
+// move the origin to the light (`rows[i].w`, zero for a clipmap).
+fn vsm_light(c: VsmMap, p: vec3f) -> vec3f {
+    return vec3f(dot(c.rows[0].xyz, p) + c.rows[0].w, dot(c.rows[1].xyz, p) + c.rows[1].w, dot(c.rows[2].xyz, p) + c.rows[2].w);
+}
+
+// A render-space direction in the map's light axes.
+fn vsm_light_dir(c: VsmMap, v: vec3f) -> vec3f {
+    return vec3f(dot(c.rows[0].xyz, v), dot(c.rows[1].xyz, v), dot(c.rows[2].xyz, v));
 }
 
 // The level (fractional) whose texel matches a pixel at `distance` metres from the camera.
-fn vsm_level_f(c: VsmClip, distance: f32) -> f32 {
+fn vsm_level_f(c: VsmMap, distance: f32) -> f32 {
     return log2(max(distance * c.lod_scale, 1e-30));
+}
+
+// The same for a point at light-space `lp` of any map: a face's texel grows with the distance
+// from the light and shrinks off its axis (see `vsm_texel_metres`), so the level falls as the
+// receiver moves away from the light.
+fn vsm_map_level_f(c: VsmMap, distance: f32, lp: vec3f) -> f32 {
+    if c.kind == VSM_KIND_FACE {
+        return log2(max(distance * c.lod_scale * length(lp) / max(lp.z * lp.z, 1e-30), 1e-30));
+    }
+    return vsm_level_f(c, distance);
 }
 
 // Where the page table keeps the level bias every pixel adds to its level (f32 bits, ≥ 0):
@@ -120,21 +159,33 @@ fn vsm_bias_word(h: VsmHeader) -> u32 {
     return 5u * h.entries;
 }
 
-// Light-space xy (metres from the camera) → window texel coordinates at a level.
+// Light-space xy (metres from the camera) → window texel coordinates at a clipmap level.
 fn vsm_texel(lv: VsmLevel, lxy: vec2f) -> vec2f {
     return lxy / lv.texel + lv.cam;
 }
 
-// Window texel → window page, or (-1, -1) outside the window.
-fn vsm_window_page(texel: vec2f) -> vec2i {
-    let p = vec2i(floor(texel / f32(VSM_PAGE)));
-    if any(p < vec2i(0)) || any(p >= vec2i(VSM_WINDOW)) { return vec2i(-1); }
-    return p;
+// A light-space position (metres) → window texel coordinates at a level of any kind. A face
+// needs the point in front of its apex (z < 0).
+fn vsm_map_texel(lv: VsmLevel, lp: vec3f) -> vec2f {
+    if lv.kind == VSM_KIND_FACE {
+        return lp.xy / (-lp.z * lv.texel) + lv.cam;
+    }
+    return vsm_texel(lv, lp.xy);
 }
 
-fn vsm_entry(c: VsmClip, level: u32, page: vec2i) -> u32 {
-    let slot = ((page % VSM_WINDOW) + VSM_WINDOW) % VSM_WINDOW;
-    return c.entry_base + level * VSM_LEVEL_ENTRIES + u32(slot.y) * u32(VSM_WINDOW) + u32(slot.x);
+// Metres across one texel of a level at light-space `lp`, across the ray from the light (the
+// way a penumbra's width is measured). A face's texel is a step of one tangent unit: at angle θ
+// off the axis it subtends texel × cos²θ, so it is texel × z × cosθ wide, z the distance along
+// the axis and cosθ = z / |lp|.
+fn vsm_texel_metres(lv: VsmLevel, lp: vec3f) -> f32 {
+    return select(lv.texel, lv.texel * lp.z * lp.z / max(length(lp), 1e-30), lv.kind == VSM_KIND_FACE);
+}
+
+// The page-table entry of a level's page: its coordinates modulo the level's width.
+fn vsm_entry(lv: VsmLevel, page: vec2i) -> u32 {
+    let w = i32(lv.pages);
+    let slot = ((page % w) + w) % w;
+    return lv.entry_base + u32(slot.y) * lv.pages + u32(slot.x);
 }
 
 // The physical page's first texel in the pool.
@@ -156,5 +207,10 @@ fn vsm_depth(lv: VsmLevel, z: f32, base: i32) -> f32 {
 
 // Light-space z (metres from the camera) of a stored depth in a page with depth base `base`.
 fn vsm_depth_z(lv: VsmLevel, depth: f32, base: i32) -> f32 {
+    if lv.kind == VSM_KIND_FACE {
+        // Reversed projective depth near / z, back to z toward the light (−distance along the
+        // axis). Nothing drawn (0) is infinitely far.
+        return -lv.depth_range / max(depth, 1e-30);
+    }
     return depth * lv.depth_range - vsm_above_base(lv, base);
 }

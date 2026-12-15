@@ -50,11 +50,15 @@ const USAGE: &str = concat!(
     "Add --path-trace SAMPLES to a terrain --shot for the reference path tracer: the settled cut is frozen,\n",
     "traced to SAMPLES paths per pixel, and saved with FILE.pathtrace.f32 (linear radiance and error).\n",
     "Add --linear to a --shot to also save the raster's linear radiance (nits, before bloom and tonemap) as FILE.radiance.f32.\n",
-    "Use --vsm to shadow the sun with virtual shadow maps instead of cascades (planet scenes; the material sandbox has no lighting shadows).\n",
-    "Use --hide-light-terms LIST (direct-diffuse, direct-specular, sky-diffuse, sky-specular, terrain-fill) to leave surface lighting terms out of a terrain capture.\n",
+    "Use --hide-light-terms LIST (direct-diffuse, direct-specular, sky-diffuse, sky-specular, terrain-fill) to leave surface lighting terms out of a terrain capture;\n",
+    "the timing diagnostics shadow-lookup, shadow-filter, shadow-blend and shadow-coarse leave out the sun shadow lookup or parts of it. --vsm-uncached redraws every requested shadow page every frame (a measurement switch).\n",
+    "--vsm-pool TEXELS and --vsm-table ENTRIES set the virtual shadow page pool's side and page-table budget (pool pressure tests).\n",
+    "Diagnostic modes for a terrain --shot (README, Frame diagnostics): --vsm-stats reads the shadow and light-cluster counters after every frame, --frame-passes times every pass of every frame, --terrain-cut VIEW (with --terrain-replay) cuts the camera to that view's pose and back.\n",
     "Use --sun-azimuth DEG and --sun-elevation DEG to override a terrain view's sun direction.\n",
     "Use --snow-form KEY=VALUE,... to give snow surface forms where the terrain carries none: azimuth (degrees from north of the long axis; omit for isotropic), elongation, rms_mm, wavelength_m, hurst, crest (-1..1), presence (0..1], regularity (0..1).\n",
-    "Path options: --path-bounces N (default 6), --path-direct (sun at the first hit only; no sky, which arrives only through bounces), --path-no-sky, --path-no-sun.",
+    "Path options: --path-bounces N (default 32), --path-seed N (default 0; vary for independent trials), --path-direct (sun only, no sky and no bounces), --path-no-sky, --path-no-sun.\n",
+    "--path-trace uses world geometry (the cut, a resident skirt, and coarser resident tiles). --path-match traces only the camera cut.\n",
+    "If world tiles are still loading after the wait, the capture fails instead of saving a partial reference. --path-partial traces the resident tiles and records geometry_status partial.",
 );
 
 struct Options {
@@ -75,7 +79,19 @@ struct Options {
     shadows: bool,
     max_drawn_error_pixels: Option<f64>,
     pass_times: bool,
+    /// `--vsm-stats`: read the virtual shadow and light-cluster counters after every frame of a
+    /// terrain replay or flight (each read waits for the GPU).
+    vsm_stats: bool,
+    /// `--frame-passes`: one submission per pass for every frame of a terrain replay or flight,
+    /// so each frame has per-pass GPU times (the frame times are then not the shipped ones).
+    frame_passes: bool,
+    /// `--terrain-cut VIEW`: a terrain replay that cuts the camera to that view's pose, then back.
+    terrain_cut: Option<PathBuf>,
     path_trace: Option<trace::PathSettings>,
+    /// `--path-match`: trace the camera cut. Without it, `--path-trace` traces world geometry.
+    path_match: bool,
+    /// `--path-partial`: trace world geometry that still has tiles missing, and record it as partial.
+    path_partial: bool,
     /// `--linear`: also save the raster's linear radiance as `FILE.radiance.f32`.
     linear: bool,
     arguments: Vec<String>,
@@ -105,7 +121,12 @@ impl Options {
             shadows: true,
             max_drawn_error_pixels: None,
             pass_times: false,
+            vsm_stats: false,
+            frame_passes: false,
+            terrain_cut: None,
             path_trace: None,
+            path_match: false,
+            path_partial: false,
             linear: false,
             arguments: arguments.to_vec(),
         };
@@ -119,7 +140,9 @@ impl Options {
         let mut moss_override = None::<f32>;
         let mut no_snow = false;
         let mut hidden_light_terms = 0u32;
-        let mut virtual_shadows = false;
+        let mut vsm_uncached = false;
+        let mut vsm_pool = None::<u32>;
+        let mut vsm_table = None::<u32>;
         let mut snow_form = None::<material::snow::SnowFormGpu>;
         let mut sun_azimuth = None::<f64>;
         let mut sun_elevation = None::<f64>;
@@ -138,11 +161,19 @@ impl Options {
                 "--rock" => rock_override = Some(args.next().ok_or_else(value)?.clone()),
                 "--matte-rock" => matte_rock = true,
                 "--no-snow" => no_snow = true,
-                "--vsm" => virtual_shadows = true,
+                "--vsm-uncached" => vsm_uncached = true,
+                "--vsm-pool" | "--vsm-table" => {
+                    let raw = args.next().ok_or_else(value)?;
+                    let number: u32 = raw.parse().map_err(|_| format!("{arg}: {raw:?} is not a whole number"))?;
+                    if arg == "--vsm-pool" { vsm_pool = Some(number) } else { vsm_table = Some(number) }
+                }
+                "--vsm-stats" => options.vsm_stats = true,
+                "--frame-passes" => options.frame_passes = true,
+                "--terrain-cut" => options.terrain_cut = Some(args.next().ok_or_else(value)?.into()),
                 "--hide-light-terms" => {
                     for name in args.next().ok_or_else(value)?.split(',') {
                         hidden_light_terms |= lighting::light_terms::parse(name.trim()).ok_or_else(|| {
-                            format!("--hide-light-terms: unknown term {name:?}; use direct-diffuse, direct-specular, sky-diffuse, sky-specular or terrain-fill")
+                            format!("--hide-light-terms: unknown term {name:?}; use direct-diffuse, direct-specular, sky-diffuse, sky-specular, terrain-fill, shadow-lookup, shadow-filter, shadow-blend or shadow-coarse")
                         })?;
                     }
                 }
@@ -231,25 +262,32 @@ impl Options {
                         _ => options.size.1 = number,
                     }
                 }
-                "--path-trace" | "--path-bounces" => {
+                "--path-trace" | "--path-bounces" | "--path-seed" => {
                     let number = args
                         .next()
                         .ok_or_else(value)?
                         .parse::<u32>()
                         .map_err(|_| format!("{arg} needs an integer"))?;
                     if arg == "--path-trace" {
-                        if number == 0 {
-                            return Err("--path-trace needs at least one sample".into());
+                        if !(1..=1 << 24).contains(&number) {
+                            return Err("--path-trace needs between 1 and 16777216 samples".into());
                         }
                         path.target_samples = number;
                         path_requested = true;
                     } else {
-                        path.max_bounces = number;
+                        if arg == "--path-seed" {
+                            path.seed = number;
+                        } else {
+                            path.max_bounces = number;
+                        }
                         path_modifiers = true;
                     }
                 }
                 "--path-direct" => {
+                    // Sun only. Bounce 0 still samples the sky at the first hit and on misses
+                    // unless the sky is left out.
                     path.max_bounces = 0;
+                    path.no_sky = true;
                     path_modifiers = true;
                 }
                 "--path-no-sky" => {
@@ -258,6 +296,14 @@ impl Options {
                 }
                 "--path-no-sun" => {
                     path.no_sun = true;
+                    path_modifiers = true;
+                }
+                "--path-match" => {
+                    options.path_match = true;
+                    path_modifiers = true;
+                }
+                "--path-partial" => {
+                    options.path_partial = true;
                     path_modifiers = true;
                 }
                 "--linear" => options.linear = true,
@@ -279,6 +325,9 @@ impl Options {
             if options.terrain_replay || options.terrain_flight.is_some() {
                 return Err("--path-trace traces one fixed view; drop --terrain-replay and --terrain-flight.".into());
             }
+            if options.path_match && options.path_partial {
+                return Err("--path-partial is for world geometry. --path-match traces the camera cut.".into());
+            }
             options.path_trace = Some(path);
         }
         if options.shot.is_some() && options.frames.is_some() {
@@ -299,7 +348,12 @@ impl Options {
                 || moss_override.is_some()
                 || no_snow
                 || hidden_light_terms != 0
-                || virtual_shadows
+                || vsm_uncached
+                || vsm_pool.is_some()
+                || vsm_table.is_some()
+                || options.vsm_stats
+                || options.frame_passes
+                || options.terrain_cut.is_some()
                 || snow_form.is_some()
                 || sun_azimuth.is_some()
                 || sun_elevation.is_some()
@@ -315,6 +369,12 @@ impl Options {
         }
         if options.terrain_replay && (options.shot.is_none() || options.terrain_flight.is_some()) {
             return Err("--terrain-replay requires --shot and cannot run with --terrain-flight".into());
+        }
+        if options.terrain_cut.is_some() && (!options.terrain_replay || options.path_trace.is_some() || options.replay_every.is_some()) {
+            return Err("--terrain-cut is a --terrain-replay motion: no --path-trace or --replay-every.".into());
+        }
+        if (options.vsm_stats || options.frame_passes) && options.shot.is_none() {
+            return Err("--vsm-stats and --frame-passes record into a --shot capture's JSON.".into());
         }
         if options.replay_every.is_some() && !options.terrain_replay {
             return Err("--replay-every needs --terrain-replay".into());
@@ -346,7 +406,9 @@ impl Options {
             options.terrain_view.no_snow = true;
         }
         options.terrain_view.hidden_light_terms = hidden_light_terms;
-        options.terrain_view.virtual_shadows = virtual_shadows;
+        options.terrain_view.vsm_uncached = vsm_uncached;
+        options.terrain_view.vsm_pool_size = vsm_pool;
+        options.terrain_view.vsm_page_table_entries = vsm_table;
         options.terrain_view.snow_form = snow_form;
         if sun_azimuth.is_some() || sun_elevation.is_some() {
             if let Some(azimuth) = sun_azimuth {

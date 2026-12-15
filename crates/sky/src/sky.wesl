@@ -20,10 +20,14 @@ import gpu::pass_tex2d_array_sample_level;
 import render_core::view::{VIEW_HISTORY_VALID, VIEW_PREVIOUS_EQUALS_CURRENT, views};
 import lighting::atmosphere::atmosphere_raymarch;
 import lighting::cloud::{CloudEval, CloudLayerGpu, cloud_composite_sky, cloud_layer_eval};
-import shaders::atmosphere::{ATM_FRAC_1_PI, Atmosphere, ray_intersects_ground, ray_segment};
+import lighting::fog::{
+    FogLayerGpu, fog_albedo, fog_altitude, fog_ceiling_m, fog_column_above, fog_column_between, fog_enabled, fog_optical_depth, fog_phase, fog_phase_order,
+    fog_sample_phase, fog_transmittance_to_space,
+};
+import shaders::atmosphere::{ATM_FRAC_1_PI, Atmosphere, ray_intersects_ground, ray_segment, ray_sphere_intersect};
 import lighting::lights::{
     LIGHT_TRANSMITTED, NO_ATMOSPHERE, AtmosphereView, atmospheres, light_range, light_ranges,
-    light_records, multiscattering_luts, shadow_visibility, sun_transmittance, transmittance_luts,
+    light_records, light_volume_visibility, multiscattering_luts, sun_transmittance, transmittance_luts,
 };
 import sky::map::{
     aerial_path_max, aerial_path_start, aerial_range, aerial_slice_coord_path,
@@ -35,10 +39,7 @@ struct SkyDraw {
     slices: u32,
     steps: u32,
     horizon_direct_width: f32,
-    fog_density: f32,
-    fog_top_m: f32,
-    fog_falloff_m: f32,
-    fog_min_dist_m: f32,
+    fog: FogLayerGpu,
     cloud: CloudLayerGpu,
 }
 var<immediate> sky_draw: SkyDraw;
@@ -286,6 +287,50 @@ fn sample_aerial(view: u32, uv: vec2f, distance: f32, up: vec3f, r: f32, atm: At
     return AerialSample(max(luminance, vec3f(0.0)), clamp(transmittance, vec3f(0.0), vec3f(1.0)));
 }
 
+const FOG_TERMS: u32 = 5u; // TMPDEBUG
+const FOG_STEPS: u32 = 12u;
+const FOG_SKY_DIRS: u32 = 8u;
+const FOG_MEAN_DIRS: u32 = 8u;
+
+// Six-point Gauss-Legendre rule on [0, 1].
+const GL_X = array<f32, 6>(0.0337652429, 0.1693953068, 0.3806904070, 0.6193095930, 0.8306046932, 0.9662347571);
+const GL_W = array<f32, 6>(0.0856622462, 0.1803807865, 0.2339569673, 0.2339569673, 0.1803807865, 0.0856622462);
+
+// The mean over the directions on one side of a plane-parallel layer of the transmittance to its
+// edge through vertical optical depth `column`: the exponential integral E2(column), which is
+// also the fraction of isotropic light that crosses the layer instead of scattering.
+fn fog_exponential_integral(column: f32) -> f32 {
+    var sum = 0.0;
+    for (var i = 0u; i < 6u; i++) {
+        sum += GL_W[i] * exp(-column / GL_X[i]);
+    }
+    return sum;
+}
+
+// Mean intensity at a point of light that has scattered once, per unit of the isotropic first-scatter
+// emission the sun's beam leaves there (emission 1 at the point, falling with the beam's depth in the
+// layer as exp(-optical depth / mu_sun)): the arrival of that emission along rays up and down, in
+// closed form for each direction and integrated over the polar cosine with six nodes.
+// `column_up` and `column_down` are the vertical optical depths from the point to space and to the
+// medium's bottom; the beam's emission above the point is larger by exp(column / mu_sun).
+fn fog_sun_arrival(column_up: f32, column_down: f32, mu_sun: f32) -> f32 {
+    var sum = 0.0;
+    for (var i = 0u; i < 6u; i++) {
+        let mu = GL_X[i];
+        // From above: emission exp((column_up - tau') / mu_sun) along the path to the top.
+        let a = clamp(column_up * (1.0 / mu_sun - 1.0 / mu), -80.0, 60.0);
+        let ratio = mu / mu_sun - 1.0;
+        var up = column_up / mu_sun;
+        if abs(ratio) > 1.0e-3 {
+            up = (exp(a) - 1.0) / ratio;
+        }
+        // From below: emission exp(-(tau' - tau) / mu_sun) along the path to the bottom.
+        let down = (1.0 - exp(-column_down * (1.0 / mu_sun + 1.0 / mu))) / (1.0 + mu / mu_sun);
+        sum += GL_W[i] * (up + down);
+    }
+    return 0.5 * sum;
+}
+
 @fragment
 fn sky_fs(in: SkyVertex) -> SkyOut {
     let view = sky_draw.view;
@@ -313,6 +358,9 @@ fn sky_fs(in: SkyVertex) -> SkyOut {
     // volume, whose march stopped at the surface so the shaded colour stays the caller's.
     var inscatter = vec3f(0.0);
     var transmittance = vec3f(1.0);
+    // Whether the air was marched directly (the grazing band and the limb), where the aerial
+    // volume is not a good reconstruction at distances short of the end of the ray.
+    var aerial_direct = false;
     if has_atmosphere {
         let atm = atmospheres.params[av.atmosphere];
         let mu = dot(direction, av.up);
@@ -330,6 +378,7 @@ fn sky_fs(in: SkyVertex) -> SkyOut {
                 let direct_mu = sky_draw.horizon_direct_width * horizon_sine;
                 if av.r > atm.top_radius + 1.0 && abs(mu - horizon_mu) < direct_mu {
                     let direct = march_aerial_direct(view, av.atmosphere, atm, av.up * av.r, direction, 1e30, true);
+                    aerial_direct = true;
                     inscatter = direct.luminance;
                     transmittance = direct.transmittance;
                 } else {
@@ -349,6 +398,7 @@ fn sky_fs(in: SkyVertex) -> SkyOut {
             let grazing = ray_intersects_ground(atm, av.r, mu) && mu > horizon_mu - direct_mu;
             if grazing {
                 let aerial = march_aerial_direct(view, av.atmosphere, atm, av.up * av.r, direction, distance, false);
+                aerial_direct = true;
                 inscatter = aerial.luminance;
                 transmittance = aerial.transmittance;
             } else {
@@ -422,91 +472,153 @@ fn sky_fs(in: SkyVertex) -> SkyOut {
     }
 
     let pre_exposure = views[view].exposure.x;
-    // Optional world-space valley inversion fog integrated with aerial perspective.
-    if has_atmosphere && sky_draw.fog_density > 0.0 && depth > 0.0 {
+    // The fog layer (`lighting::fog`) between the camera and the surface (or the sky). The march
+    // is single scattering at each step with the sun, the sky and the second-order estimate below,
+    // composed with the air so each is attenuated by the other: the aerial volume gives the air's
+    // inscatter and transmittance where the fog starts and ends.
+    if has_atmosphere && fog_enabled(sky_draw.fog) {
         let atm = atmospheres.params[av.atmosphere];
-        let surface_dist = min(length(pixel_position(view, ndc, depth)), 140000.0);
-        let cam_pos = av.up * av.r;
-        let top_r = atm.bottom_radius + sky_draw.fog_top_m + sky_draw.fog_falloff_m * 2.5;
-        // Quick sphere intersection with the inversion ceiling: rays staying above it do zero work.
-        let b = dot(cam_pos, direction);
-        let c = dot(cam_pos, cam_pos) - top_r * top_r;
-        let disc = b * b - c;
-        if disc > 0.0 {
-            let sq = sqrt(disc);
-            let t0 = max(sky_draw.fog_min_dist_m, max(0.0, -b - sq));
-            let t1 = min(surface_dist, -b + sq);
-            if t1 > t0 {
-                let steps = 12u;
-                let dt = (t1 - t0) / f32(steps);
-                // Interleaved gradient noise per pixel + temporal index for smooth TAA integration.
-                let p_ign = in.position.xy + 5.588238 * f32(views[view].ids.x & 63u);
-                let jitter = fract(52.9829189 * fract(dot(p_ign, vec2f(0.06711056, 0.00583715))));
+        let fog = sky_draw.fog;
+        let mu_view = dot(direction, av.up);
+        var t_end = 1.0e30;
+        if depth > 0.0 {
+            t_end = min(length(pixel_position(view, ndc, depth)), 1.0e30);
+        } else if ray_intersects_ground(atm, av.r, mu_view) {
+            t_end = ray_sphere_intersect(av.r, mu_view, atm.bottom_radius).x;
+        }
+        let shell = ray_sphere_intersect(av.r, mu_view, atm.bottom_radius + fog_ceiling_m(fog));
+        let t0 = max(shell.x, 0.0);
+        let t1 = min(shell.y, t_end);
+        if shell.y > 0.0 && t1 > t0 {
+            let dt = (t1 - t0) / f32(FOG_STEPS);
+            // Interleaved gradient noise per pixel + temporal index for smooth TAA integration.
+            let p_ign = in.position.xy + 5.588238 * f32(views[view].ids.x & 63u);
+            let jitter = fract(52.9829189 * fract(dot(p_ign, vec2f(0.06711056, 0.00583715))));
+            let albedo = fog_albedo(fog);
 
-                // Sun lighting & HG phase for the primary transmitted directional light.
-                var sun_dir = av.up;
-                var sun_illum = vec3f(0.0);
-                var sun_idx = 0xffffffffu;
-                let lrange = light_range(view);
-                for (var li = lrange.x; li < lrange.x + lrange.y; li += 1u) {
-                    let rec = light_records[li];
-                    if (rec.flags & LIGHT_TRANSMITTED) != 0u {
-                        sun_dir = rec.toward;
-                        sun_illum = rec.illuminance * sun_transmittance(view, vec3f(0.0), rec.toward, rec.angular_radius);
-                        sun_idx = li;
-                        break;
-                    }
+            var a0 = AerialSample(vec3f(0.0), vec3f(1.0));
+            var a1 = AerialSample(inscatter, transmittance);
+            if aerial_direct {
+                if t0 > 0.0 {
+                    a0 = march_aerial_direct(view, av.atmosphere, atm, av.up * av.r, direction, t0, false);
                 }
-                let cos_theta = dot(direction, sun_dir);
-                let g = 0.65;
-                let g2 = g * g;
-                let phase_hg = (1.0 - g2) / (4.0 * 3.14159265 * pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1e-3), 1.5));
-                let phase_iso = 0.25 * ATM_FRAC_1_PI;
-                let phase = mix(phase_iso, phase_hg, 0.58);
-                // Luminous alpine water-droplet inversion mist: bright silvery-white where sunlit,
-                // cool alpine sky-blue where mountain ridges cast shadows into the valley.
-                let cool_sun = sun_illum * vec3f(0.92, 0.98, 1.06);
-                let sky_fill = vec3f(0.62, 0.80, 1.0) * max(dot(sun_dir, av.up), 0.14) * 96000.0;
-
-                var fog_t = 1.0;
-                var fog_L = vec3f(0.0);
-                for (var s = 0u; s < steps; s++) {
-                    let t = t0 + (f32(s) + jitter) * dt;
-                    let pos_render = direction * t;
-                    let pos = cam_pos + pos_render;
-                    let alt = length(pos) - atm.bottom_radius;
-                    // Gentle two-octave inversion-top billow so the mist ceiling looks like a real
-                    // alpine sea of clouds rather than a flat horizontal slab.
-                    let b1 = sin(pos.x * 0.00023 + pos.z * 0.00017) * cos(pos.y * 0.00019 - pos.x * 0.00013);
-                    let b2 = sin(pos.x * 0.00059 - pos.y * 0.00047) * cos(pos.z * 0.00053 + pos.y * 0.00031);
-                    let billow_m = (b1 * 0.65 + b2 * 0.35) * (sky_draw.fog_falloff_m * 0.42);
-                    let z_rel = (alt - (sky_draw.fog_top_m + billow_m)) / sky_draw.fog_falloff_m;
-                    let h_profile = 1.0 / (1.0 + exp(clamp(z_rel * 3.4, -12.0, 12.0)));
-                    let wisp = 0.84 + 0.16 * b1;
-                    let sigma = sky_draw.fog_density * h_profile * wisp;
-                    if sigma > 1e-7 {
-                        let depth_below_top = max(sky_draw.fog_top_m + billow_m - alt, 0.0);
-                        let sun_atten = exp(-sky_draw.fog_density * depth_below_top / max(dot(sun_dir, av.up), 0.15) * 0.32);
-                        // Sample terrain shadow cascades so mountain ridges cast real volumetric shadows
-                        // into the valley mist while sunlit fog tops stay luminous.
-                        var sun_vis = 1.0;
-                        if sun_idx != 0xffffffffu {
-                            sun_vis = shadow_visibility(light_records[sun_idx], pos_render, vec3f(0.0), t, true);
-                        }
-                        let lit_sun = cool_sun * (sun_atten * mix(0.16, 1.0, sun_vis));
-                        let multi_scatter = (lit_sun * 0.42 + sky_fill * (0.85 + 0.25 * sun_vis)) * ATM_FRAC_1_PI;
-                        let scatter = sigma * (lit_sun * phase + multi_scatter);
-                        let step_t = exp(-sigma * dt);
-                        // Exact constant-segment integration avoids banding at coarse steps.
-                        fog_L += fog_t * scatter * ((1.0 - step_t) / sigma);
-                        fog_t *= step_t;
-                    }
+                if t1 < t_end {
+                    a1 = march_aerial_direct(view, av.atmosphere, atm, av.up * av.r, direction, t1, false);
                 }
-                // Combine with aerial perspective once: fog sits between camera and surface.
-                let air_to_fog = mix(vec3f(1.0), transmittance, 0.5);
-                inscatter = inscatter + fog_L * air_to_fog;
-                transmittance = transmittance * fog_t;
+            } else {
+                if t0 > 0.0 {
+                    a0 = sample_aerial(view, uv, t0, av.up, av.r, atm);
+                }
+                if t1 < t_end {
+                    a1 = sample_aerial(view, uv, t1, av.up, av.r, atm);
+                }
             }
+
+            // Sky light reaching the layer, from the sky table (the camera's sky). First scatter:
+            // directions drawn from the phase function about the view ray, each with weight 1;
+            // light from below the horizon is the ground the medium stops at, which has no
+            // radiance here. Mean: the upper hemisphere on two equal-area rings of four.
+            var sky_rad: array<vec3f, FOG_SKY_DIRS>;
+            var sky_mu: array<f32, FOG_SKY_DIRS>;
+            for (var k = 0u; k < FOG_SKY_DIRS; k++) {
+                let u = fract(vec3f(jitter) + vec3f(0.0, 0.31, 0.67) + f32(k + 1u) * vec3f(0.8191725134, 0.6710436067, 0.5497004779));
+                let d = fog_sample_phase(fog, direction, u);
+                sky_mu[k] = dot(d, av.up);
+                sky_rad[k] = select(vec3f(0.0), sample_sky(view, d, av, atm), sky_mu[k] > 0.0);
+            }
+            var mean_rad: array<vec3f, FOG_MEAN_DIRS>;
+            var mean_mu: array<f32, FOG_MEAN_DIRS>;
+            let ring_e1 = normalize(cross(av.up, select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(av.up.x) > 0.9)));
+            let ring_e2 = cross(av.up, ring_e1);
+            for (var k = 0u; k < FOG_MEAN_DIRS; k++) {
+                let ring_mu = select(0.25, 0.75, k >= FOG_MEAN_DIRS / 2u);
+                let phi = 6.283185307 * (f32(k % (FOG_MEAN_DIRS / 2u)) + jitter) / f32(FOG_MEAN_DIRS / 2u);
+                let ring_sin = sqrt(1.0 - ring_mu * ring_mu);
+                let d = av.up * ring_mu + (ring_e1 * cos(phi) + ring_e2 * sin(phi)) * ring_sin;
+                mean_mu[k] = ring_mu;
+                mean_rad[k] = sample_sky(view, d, av, atm);
+            }
+
+            var fog_t = 1.0;
+            var fog_L = vec3f(0.0);
+            var fog_t_mean = 0.0;
+            var h_start = fog_altitude(av.r, av.h, av.up, direction * t0);
+            for (var s = 0u; s < FOG_STEPS; s++) {
+                let t_a = t0 + f32(s) * dt;
+                let h_end = fog_altitude(av.r, av.h, av.up, direction * (t_a + dt));
+                let tau = fog_optical_depth(fog, h_start, h_end, dt);
+                let step_t = exp(-tau);
+                // The sample's place in the step follows the light the step contributes
+                // (density exp(-tau s), s in [0, 1]), so the step's whole integral is the sample's
+                // source times (1 - step_t) without a bias where the source falls across the step.
+                var along_step = jitter;
+                if tau > 1.0e-4 {
+                    along_step = -log(1.0 - jitter * (1.0 - step_t)) / tau;
+                }
+                let t = t_a + along_step * dt;
+                let pos_render = direction * t;
+                let h = fog_altitude(av.r, av.h, av.up, pos_render);
+                h_start = h_end;
+
+                let column_up = fog_column_above(fog, h);
+                let column_down = fog_column_between(fog, 0.0, max(h, 0.0));
+                let up_x = normalize(av.up * av.r + pos_render);
+
+                // Sun: its light at the sample (the atmosphere, the layer above it, the shadow
+                // map) times the phase function.
+                var sun_phase = vec3f(0.0);
+                var ms_sun = vec3f(0.0);
+                let escape = 0.5 * (fog_exponential_integral(column_up) + fog_exponential_integral(column_down));
+                let one_minus_f = max(vec3f(1.0) - albedo * (1.0 - escape), vec3f(1.0e-30));
+                for (var li = range.x; li < range.x + range.y; li += 1u) {
+                    let rec = light_records[li];
+                    if (rec.flags & LIGHT_TRANSMITTED) == 0u {
+                        continue;
+                    }
+                    let mu_sun = dot(rec.toward, up_x);
+                    let e_sun = rec.illuminance * sun_transmittance(view, pos_render, rec.toward, rec.angular_radius)
+                        * (fog_transmittance_to_space(fog, h, mu_sun) * light_volume_visibility(rec, pos_render));
+                    sun_phase += e_sun * fog_phase(fog, dot(direction, rec.toward));
+                    if mu_sun > 0.0 {
+                        let arrival = albedo * e_sun * (fog_sun_arrival(column_up, column_down, mu_sun) * 0.25 * ATM_FRAC_1_PI);
+                        // Orders 2 to 4 by their own angular distribution, the rest isotropic.
+                        let f_order = albedo * (1.0 - escape);
+                        let cos_view = dot(direction, rec.toward);
+                        let shape = 4.0 * 3.14159265 * (fog_phase_order(fog, 2u, cos_view) + f_order * fog_phase_order(fog, 3u, cos_view) + f_order * f_order * fog_phase_order(fog, 4u, cos_view))
+                            + f_order * f_order * f_order / max(vec3f(1.0) - f_order, vec3f(1.0e-30));
+                        ms_sun += albedo * arrival * shape;
+                    }
+                }
+                // Sky: first scatter, and the second-order series on the sphere's mean intensity.
+                var sky_first = vec3f(0.0);
+                for (var k = 0u; k < FOG_SKY_DIRS; k++) {
+                    if sky_mu[k] > 0.0 {
+                        sky_first += sky_rad[k] * exp(-column_up / sky_mu[k]);
+                    }
+                }
+                sky_first /= f32(FOG_SKY_DIRS);
+                var mean_intensity = vec3f(0.0);
+                for (var k = 0u; k < FOG_MEAN_DIRS; k++) {
+                    mean_intensity += mean_rad[k] * exp(-column_up / mean_mu[k]);
+                }
+                mean_intensity *= 0.5 / f32(FOG_MEAN_DIRS);
+                let f_geo = albedo * (1.0 - escape);
+                let ms_sky = albedo * mean_intensity * f_geo / one_minus_f;
+
+                let source = albedo * (sun_phase * f32(FOG_TERMS & 1u) + sky_first * f32((FOG_TERMS >> 1u) & 1u)) + ms_sun * f32((FOG_TERMS >> 2u) & 1u) + ms_sky * f32((FOG_TERMS >> 3u) & 1u); // TMPDEBUG
+                // The air between the camera and the sample, from the aerial volume's two ends.
+                let along = (t - t0) / (t1 - t0);
+                let air_t = pow(max(a0.transmittance, vec3f(1.0e-6)), vec3f(1.0 - along)) * pow(max(a1.transmittance, vec3f(1.0e-6)), vec3f(along));
+                fog_L += (fog_t * (1.0 - step_t)) * air_t * source;
+                fog_t_mean += fog_t * (1.0 + step_t) * 0.5 / f32(FOG_STEPS);
+                fog_t *= step_t;
+            }
+            // Air inscatter before the layer is unobstructed, inside it the layer's mean
+            // transmittance applies, and beyond it the layer's whole transmittance.
+            let air_in = max(a1.luminance - a0.luminance, vec3f(0.0));
+            let air_beyond = max(inscatter - a1.luminance, vec3f(0.0));
+            inscatter = a0.luminance + fog_t_mean * air_in + fog_t * air_beyond + fog_L;
+            transmittance = transmittance * fog_t;
         }
     }
     let colour = scene.rgb * transmittance + inscatter * pre_exposure;

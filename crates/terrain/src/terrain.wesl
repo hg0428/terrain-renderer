@@ -1,8 +1,13 @@
-import constants::{GRID_QUADS, HAS_STATE, COMPACT, RADIX};
-import precision::{FrameView, Fixed3, GpuPos, gpu_pos, fixed3_sub, frame_to_render, frame_dir_to_render};
+import constants::{
+    GRID_QUADS, HAS_STATE, TABLE_BASE, LOOKUP_BASE, LOOKUP_MASK, LOOKUP_LEN, CELL_BASE, SLOT_BASE,
+};
+import precision::{
+    FrameView, Fixed3, GpuPos, gpu_pos, fixed3_sub, fixed3_add_local, frame_to_render,
+    frame_dir_to_render, PRECISION_RESOLUTION,
+};
 import render_core::view::views;
 import lighting::lights::{
-    light_range, light_records, light_surface_with_indirect, PrimaryShadowVisibility, EnclosureFill, ShadowReceiver,
+    light_range, light_records, light_surface_with_indirect, EnclosureFill, ShadowReceiver,
 };
 import material::noise::material_hash3i;
 import material::rock::{RockDescriptorGpu, rock_directional_micro_visibility};
@@ -11,7 +16,6 @@ import shaders::surface::{SurfaceInput, dual2_const, dual3, dual3_footprint, lit
 import terrain::surface::{weight_snow, recover_surface};
 import terrain::material::{evaluate_terrain_with_cavity, face_viewer};
 import cull::cull::FrameEntry;
-import terrain::horizon::{Horizon, horizon_disc_fraction};
 
 // Same bits as `GpuView::ids.y` and `FrameEntry::flags`.
 const VIEW_HISTORY_VALID: u32 = 1u;
@@ -21,8 +25,8 @@ const FRAME_PREVIOUS_EQUALS_CURRENT: u32 = 1u;
 struct DrawParams {
     frame: FrameView,
     view: u32,
-    light: u32,
-    cascade: u32,
+    _pad0: u32,
+    _pad1: u32,
     diagnostic_level: u32,
     origin: GpuPos,
     radius_m: f32,
@@ -36,60 +40,15 @@ var<immediate> draw: DrawParams;
 @group(3) @binding(1) var<storage, read> borders: array<u32>;
 @group(3) @binding(2) var<storage, read> terrain_frames: array<FrameEntry>;
 @group(3) @binding(3) var<storage, read> sky_occ: array<u32>;
-@group(3) @binding(4) var screen_shadow: texture_2d<f32>;
-@group(3) @binding(5) var<uniform> rock_desc: RockDescriptorGpu;
-@group(3) @binding(6) var<uniform> horizon: Horizon;
-@group(3) @binding(7) var<storage, read> horizon_thresholds: array<vec2f>;
-@group(3) @binding(8) var<uniform> snow_form: SnowForm;
-@group(3) @binding(9) var indirect_occlusion: texture_2d<f32>;
-
-// Bilinear limb thresholds of one horizon level at texel coordinates `uv` (texel centres at
-// integers), which the caller keeps inside the map.
-fn horizon_thresholds_at(level: u32, uv: vec2f) -> vec2f {
-    let n = horizon.size;
-    let i = vec2u(floor(uv));
-    let w = uv - floor(uv);
-    let base = level * n * n;
-    let a = horizon_thresholds[base + i.y * n + i.x];
-    let b = horizon_thresholds[base + i.y * n + i.x + 1u];
-    let c = horizon_thresholds[base + (i.y + 1u) * n + i.x];
-    let d = horizon_thresholds[base + (i.y + 1u) * n + i.x + 1u];
-    return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
-}
-
-// Sun visibility of a render-space point of `view` from the horizon map (x) and its weight
-// against the cascades (y), from the finest level that covers it. Zero weight where the map is
-// off or built for another view, near the camera, or outside every level.
-fn horizon_far_visibility(view: u32, p: vec3f, quad_m: f32) -> vec2f {
-    if horizon.view != view { return vec2f(1.0, 0.0); }
-    let weight = smoothstep(horizon.handoff_m - horizon.blend_m, horizon.handoff_m + horizon.blend_m, length(p));
-    if weight <= 0.0 { return vec2f(1.0, 0.0); }
-    let half = f32(horizon.size) * 0.5;
-    for (var l = 0u; l < horizon.level_count; l++) {
-        let lv = horizon.levels[l];
-        if lv.valid == 0u { continue; }
-        let q = vec4f(p, 1.0);
-        let f = vec3f(dot(lv.rows[0], q), dot(lv.rows[1], q), dot(lv.rows[2], q));
-        let local = vec2f(f.x - lv.center.x, lv.center.y - f.y) / lv.texel;
-        if any(abs(local) > vec2f(half - 2.0)) { continue; }
-        // Occluders within `reach` of the receiver are its own facets, which the smooth shading
-        // normal already accounts for (the path tracer's terminator offset does the same): read
-        // the threshold that far toward the sun and carry the receiver up the limb's slope to it.
-        let reach = horizon.reach_quads * max(quad_m, lv.texel);
-        let uv = clamp(local + vec2f(reach / lv.texel, 0.0) + half - 0.5, vec2f(0.0), vec2f(2.0 * half - 1.001));
-        let s = horizon_thresholds_at(l, uv);
-        let margin = f.z + reach * vec2f(horizon.tan_lo, horizon.tan_hi) - s;
-        let t = margin.y / max(margin.y - margin.x, 1e-3);
-        return vec2f(horizon_disc_fraction(t), weight);
-    }
-    return vec2f(1.0, 0.0);
-}
+@group(3) @binding(4) var<uniform> rock_desc: RockDescriptorGpu;
+@group(3) @binding(5) var<uniform> snow_form: SnowForm;
+@group(3) @binding(6) var indirect_occlusion: texture_2d<f32>;
 
 const SIDE = GRID_QUADS + 1u;
 const POINTS = SIDE * SIDE;
 const RECORD = 4u * GRID_QUADS;
-const POS_WORDS = select(6u, 4u, COMPACT);
-const WORDS = POINTS * (POS_WORDS + select(1u, 3u, HAS_STATE));
+const WORDS = POINTS * select(1u, 3u, HAS_STATE);
+const CELL_WORDS = 36u;
 
 struct GridPoint {
     record: u32,
@@ -97,21 +56,137 @@ struct GridPoint {
     local: u32,
 }
 
+struct Axis {
+    cell: u32,
+    t: f32,
+}
+
+struct Owned {
+    face: u32,
+    x: Axis,
+    y: Axis,
+}
+
 fn address(vertex: u32) -> GridPoint {
     let slot = vertex / POINTS;
     return GridPoint(slot * RECORD, slot * WORDS, vertex % POINTS);
 }
 
-fn grid_position(page: u32, local: u32) -> Fixed3 {
-    let i = page + local * POS_WORDS;
-    if COMPACT {
-        let high = pages[i];
-        let yz = high / RADIX;
-        let hi = vec3i(vec3u(high % RADIX, yz % RADIX, yz / RADIX)) - vec3i(i32(RADIX / 2u));
-        return Fixed3(hi, vec3u(pages[i+1u], pages[i+2u], pages[i+3u]));
+fn displaced_height(page: u32, local: u32) -> f32 {
+    let ground = bitcast<f32>(pages[page + local]);
+    if HAS_STATE {
+        return ground + bitcast<f32>(pages[page + POINTS + 2u * local]);
     }
-    return Fixed3(bitcast<vec3i>(vec3u(pages[i], pages[i+1u], pages[i+2u])),
-        vec3u(pages[i+3u], pages[i+4u], pages[i+5u]));
+    return ground;
+}
+
+// Same split as `placement::axis_of`. `s == 0` keeps a zero mask because `1 << 0` is 1.
+fn axis_of(level: u32, tile: u32, local: u32) -> Axis {
+    if level >= 13u {
+        let s = level - 13u;
+        let denom = GRID_QUADS << s;
+        let mask = (1u << s) - 1u;
+        var cell = tile >> s;
+        var offset = (tile & mask) * GRID_QUADS + local;
+        if offset >= denom {
+            cell += 1u;
+            offset -= denom;
+        }
+        if cell >= 8192u {
+            return Axis(8191u, 1.0);
+        }
+        return Axis(cell, 2.0 * f32(offset) / f32(denom) - 1.0);
+    }
+    let s = 13u - level;
+    let scaled = local << s;
+    let cell_in = scaled / GRID_QUADS;
+    let rem = scaled - cell_in * GRID_QUADS;
+    let cell = tile * (1u << s) + cell_in;
+    if cell >= 8192u {
+        return Axis(8191u, 1.0);
+    }
+    return Axis(cell, 2.0 * f32(rem) / f32(GRID_QUADS) - 1.0);
+}
+
+fn consider(best: Owned, face: u32, edge: u32, along: Axis) -> Owned {
+    let row = TABLE_BASE + (face * 4u + edge) * 2u;
+    let other = pages[row];
+    if other >= best.face {
+        return best;
+    }
+    let shared_edge = pages[row + 1u];
+    let neg = Axis(0u, -1.0);
+    let pos = Axis(8191u, 1.0);
+    if shared_edge == 0u { return Owned(other, neg, along); }
+    if shared_edge == 1u { return Owned(other, pos, along); }
+    if shared_edge == 2u { return Owned(other, along, neg); }
+    return Owned(other, along, pos);
+}
+
+fn find_cell(key: u32) -> u32 {
+    var i = key * 0x9E3779B1u;
+    i = ((i ^ (i >> 16u)) * 0x85EBCA77u) & LOOKUP_MASK;
+    for (var n = 0u; n < LOOKUP_LEN; n++) {
+        let slot = LOOKUP_BASE + i * 2u;
+        let found = pages[slot];
+        if found == key { return pages[slot + 1u]; }
+        if found == 0xFFFFFFFFu { return 0u; }
+        i = (i + 1u) & LOOKUP_MASK;
+    }
+    return 0u;
+}
+
+fn cell_vec(cell: u32, word: u32) -> vec4f {
+    let i = CELL_BASE + cell * CELL_WORDS + word;
+    return vec4f(
+        bitcast<f32>(pages[i]),
+        bitcast<f32>(pages[i + 1u]),
+        bitcast<f32>(pages[i + 2u]),
+        bitcast<f32>(pages[i + 3u]),
+    );
+}
+
+fn eval_cell(cell: u32, u: f32, v: f32, height: f32) -> Fixed3 {
+    let i = CELL_BASE + cell * CELL_WORDS;
+    let center = Fixed3(
+        vec3i(bitcast<i32>(pages[i]), bitcast<i32>(pages[i + 1u]), bitcast<i32>(pages[i + 2u])),
+        vec3u(pages[i + 3u], pages[i + 4u], pages[i + 5u]),
+    );
+    let radial = cell_vec(cell, 8u);
+    let du = cell_vec(cell, 12u);
+    let dv = cell_vec(cell, 16u);
+    let duu = cell_vec(cell, 20u);
+    let duv = cell_vec(cell, 24u);
+    let dvv = cell_vec(cell, 28u);
+    let b = i + 32u;
+    let band_steps = vec3i(bitcast<i32>(pages[b]), bitcast<i32>(pages[b + 1u]), bitcast<i32>(pages[b + 2u]));
+    let delta = u * (du.xyz + u * duu.xyz + v * duv.xyz) + v * (dv.xyz + v * dvv.xyz);
+    let bands = round(height / 1024.0);
+    let remainder = height - 1024.0 * bands;
+    let small = delta + (remainder * radial.xyz + (height * radial.w) * delta);
+    let local = i32(bands) * band_steps + vec3i(round(small / (4.0 * PRECISION_RESOLUTION)));
+    return fixed3_add_local(center, local, 2u);
+}
+
+fn grid_position(page: u32, local: u32) -> Fixed3 {
+    let slot = page / WORDS;
+    let key = SLOT_BASE + slot * 4u;
+    let face = pages[key];
+    let level = pages[key + 1u];
+    let tx = pages[key + 2u];
+    let ty = pages[key + 3u];
+    let x = local % SIDE;
+    let y = local / SIDE;
+    let ax = axis_of(level, tx, x);
+    let ay = axis_of(level, ty, y);
+    var owned = Owned(face, ax, ay);
+    let last = (1u << level) - 1u;
+    if tx == 0u && x == 0u { owned = consider(owned, face, 0u, ay); }
+    if tx == last && x == GRID_QUADS { owned = consider(owned, face, 1u, ay); }
+    if ty == 0u && y == 0u { owned = consider(owned, face, 2u, ax); }
+    if ty == last && y == GRID_QUADS { owned = consider(owned, face, 3u, ax); }
+    let cell = find_cell((owned.face << 26u) | (owned.x.cell << 13u) | owned.y.cell);
+    return eval_cell(cell, owned.x.t, owned.y.t, displaced_height(page, local));
 }
 
 fn shape_normal(a: GridPoint, radial: vec3f) -> vec3f {
@@ -148,7 +223,6 @@ struct Varying {
     @location(6) weighted_snow: vec4f,
     @location(7) shape: vec3f,
     @location(8) region: vec4f, // body-fixed offset and covered fraction
-    @location(9) quad_m: f32, // length of the patch's grid quad, metres
     // Per-vertex terms of the shadow terminator lift (`terminator_lift_interpolated`).
     @location(10) lift_d: vec3f,
     @location(11) lift_nn_diag: vec3f,
@@ -174,10 +248,10 @@ fn terrain_vertex(
     let fixed = grid_position(a.page, a.local);
     let radial = normalize(fixed3_sub(fixed, Fixed3(vec3i(0), vec3u(0u))));
     let shape = shape_normal(a, radial);
-    let height = bitcast<f32>(pages[a.page + POS_WORDS * POINTS + a.local]);
+    let height = bitcast<f32>(pages[a.page + a.local]);
     var weighted_snow = vec4f(0.0);
     if HAS_STATE {
-        let i = a.page + (POS_WORDS + 1u) * POINTS + 2u * a.local;
+        let i = a.page + POINTS + 2u * a.local;
         let depth_m = bitcast<f32>(pages[i]);
         let packed = unpack4x8unorm(pages[i + 1u]);
         let raw_snow = vec4f(
@@ -227,14 +301,10 @@ fn terrain_vertex(
         let previous = frame_to_render(entry.previous, v.fixed);
         prev_clip = views[draw.view].previous_clip_from_render * vec4f(previous, 1.0);
     }
-    let a = address(vertex);
-    let x = a.local % SIDE;
-    let neighbour = select(a.local + 1u, a.local - 1u, x == GRID_QUADS);
-    let quad_m = length(fixed3_sub(grid_position(a.page, neighbour), v.fixed));
     let n = normalize(v.shape);
     return Varying(
         clip, position, v.radial, v.height,
-        clip, prev_clip, zero, v.weighted_snow, v.shape, v.region, quad_m,
+        clip, prev_clip, zero, v.weighted_snow, v.shape, v.region,
         dot(position, n) * n, n * n, vec3f(n.x * n.y, n.x * n.z, n.y * n.z),
     );
 }
@@ -244,12 +314,6 @@ fn terrain_vertex(
     let entry = terrain_frames[draw.view];
     let position = frame_to_render(entry.current, grid_position(a.page, a.local));
     return views[draw.view].clip_from_render * vec4f(position, 1.0);
-}
-
-@vertex fn terrain_shadow_vs(@builtin(vertex_index) vertex: u32) -> @builtin(position) @invariant vec4f {
-    let a = address(vertex);
-    let position = frame_to_render(draw.frame, grid_position(a.page, a.local));
-    return light_records[draw.light].cascades[draw.cascade].clip_from_render * vec4f(position, 1.0);
 }
 
 struct FsOut {
@@ -390,7 +454,7 @@ fn snow_grain_highlights(offset_body: vec3f, footprint_m: f32, h_body: vec3f, gr
     let f = draw.frame;
     let axes = mat3x3f(f.axis_x.xyz, f.axis_y.xyz, f.axis_z.xyz);
     let anchor = fixed3_sub(gpu_pos(draw.origin), Fixed3(vec3i(0), vec3u(0u)));
-    let eval_t = evaluate_terrain_with_cavity(surface, radial, terrain, authored, offset, covered, axes, anchor, draw.radius_m, rock_desc, snow_form);
+    let eval_t = evaluate_terrain_with_cavity(surface, radial, terrain, authored, offset, covered, axes, anchor, draw.radius_m, rock_desc, snow_form, views[draw.view].jitter.xy);
     var sample = eval_t.sample;
     // Shadows are looked up from the smooth surface the shape normals describe (the shared
     // terminator lift), against the plane of the flat facet the casters were drawn with.
@@ -413,8 +477,6 @@ fn snow_grain_highlights(offset_body: vec3f, footprint_m: f32, h_body: vec3f, gr
     let sky_vis = occ.w;
     let micro_cavity = eval_t.rock_cavity;
     let range0 = light_range(draw.view);
-    let ss = textureLoad(screen_shadow, vec2i(floor(input.clip.xy)), 0).rg;
-    let clear_dist_m = exp2(ss.y * 14.0) - 1.0;
     // The fallback is a 1×1 white texture when no depth-helper pass published occlusion.
     let ao_max = vec2i(textureDimensions(indirect_occlusion)) - vec2i(1);
     let ao_texel = clamp(vec2i(floor(input.clip.xy)), vec2i(0), ao_max);
@@ -442,9 +504,7 @@ fn snow_grain_highlights(offset_body: vec3f, footprint_m: f32, h_body: vec3f, gr
         let g = snow_grain_highlights(offset.v, surface.footprint, h_body, terrain.snow.grain_radius_m);
         highlights = mix(1.0, g, sample.env0.coverage);
     }
-    let far = horizon_far_visibility(draw.view, sample.geom.position, input.quad_m);
-    let shadow = PrimaryShadowVisibility(ss.x, clear_dist_m, far.x, far.y, rock_micro_vis);
-    let lit = light_surface_with_indirect(sample, draw.view, v, receiver, sky_vis, occ.xyz, micro_cavity, indirect_ao, shadow,
+    let lit = light_surface_with_indirect(sample, draw.view, v, receiver, sky_vis, occ.xyz, micro_cavity, indirect_ao, rock_micro_vis,
         draw.radius_m > 0.0 || sample.env0.coverage > 0.0, fill, highlights);
     out.color = vec4f(lit_total(lit.lit) * views[draw.view].exposure.x, 1.0);
     return out;

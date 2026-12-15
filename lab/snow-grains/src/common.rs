@@ -30,6 +30,10 @@ impl Args {
     pub fn usize(&self, k: &str, d: usize) -> usize {
         self.f64(k, d as f64) as usize
     }
+    /// `--threads N` when the caller set it. Absent means the process default.
+    pub fn threads_cap(&self) -> Option<usize> {
+        self.0.get("threads").map(|v| v.parse().unwrap_or_else(|_| panic!("--threads is not a number: {v}")))
+    }
     pub fn list(&self, k: &str, d: &[f64]) -> Vec<f64> {
         self.0.get(k).map_or(d.to_vec(), |v| v.split(',').map(|x| x.trim().parse().unwrap_or_else(|_| panic!("--{k}: bad number {x}"))).collect())
     }

@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use glam::{DMat3, DQuat, DVec3};
 use host::StdIo;
-use lighting::{CascadeConfig, DirectionalLight, Illuminance, Lighting, Source};
+use lighting::{DirectionalLight, Illuminance, LightShadows, Lighting, Source};
 use render_core::determinism::{Seed, SimTime};
 use render_core::gpu::{Device, DeviceDesc, Features, Format, MemoryPool, TextureDesc, TextureUsage};
 use render_core::graph::{Attach, FrameGraph, PassContext};
@@ -154,7 +154,7 @@ fn render_crossing(state: Option<SnowState>, alpine: bool) -> Vec<u8> {
         motion: SpaceMotion::Fixed(Pose::WORLD),
     });
     let view = queue.create_view();
-    let lighting = Lighting::with_atlas(512);
+    let lighting = Lighting::new();
     lighting.queue().create(DirectionalLight {
         source: Source::Direction {
             space,
@@ -162,11 +162,12 @@ fn render_crossing(state: Option<SnowState>, alpine: bool) -> Vec<u8> {
         },
         illuminance: Illuminance::Lux(90_000.0),
         color: [1.0; 3],
-        shadows: Some(CascadeConfig::default()),
+        shadows: Some(LightShadows::default()),
     });
     core.add_feature(lighting).unwrap();
     let mut settings = TerrainSettings {
-        upload_bytes: (asset.layout().patch_len() * if state.is_some() { 36 } else { 20 }) as u64,
+        // One resident page: bare ground, or ground plus the packed snow column.
+        upload_bytes: (asset.layout().patch_len() * if state.is_some() { 12 } else { 4 }) as u64,
         ..TerrainSettings::default()
     };
     // A GPU-resident cut larger than the CPU cache used to stall at full occupancy.
@@ -337,16 +338,17 @@ fn trace_export_is_the_drawn_cut_and_a_frozen_cut_stays() {
         motion: SpaceMotion::Fixed(Pose::WORLD),
     });
     let view = queue.create_view();
-    let lighting = Lighting::with_atlas(512);
-    lighting.queue().create(DirectionalLight {
+    let lighting = Lighting::new();
+    let lights = lighting.queue();
+    let sun = lights.create(DirectionalLight {
         source: Source::Direction { space, toward: DVec3::new(1.0, 1.2, 1.5) },
         illuminance: Illuminance::Lux(90_000.0),
         color: [1.0; 3],
-        shadows: Some(CascadeConfig::default()),
+        shadows: Some(LightShadows::default()),
     });
     core.add_feature(lighting).unwrap();
     let settings = TerrainSettings {
-        upload_bytes: (layout.patch_len() * 36 * 4) as u64,
+        upload_bytes: (layout.patch_len() * 12 * 4) as u64,
         ..TerrainSettings::default()
     };
     let mut feature = PlanetTerrain::new(space, asset, settings);
@@ -496,9 +498,85 @@ fn trace_export_is_the_drawn_cut_and_a_frozen_cut_stays() {
             "traced coverage disagrees with the raster: {coverage:?}"
         );
         let image = tracer.read_mean(&device).unwrap();
-        assert!(
-            image.mean.iter().any(|m| 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2] > 0.0),
-            "the traced production terrain surface shaded no light"
-        );
+        // Metal once reported successful dispatches but wrote components of the normal as
+        // radiance. A white sun over this day-side cut must light all channels across the cut.
+        let lit = image.mean.iter().filter(|rgb| rgb.iter().all(|&x| x > 1.0)).count();
+        eprintln!("production trace: {coverage:?}, {lit} lit pixels");
+        assert!(lit * 2 > image.mean.len(), "implausible day-side radiance");
+        assert!(image.std_error.iter().all(|s| s.is_finite() && *s >= 0.0));
+        // No camera change: removing the only source must invalidate the integrated daylight.
+        lights.remove(sun);
+        for i in 69..71 {
+            let rendered = draw(&mut core, i, 0.03).unwrap();
+            assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+        }
+        let tracer = core.feature(path).unwrap();
+        assert_eq!((tracer.report().samples, tracer.report().restarts), (2, 1));
+        let dark = tracer.read_mean(&device).unwrap();
+        assert!(dark.mean.iter().all(|&rgb| rgb == [0.0; 3]));
+        assert!(dark.std_error.iter().all(|&s| s == 0.0));
+
+        // A world export once overlaid parents on fine tiles or left holes. Check the actual
+        // GPU triangles across BLAS boundaries, not just the CPU list of selected keys.
+        let feature = core.feature_mut(terrain).unwrap();
+        feature.set_frozen(false);
+        feature.begin_world_trace(0);
+        let mut frame = 71;
+        while core.feature(terrain).unwrap().world_trace_blocked() != 0 {
+            assert!(frame < 240, "the small, fully resident planet did not reach a complete cut");
+            let rendered = draw(&mut core, frame, 0.03).unwrap();
+            assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+            frame += 1;
+        }
+        core.feature_mut(terrain).unwrap().arm_world_trace();
+        let rendered = draw(&mut core, frame, 0.03).unwrap();
+        assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+        let world = core.feature(terrain).unwrap().trace_geometry().unwrap();
+        assert_eq!(world.mode, trace::TraceMode::World);
+        assert_eq!((world.absent_skirt, world.absent_far), (0, 0));
+        assert!(world.ranges.len() > 1 && world.generation > geometry.generation);
+        let vertices = device.read_buffer(&world.vertices, 0, u64::from(world.vertex_count) * 12).unwrap();
+        let positions: &[[f32; 3]] = bytemuck::cast_slice(&vertices);
+        let indices = device.read_buffer(&world.indices, 0, u64::from(world.triangle_count) * 12).unwrap();
+        let triangles: &[u32] = bytemuck::cast_slice(&indices);
+        // Each BLAS is its own manifold. Shared world boundaries reuse positions across
+        // patches, so a global edge set would see duplicate oriented seams that are normal.
+        for (r, range) in world.ranges.iter().enumerate() {
+            let start = range.first_index as usize;
+            let end = start + range.index_count as usize;
+            assert_eq!(range.index_count % 3, 0);
+            let mut edges = std::collections::HashSet::new();
+            for tri in triangles[start..end].chunks_exact(3) {
+                let corners = [tri[0], tri[1], tri[2]].map(|i| {
+                    assert!(i < range.vertex_count, "patch {r}: index {i} outside BLAS");
+                    let p = positions[(range.first_vertex + i) as usize];
+                    assert!(p.iter().all(|x| x.is_finite()), "patch {r}: non-finite position");
+                    i
+                });
+                for (from, to) in [(corners[0], corners[1]), (corners[1], corners[2]), (corners[2], corners[0])] {
+                    assert_ne!(from, to, "patch {r}: collapsed edge");
+                    assert!(edges.insert((from, to)), "patch {r}: duplicate oriented edge");
+                }
+            }
+            let open = edges.iter().filter(|&&(a, b)| !edges.contains(&(b, a))).count();
+            assert!(open > 0, "patch {r}: a closed surface with no boundary is not a terrain patch");
+        }
+        let generation = world.generation;
+        let instances = world.ranges.len() as u32;
+        let triangles_n = world.triangle_count;
+        core.feature_mut(path).unwrap().set_geometry(world);
+        for i in frame + 1..=frame + 6 {
+            let rendered = draw(&mut core, i, 0.03001).unwrap();
+            assert_eq!(rendered.gpu_errors, 0, "{:?}", core.take_gpu_errors());
+        }
+        let tracer = core.feature(path).unwrap();
+        assert_eq!(tracer.report().instances, instances);
+        assert_eq!(tracer.report().generation, generation);
+        assert!(tracer.converged());
+        let coverage = tracer.read_coverage(&device).unwrap();
+        eprintln!("closed world: {instances} instances, {triangles_n} triangles, {coverage:?}");
+        assert_eq!(coverage.disagree, 0, "world trace after moving the camera");
+        assert!(coverage.traced > 0 && coverage.traced == coverage.raster);
+        assert_eq!(core.feature(terrain).unwrap().trace_geometry().unwrap().generation, generation);
     }
 }

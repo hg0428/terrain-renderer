@@ -73,6 +73,7 @@ pub enum IndexFormat {
 /// Nothing runs until it is passed to `Device::submit`; dropping it discards the work.
 pub struct Encoder {
     pub(crate) raw: wgpu::CommandEncoder,
+    pub(crate) recorded_blas: bool,
     device: Device,
     tables: wgpu::BindGroup,
     belt: Option<crate::staging::Belt>,
@@ -97,6 +98,7 @@ impl Device {
         let tables = crate::sync::lock(&self.shared.tables).snapshot(self.raw());
         Encoder {
             raw: self.raw().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) }),
+            recorded_blas: false,
             device: self.clone(),
             tables,
             belt: None,

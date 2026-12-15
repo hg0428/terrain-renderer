@@ -148,12 +148,55 @@ fn snow_volume_normal(interface: Vec3, v: Vec3, e: &EnvLayer) -> Vec3 {
     }
 }
 
+/// Direct-light crystal faces already scaled by their footprint fractions.
+struct FacetDirect {
+    specular: Vec3,
+    throughput: Vec3,
+    used: f32,
+}
+
+fn facet_direct(e: &EnvLayer, x: Vec3, l: Vec3, v: Vec3) -> FacetDirect {
+    let mut specular = Vec3::ZERO;
+    let mut throughput = Vec3::ZERO;
+    let mut used = 0.0;
+    for slot in e.interface_facets {
+        let area = slot.truncate().length();
+        // Below a centimetre-scale footprint the face's share of the pixel is invisible, and
+        // evaluating it would only move a negligible fraction of the smooth lobe.
+        if !(area > 1e-4) || used >= 1.0 {
+            continue;
+        }
+        let a = area.min(1.0 - used);
+        used += a;
+        let normal = forward(slot.truncate() / area, v);
+        if normal.dot(l) > 0.0 {
+            let face = layered_dielectric(
+                normal,
+                x,
+                l,
+                v,
+                1.0,
+                Vec3::ONE,
+                e.ior,
+                openpbr_alpha(slot.w, 0.0),
+                0.0,
+                1.0,
+            );
+            specular += face.response * a;
+            throughput += face.throughput * a;
+        }
+    }
+    FacetDirect { specular, throughput, used }
+}
+
 fn snow_direct(n: Vec3, x: Vec3, l: Vec3, v: Vec3, e: &EnvLayer) -> SnowDirect {
     let ns = snow_layer_normal(n, v, e);
-    if ns.dot(l) <= 0.0 {
+    let facets = facet_direct(e, x, l, v);
+    let macro_lit = ns.dot(l) > 0.0;
+    if !macro_lit {
         return SnowDirect {
             diffuse: Vec3::ZERO,
-            specular: Vec3::ZERO,
+            specular: facets.specular,
             throughput: Vec3::ZERO,
         };
     }
@@ -172,17 +215,47 @@ fn snow_direct(n: Vec3, x: Vec3, l: Vec3, v: Vec3, e: &EnvLayer) -> SnowDirect {
     );
     let nv = snow_volume_normal(ns, v, e);
     let body = layered_oren_nayar(nv, l, v, 1.0, rt.reflectance, 0.0);
+    let diffuse = grain_diffuse(e, l, v, body.response, rt.reflectance);
     // First-order forward redistribution in the tangent plane. The subtracted product makes the
     // correction exactly reciprocal in l and v; its cosine-weighted hemispherical mean is zero,
     // so volume energy is redistributed rather than created. Positive tangent correlation is the
     // back side of the illumination path, hence the minus sign for a forward-scattering medium.
     let tangent_dot = (l.dot(v) - nv.dot(l) * nv.dot(v)).clamp(-1.0, 1.0);
     let forward_shape = 1.0 - (e.forward + e.grain_forward) * tangent_dot;
-    SnowDirect {
-        diffuse: body.response * boundary.throughput * forward_shape,
-        specular: boundary.response,
-        throughput: rt.transmittance * boundary.throughput,
+    let mut spec = boundary.response;
+    let mut thr = boundary.throughput;
+    if facets.used > 0.0 {
+        let keep = 1.0 - facets.used;
+        spec = spec * keep + facets.specular;
+        thr = thr * keep + facets.throughput;
     }
+    SnowDirect {
+        diffuse: diffuse * thr * forward_shape,
+        specular: spec,
+        throughput: rt.transmittance * thr,
+    }
+}
+
+/// Replaces a footprint fraction of the aggregate diffuse response with the same response on
+/// each grain normal. Zero coverage returns `base`. A wide sky uses one aggregate direction;
+/// its weight is the horizon-clipped average of these lobes (`snow_body_horizon`).
+fn grain_diffuse(e: &EnvLayer, l: Vec3, v: Vec3, base: Vec3, reflectance: Vec3) -> Vec3 {
+    let mut used = 0.0;
+    let mut extra = Vec3::ZERO;
+    for (slot, coverage) in e.interface_facets.into_iter().zip(e.grain_coverage.to_array()) {
+        let area = slot.truncate().length();
+        if !(coverage > 1e-4) || !(area > 1e-6) || used >= 1.0 {
+            continue;
+        }
+        let c = coverage.min(1.0 - used);
+        used += c;
+        let normal = forward(slot.truncate() / area, v);
+        if normal.dot(l) > 0.0 {
+            let face = layered_oren_nayar(normal, l, v, 1.0, reflectance, 0.0);
+            extra += face.response * c;
+        }
+    }
+    if used > 0.0 { base * (1.0 - used) + extra } else { base }
 }
 
 fn poisoned_direct() -> LayeredResponse {
@@ -209,6 +282,31 @@ fn valid_snow_contract(e: &EnvLayer) -> bool {
         && e.scattering > 0.0
         && valid_unit(e.forward)
         && (e.forward + e.grain_forward).abs() <= 1.0
+        && crystal_facets_valid(e)
+        && grain_coverage_valid(e)
+}
+
+fn grain_coverage_valid(e: &EnvLayer) -> bool {
+    let mut sum = 0.0;
+    for value in e.grain_coverage.to_array() {
+        if !value.is_finite() || !valid_unit(value) {
+            return false;
+        }
+        sum += value;
+    }
+    sum <= 1.0 + 1e-3
+}
+
+fn crystal_facets_valid(e: &EnvLayer) -> bool {
+    let mut sum = 0.0;
+    for slot in e.interface_facets {
+        let area = slot.truncate().length();
+        if !area.is_finite() || area > 1.0 || !slot.w.is_finite() || !valid_unit(slot.w) {
+            return false;
+        }
+        sum += area;
+    }
+    sum <= 1.0 + 1e-3
 }
 
 /// Applies one environment layer over `under`. Coverage is horizontal area mixing, so the result
@@ -313,7 +411,7 @@ pub fn layered_dielectric(
         alpha,
     );
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, &fd);
-    let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, Vec3::splat(f0), Vec3::ONE) * comp;
+    let dir_albedo = (if tf_thickness > 0.0 { mx_ggx_dir_albedo(n_dot_v, avg_alpha, Vec3::splat(f0), Vec3::ONE) } else { Vec3::splat(mx_ggx_dir_albedo_dielectric(n_dot_v, avg_alpha, ior)) }) * comp;
     LayerBsdf {
         response: d * f * g * comp * tint.max(Vec3::ZERO) * weight / (4.0 * n_dot_v),
         throughput: Vec3::ONE - dir_albedo * weight,
@@ -728,7 +826,7 @@ pub fn layered_dielectric_indirect(
     let f0 = mx_ior_to_f0(ior);
     let avg_alpha = mx_average_alpha(roughness.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE));
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, &fd);
-    let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, Vec3::splat(f0), Vec3::ONE) * comp;
+    let dir_albedo = (if tf_thickness > 0.0 { mx_ggx_dir_albedo(n_dot_v, avg_alpha, Vec3::splat(f0), Vec3::ONE) } else { Vec3::splat(mx_ggx_dir_albedo_dielectric(n_dot_v, avg_alpha, ior)) }) * comp;
     let fg = mx_ggx_dir_albedo_fd(n_dot_v, avg_alpha, &fd);
     LayerBsdf {
         response: fg * comp * tint.max(Vec3::ZERO) * weight,
@@ -820,16 +918,73 @@ struct SnowIndirect {
     throughput: Vec3,
 }
 
+/// Cosine-weighted fraction of a Lambert lobe about `lobe` that sits in the interface
+/// hemisphere. Aligned normals return 1.
+fn horizon_fraction(surface: Vec3, lobe: Vec3) -> f32 {
+    0.5 * (1.0 + surface.dot(lobe).clamp(-1.0, 1.0))
+}
+
+/// Wide-sky average of [`grain_diffuse`], as a fraction of the unclipped aggregate albedo.
+/// No grains and a volume normal aligned with the interface return 1.
+fn snow_body_horizon(e: &EnvLayer, v: Vec3, ns: Vec3, nv: Vec3) -> f32 {
+    let mut used = 0.0;
+    let mut extra = 0.0;
+    for (slot, coverage) in e.interface_facets.into_iter().zip(e.grain_coverage.to_array()) {
+        let area = slot.truncate().length();
+        if !(coverage > 1e-4) || !(area > 1e-6) || used >= 1.0 {
+            continue;
+        }
+        let c = coverage.min(1.0 - used);
+        used += c;
+        let face_n = forward(slot.truncate() / area, v);
+        extra += c * horizon_fraction(ns, face_n);
+    }
+    let aggregate = horizon_fraction(ns, nv);
+    if used > 0.0 { aggregate * (1.0 - used) + extra } else { aggregate }
+}
+
 fn snow_indirect(n: Vec3, v: Vec3, e: &EnvLayer) -> SnowIndirect {
     let ns = snow_layer_normal(n, v, e);
     let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
     let alpha = openpbr_alpha(e.roughness, 0.0);
     let boundary = layered_dielectric_indirect(ns, v, 1.0, Vec3::ONE, e.ior, alpha, 0.0, 1.0);
-    let body = layered_oren_nayar_indirect(snow_volume_normal(ns, v, e), v, 1.0, rt.reflectance, 0.0);
+    let nv = snow_volume_normal(ns, v, e);
+    let body = layered_oren_nayar_indirect(nv, v, 1.0, rt.reflectance, 0.0);
+    let horizon = snow_body_horizon(e, v, ns, nv);
+    let mut spec = boundary.response;
+    let mut thr = boundary.throughput;
+    let mut used = 0.0;
+    let mut face_spec = Vec3::ZERO;
+    let mut face_thr = Vec3::ZERO;
+    for slot in e.interface_facets {
+        let area = slot.truncate().length();
+        if !(area > 1e-4) || used >= 1.0 {
+            continue;
+        }
+        let a = area.min(1.0 - used);
+        used += a;
+        let face = layered_dielectric_indirect(
+            forward(slot.truncate() / area, v),
+            v,
+            1.0,
+            Vec3::ONE,
+            e.ior,
+            openpbr_alpha(slot.w, 0.0),
+            0.0,
+            1.0,
+        );
+        face_spec += face.response * a;
+        face_thr += face.throughput * a;
+    }
+    if used > 0.0 {
+        let keep = 1.0 - used;
+        spec = spec * keep + face_spec;
+        thr = thr * keep + face_thr;
+    }
     SnowIndirect {
-        diffuse: body.response * boundary.throughput,
-        specular: boundary.response,
-        throughput: rt.transmittance * boundary.throughput,
+        diffuse: body.response * horizon * thr,
+        specular: spec,
+        throughput: rt.transmittance * thr,
     }
 }
 
@@ -838,19 +993,38 @@ fn snow_indirect(n: Vec3, v: Vec3, e: &EnvLayer) -> SnowIndirect {
 fn dielectric_interface_throughput(n: Vec3, v: Vec3, ior: f32, roughness: Vec2) -> Vec3 {
     let n_dot_v = n.dot(v).clamp(MX_FLOAT_EPS, 1.0);
     let fd = mx_init_fresnel_dielectric(ior, 0.0, 1.0);
-    let f0 = mx_ior_to_f0(ior);
     let alpha = roughness.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE);
     let avg_alpha = mx_average_alpha(alpha);
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, &fd);
-    let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, Vec3::splat(f0), Vec3::ONE) * comp;
+    let dir_albedo = Vec3::splat(mx_ggx_dir_albedo_dielectric(n_dot_v, avg_alpha, ior)) * comp;
     Vec3::ONE - dir_albedo
 }
 
 fn snow_throughput(n: Vec3, v: Vec3, e: &EnvLayer) -> Vec3 {
     let ns = snow_layer_normal(n, v, e);
     let rt = layered_snow_rt_scattering(e.color, e.thickness, e.scattering);
-    rt.transmittance
-        * dielectric_interface_throughput(ns, v, e.ior, openpbr_alpha(e.roughness, 0.0))
+    let smooth = dielectric_interface_throughput(ns, v, e.ior, openpbr_alpha(e.roughness, 0.0));
+    let mut iface = smooth;
+    let mut used = 0.0;
+    let mut face_thr = Vec3::ZERO;
+    for slot in e.interface_facets {
+        let area = slot.truncate().length();
+        if !(area > 1e-4) || used >= 1.0 {
+            continue;
+        }
+        let a = area.min(1.0 - used);
+        used += a;
+        face_thr += dielectric_interface_throughput(
+            forward(slot.truncate() / area, v),
+            v,
+            e.ior,
+            openpbr_alpha(slot.w, 0.0),
+        ) * a;
+    }
+    if used > 0.0 {
+        iface = smooth * (1.0 - used) + face_thr;
+    }
+    rt.transmittance * iface
 }
 
 /// `layered_environment_transmission`: the factor by which emission under the environment layers
@@ -1071,7 +1245,34 @@ pub fn layered_indirect(s: &SurfaceSample, v: Vec3) -> IndirectQuery {
             let ns = snow_layer_normal(n, v, e);
             let alpha2 = openpbr_alpha(e.roughness, 0.0);
             let alpha = mx_average_alpha(alpha2.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE));
-            (e.roughness, layered_dominant_direction(ns, v, alpha))
+            let mut roughness = e.roughness;
+            let mut dir = layered_dominant_direction(ns, v, alpha);
+            let mut used = 0.0;
+            let mut extra_dir = Vec3::ZERO;
+            let mut extra_rough = 0.0;
+            for slot in e.interface_facets {
+                let area = slot.truncate().length();
+                if !(area > 1e-4) || used >= 1.0 {
+                    continue;
+                }
+                let a = area.min(1.0 - used);
+                used += a;
+                let face_alpha2 = openpbr_alpha(slot.w, 0.0);
+                let face_alpha =
+                    mx_average_alpha(face_alpha2.clamp(Vec2::splat(MX_FLOAT_EPS), Vec2::ONE));
+                extra_dir += layered_dominant_direction(forward(slot.truncate() / area, v), v, face_alpha) * a;
+                extra_rough += slot.w * a;
+            }
+            if used > 0.0 {
+                let keep = 1.0 - used;
+                roughness = roughness * keep + extra_rough;
+                let mixed = dir * keep + extra_dir;
+                let len = mixed.length();
+                if len > 1e-6 {
+                    dir = mixed / len.max(1e-20);
+                }
+            }
+            (roughness, dir)
         } else {
             (0.0, n)
         }

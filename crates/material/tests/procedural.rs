@@ -3,7 +3,7 @@
 use glam::{Vec3, Vec4};
 use material::{
     LIMESTONE_PURE, SNOW_PURE, add_modules,
-    noise::{filter_weight, filtered_fbm3, folded_roughness, noise3},
+    noise::{filter_weight, filtered_fbm3, folded_roughness, gradient_noise3, noise3},
     rock::{
         LimestoneParams, evaluate_limestone, limestone_default_params, validate_limestone_params,
     },
@@ -357,7 +357,7 @@ fn optics_params(c: &Case) -> SnowOpticsParams {
 
 const SHADER: &str = r#"
 import shaders::surface::{Dual2, Dual3, SurfaceInput, SurfaceSample, surface_default};
-import material::noise::{material_noise3, material_filtered_fbm3, material_folded_roughness};
+import material::noise::{material_noise3, material_gradient_noise3, material_filtered_fbm3, material_folded_roughness};
 import material::rock::{LimestoneParams, evaluate_limestone};
 import material::snow::{
     SnowCover, SnowState, SnowOpticsParams, SnowForm, snow_apply, snow_surface_relief,
@@ -460,21 +460,40 @@ fn case_form(c: Case) -> SnowForm {
         // Relief at one point: the case's normal, snow state and form; depth rides in position_dx.w.
         let st = SnowState(c.state.x, c.state.y, c.state.z, c.state.w);
         let n = normalize(c.normal.xyz);
-        let a = snow_surface_relief(point, n, st, case_form(c), c.position_dx.w, 300.0);
+        let a = snow_surface_relief(point, n, st, case_form(c), c.position_dx.w, 300.0, vec2f(0.0));
         out[o] = dot(a.normal.xy, a.normal.xy) / (a.normal.z * a.normal.z);
         out[o + 1u] = a.folded_slope_variance;
         out[o + 2u] = distance(a.normal, n);
         out[o + 3u] = a.normal.x; out[o + 4u] = a.normal.y; out[o + 5u] = a.normal.z;
+        out[o + 6u] = a.grain_response;
+        var facet_area = 0.0;
+        var facet_cover = 0.0;
+        for (var i = 0u; i < 4u; i++) {
+            facet_area += length(a.facet[i].xyz);
+            facet_cover += a.coverage[i];
+        }
+        out[o + 7u] = facet_area;
+        out[o + 8u] = facet_cover;
+        // Tangent slope of the diffuse body. Pores that never reach this normal
+        // leave a smooth slab; word 9 is that slope squared for an upward surface.
+        let vn = a.volume_normal;
+        out[o + 9u] = dot(vn.xy, vn.xy) / max(vn.z * vn.z, 1e-8);
+        out[o + 10u] = vn.x;
+        out[o + 11u] = vn.y;
+        out[o + 12u] = vn.z;
     } else if mode == 0u {
         let fp = max(length(point.dx), length(point.dy));
         let n = material_noise3(point.v, 0x71a5c391u);
         let f = material_filtered_fbm3(point.v, fp, 0.05, 0.004, 4u, 0x1c9e5527u);
+        let gn = material_gradient_noise3(point.v, 0x71a5c391u);
         out[o + 0u] = n.value;
         out[o + 1u] = n.gradient.x; out[o + 2u] = n.gradient.y; out[o + 3u] = n.gradient.z;
         out[o + 4u] = f.value;
         out[o + 5u] = f.gradient.x; out[o + 6u] = f.gradient.y; out[o + 7u] = f.gradient.z;
         out[o + 8u] = f.folded_slope_variance;
         out[o + 9u] = material_folded_roughness(0.5, f.folded_slope_variance);
+        out[o + 10u] = gn.value;
+        out[o + 11u] = gn.gradient.x; out[o + 12u] = gn.gradient.y; out[o + 13u] = gn.gradient.z;
     } else if mode == 1u {
         let s = evaluate_limestone(input, point, case_rock_params(c));
         out[o + 0u] = s.base.color.x; out[o + 1u] = s.base.color.y; out[o + 2u] = s.base.color.z;
@@ -618,6 +637,136 @@ fn relief_case(
     }
 }
 
+fn powder_case(position: Vec3, foot_x: f32, foot_y: f32, state: [f32; 4]) -> Case {
+    let mut c = relief_case(position, foot_x, Vec3::Z, state[0], ([0.0; 4], [0.0; 4], [0.0; 4]));
+    c.position_dy = [0.0, foot_y, 0.0, 0.0];
+    c.state = state;
+    c
+}
+
+fn field_mean_std(rows: &[f32], word: usize) -> (f32, f32) {
+    let n = (rows.len() / WORDS) as f32;
+    let mut sum = 0.0;
+    for sample in rows.chunks_exact(WORDS) {
+        sum += sample[word];
+    }
+    let mean = sum / n;
+    let mut var = 0.0;
+    for sample in rows.chunks_exact(WORDS) {
+        let d = sample[word] - mean;
+        var += d * d;
+    }
+    (mean, (var / n).sqrt())
+}
+
+// Measures the porous-aggregate decision against the powder cluster films: the packing
+// response stays mean-free and inside the forward-lobe contract, has lab-scale width at
+// 1 mm, dies on a wide square footprint, and survives on the short axis of a grazing one.
+// The body-normal slope is the pore microshadow: resolved crowns and walls must tilt
+// the diffuse normal, and that tilt must die with the same footprint filter.
+#[test]
+fn porous_aggregate_filters_both_footprint_axes_without_energy_gain() {
+    let powder = [0.20, 150.0, 0.00018, 0.0];
+    let crusted = [0.20, 150.0, 0.00018, 1.0];
+    let mut points = Vec::new();
+    for iy in 0..20 {
+        for ix in 0..20 {
+            let p = Vec3::new(ix as f32 * 0.03 + 0.017, iy as f32 * 0.03 - 0.41, 0.05);
+            points.push(powder_case(p, 5.0e-5, 5.0e-5, powder));
+            points.push(powder_case(p, 1.04e-3, 1.04e-3, powder));
+            points.push(powder_case(p, 6.0e-3, 6.0e-3, powder));
+            points.push(powder_case(p, 6.0e-3, 4.0e-4, powder));
+            points.push(powder_case(p, 5.0e-5, 5.0e-5, crusted));
+        }
+    }
+    points.push(powder_case(Vec3::new(0.2, 0.2, 0.0), 1.0e-4, 1.0e-4, powder));
+    points.push(powder_case(Vec3::ZERO, 1.0e-4, 1.0e-4, [0.0, 150.0, 0.00018, 0.0]));
+    let repeat = powder_case(Vec3::new(1.2, -0.4, 0.2), 2.0e-4, 8.0e-4, powder);
+    points.push(repeat);
+    points.push(repeat);
+    let got = gpu_cases(&points);
+    let stride = 5;
+    let n = 400;
+    let mut close = Vec::new();
+    let mut mid = Vec::new();
+    let mut far = Vec::new();
+    let mut grazing = Vec::new();
+    let mut crust = Vec::new();
+    for k in 0..n {
+        let base = k * stride * WORDS;
+        close.extend_from_slice(&got[base..base + WORDS]);
+        mid.extend_from_slice(&got[base + WORDS..base + 2 * WORDS]);
+        far.extend_from_slice(&got[base + 2 * WORDS..base + 3 * WORDS]);
+        grazing.extend_from_slice(&got[base + 3 * WORDS..base + 4 * WORDS]);
+        crust.extend_from_slice(&got[base + 4 * WORDS..base + 5 * WORDS]);
+        for sample in got[base..base + 5 * WORDS].chunks_exact(WORDS) {
+            assert!(sample[..13].iter().all(|x| x.is_finite()), "{sample:?}");
+            assert!(sample[6].abs() <= 1.0 + 1e-4, "response {}", sample[6]);
+            assert!(sample[7] <= 1.0 + 1e-3, "fresnel area {}", sample[7]);
+            assert!(sample[8] <= 1.0 + 1e-3, "coverage {}", sample[8]);
+            assert!(sample[12] > 0.35, "body normal left the front hemisphere {}", sample[12]);
+        }
+    }
+    let (close_mean, close_std) = field_mean_std(&close, 6);
+    let (mid_mean, mid_std) = field_mean_std(&mid, 6);
+    let (_, far_std) = field_mean_std(&far, 6);
+    let (_, grazing_std) = field_mean_std(&grazing, 6);
+    let (_, crust_std) = field_mean_std(&crust, 6);
+    let (close_slope, _) = field_mean_std(&close, 9);
+    let (mid_slope, _) = field_mean_std(&mid, 9);
+    let (far_slope, _) = field_mean_std(&far, 9);
+    let (grazing_slope, _) = field_mean_std(&grazing, 9);
+    let (crust_slope, _) = field_mean_std(&crust, 9);
+    eprintln!(
+        "porous response std close {close_std:.3} (mean {close_mean:.3}), 1.04 mm {mid_std:.3} (mean {mid_mean:.3}), 6 mm {far_std:.3}, grazing {grazing_std:.3}, crust {crust_std:.3}"
+    );
+    eprintln!(
+        "porous body slope² close {close_slope:.3}, 1.04 mm {mid_slope:.3}, 6 mm {far_slope:.3}, grazing {grazing_slope:.3}, crust {crust_slope:.3}"
+    );
+    assert!(close_mean.abs() < 0.12, "packing mean {close_mean} adds energy");
+    assert!(mid_mean.abs() < 0.12, "1 mm packing mean {mid_mean}");
+    assert!(close_std > 0.35, "resolved aggregate std {close_std}");
+    // 0.81 * std ≈ non-specular CV. Lab CV at 1.04 mm is 0.157, so std ≈ 0.19.
+    assert!(
+        (0.12..0.32).contains(&mid_std),
+        "1.04 mm std {mid_std} is outside the powder-film band"
+    );
+    assert!(far_std < 0.05, "a 6 mm footprint still has salt {far_std}");
+    assert!(
+        grazing_std > far_std + 0.04,
+        "the long axis erased the short axis: grazing {grazing_std}, square {far_std}"
+    );
+    assert!(
+        crust_std < close_std * 0.55,
+        "crust did not close pores: crust {crust_std}, loose {close_std}"
+    );
+    // Catches a pore field that only modulates grain_forward. Without this tilt the
+    // diffuse body stays a smooth slab and pit walls cannot lose the direct sun.
+    assert!(
+        close_slope > 0.12,
+        "resolved pores do not tilt the diffuse body: slope² {close_slope}"
+    );
+    assert!(
+        far_slope < 0.02,
+        "a 6 mm footprint still tilts the body normal: slope² {far_slope}"
+    );
+    assert!(
+        grazing_slope > far_slope + 0.02,
+        "the long axis erased pore walls: grazing slope² {grazing_slope}, square {far_slope}"
+    );
+    assert!(
+        crust_slope < close_slope * 0.55,
+        "crust did not flatten pore walls: crust slope² {crust_slope}, loose {close_slope}"
+    );
+    let tail = &got[n * stride * WORDS..];
+    assert_eq!(tail[WORDS + 6], 0.0, "zero depth still carries a packing response");
+    assert_eq!(tail[WORDS + 7], 0.0, "zero depth still carries facet area");
+    assert_eq!(
+        tail[2 * WORDS + 6], tail[3 * WORDS + 6],
+        "the aggregate is not deterministic"
+    );
+}
+
 // Catches slope energy vanishing at distance (relief that fades with the pixel footprint but
 // does not fold its variance into the roughness), which flattens and dulls distant snow.
 #[test]
@@ -725,6 +874,11 @@ fn gpu_procedural_materials_match_their_rust_mirrors() {
             want[7] = f.gradient.z;
             want[8] = f.folded_slope_variance;
             want[9] = folded_roughness(0.5, f.folded_slope_variance);
+            let gn = gradient_noise3(pt.v, 0x71a5_c391);
+            want[10] = gn.value;
+            want[11] = gn.gradient.x;
+            want[12] = gn.gradient.y;
+            want[13] = gn.gradient.z;
         } else if mode == 1 {
             let s = evaluate_limestone(&input(c), pt, &rock_params(c));
             want[0] = s.base.color.x;

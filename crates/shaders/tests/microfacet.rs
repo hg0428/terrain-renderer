@@ -250,6 +250,43 @@ fn ggx_albedo_fit_matches_numerical_integration() {
     assert!(max_a_rough < 0.04 && max_b_rough < 0.02 && max_ab_rough < 0.04, "{max_a_rough} {max_b_rough} {max_ab_rough}");
 }
 
+/// Guards two shipped errors of MaterialX's dielectric albedo (F0 A + F90 B with F90 = 1): at index
+/// near 1 it returned 0.15 of albedo that nothing reflected, and its Schlick shape put the raster's
+/// smooth-dielectric highlight 6 % above Mitsuba (2 % high at normal incidence, 20 % low at 60
+/// degrees, measured against the integral of the exact Fresnel). Compares
+/// `mx_ggx_dir_albedo_fd` with that integral, and with the old form.
+#[test]
+fn dielectric_albedo_follows_the_fresnel_of_its_own_index() {
+    let (mut worst, mut worst_old, mut rel, mut rel_old, mut rel_sum, mut rel_old_sum, mut n) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0);
+    for ior in [1.0f32, 1.05, 1.2, 1.33, 1.5, 2.0] {
+        let fd = mx_init_fresnel_dielectric(ior, 0.0, 0.0);
+        for alpha in [0.04f32, 0.25, 0.6, 1.0] {
+            for cv in [0.08f32, 0.2, 0.5, 0.9, 1.0] {
+                let exact = integrate_h(alpha as f64, cv as f64, |lz, h, vh| {
+                    let d = mx_ggx_ndf(h, Vec2::splat(alpha)) as f64;
+                    let g2 = mx_ggx_smith_g2(lz as f32, cv, alpha) as f64;
+                    [d * g2 / (4.0 * lz * cv as f64) * lz * mx_fresnel_dielectric(vh as f32, ior) as f64, 0.0]
+                })[0];
+                let fit = mx_ggx_dir_albedo_fd(cv, alpha, &fd).x as f64;
+                let old = mx_ggx_dir_albedo(cv, alpha, Vec3::splat(mx_ior_to_f0(ior)), Vec3::splat(mx_dielectric_f90(ior))).x as f64;
+                worst = worst.max((fit - exact).abs());
+                worst_old = worst_old.max((old - exact).abs());
+                // Relative error where a lobe is visible: real glass and water, not grazing.
+                if ior >= 1.33 && cv >= 0.2 {
+                    rel = rel.max((fit / exact - 1.0).abs());
+                    rel_old = rel_old.max((old / exact - 1.0).abs());
+                    rel_sum += (fit / exact - 1.0).abs();
+                    rel_old_sum += (old / exact - 1.0).abs();
+                    n += 1;
+                }
+            }
+        }
+    }
+    println!("dielectric albedo vs the exact-Fresnel integral: worst absolute {worst:.4} (Schlick form {worst_old:.4}); index 1.33+, n.v 0.2+: relative worst {rel:.3} mean {:.4} (Schlick form {rel_old:.3}, {:.4})", rel_sum / n as f64, rel_old_sum / n as f64);
+    // The absolute worst is at indices 1.0 to 1.2 and n.v 0.08 (a Fresnel that is steep there); 0.0457 measured.
+    assert!(worst < 0.05 && worst < 0.5 * worst_old && rel < 0.06 && rel_sum < 0.25 * rel_old_sum, "{worst} {worst_old} {rel} {rel_sum} {rel_old_sum}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // (c) White furnace, compensated GGX
 // ---------------------------------------------------------------------------------------------
@@ -618,8 +655,7 @@ fn schlick_family() {
     assert!(mx_ggx_energy_compensation(0.5, 0.5, &dielectric).x > 1.0);
     // The directional albedo helpers agree for the dielectric model.
     let da = mx_ggx_dir_albedo_fd(0.6, 0.3, &dielectric);
-    let db = mx_ggx_dir_albedo(0.6, 0.3, Vec3::splat(mx_ior_to_f0(1.5)), Vec3::ONE);
-    assert_eq!(da, db);
+    assert_eq!(da, Vec3::splat(mx_ggx_dir_albedo_dielectric(0.6, 0.3, 1.5)));
     assert_eq!(mx_ggx_dir_albedo_scalar(0.6, 0.3, 0.04, 1.0), mx_ggx_dir_albedo(0.6, 0.3, Vec3::splat(0.04), Vec3::ONE).x);
 }
 

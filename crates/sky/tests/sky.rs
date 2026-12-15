@@ -2520,7 +2520,12 @@ fn sky_1080p_pass_cost() {
         .renderer
         .feature_mut(scene.sky)
         .unwrap()
-        .set_settings(sky::SkySettings::default());
+        .set_settings(sky::SkySettings {
+            // The fog of the alpine scenes (density, top, falloff), so the composite is timed with
+            // the medium it carries in the explorer.
+            fog_layer: sky::FogLayer::water_droplets(2.4e-4, 1_240.0, 95.0),
+            ..Default::default()
+        });
     scene.renderer.set_profiling(true);
     let sun = scene.add_sun(
         sun_direction(30.0),
@@ -2556,7 +2561,6 @@ fn sky_1080p_pass_cost() {
     let names = [
         "render-core views",
         "lighting upload",
-        "shadow atlas clear",
         "sky test emitter",
         "sky view",
         "sky aerial",
@@ -2667,4 +2671,65 @@ fn sky_orbit_1080p_pass_cost() {
             normal.len()
         );
     }
+}
+
+// Guards the 2026-12-14 night-fog bug: valley fog was lit by a constant 96,000 lux sky, so with the
+// sun 6 degrees below the horizon an opaque fog glowed at ~4,000 nits against a 50-nit twilight
+// sky. Fog lit only by the sky cannot out-shine the sky itself.
+#[test]
+fn opaque_valley_fog_at_twilight_is_no_brighter_than_the_sky() {
+    let Some(device) = gpu_device() else { return };
+    let _ = cpu_luts();
+    let mut scene = Scene::new(device);
+    let env = scene
+        .renderer
+        .feature(scene.lighting)
+        .unwrap()
+        .queue()
+        .create_environment(EnvironmentDesc {
+            space: scene.planet,
+            radiance: Radiance::Atmosphere,
+            intensity: 1.0,
+        });
+    scene
+        .renderer
+        .feature(scene.lighting)
+        .unwrap()
+        .queue()
+        .set_view_environment(scene.view, Some(env));
+    scene
+        .renderer
+        .feature_mut(scene.sky)
+        .unwrap()
+        .set_settings(sky::SkySettings {
+            background_steps: STEPS,
+            aerial_steps: 2,
+            // About ten optical depths along the 4 degree view ray to the ground: opaque.
+            fog_layer: sky::FogLayer::water_droplets(4.0e-4, 4_000.0, 100.0),
+            ..Default::default()
+        });
+    let sun = scene.add_sun(sun_direction(-6.0), Illuminance::Intensity(SUN_LUX * AU * AU));
+    let pixels = scene.render();
+    scene.remove_sun(sun);
+    let pre_exposure = 1.0 / (1.2 * 2f32.powf(EV100));
+    let (mut fog_max, mut sky_max, mut fog_count) = (0.0f32, 0.0f32, 0usize);
+    for y in 0..H {
+        for x in 0..W {
+            let nits = pixels[(y * W + x) as usize].truncate().max_element() / pre_exposure;
+            if surface_hit(ray(x, y, GROUND_GEOMETRY), GROUND_GEOMETRY).is_some() {
+                fog_max = fog_max.max(nits);
+                fog_count += 1;
+            } else {
+                sky_max = sky_max.max(nits);
+            }
+        }
+    }
+    eprintln!("twilight fog: {fog_count} surface pixels, brightest {fog_max:.2} nits, brightest sky {sky_max:.2} nits");
+    assert!(fog_count > 0 && sky_max > 0.0, "the view holds ground and sky");
+    // Fog radiance is at most the sky's mean radiance plus the aerial in-scatter on the same
+    // path, each below the brightest sky radiance in view.
+    assert!(
+        fog_max <= 2.0 * sky_max,
+        "opaque fog glows at {fog_max} nits against a {sky_max}-nit sky"
+    );
 }

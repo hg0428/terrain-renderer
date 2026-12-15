@@ -684,6 +684,15 @@ pub struct PreviewRenderer {
     window_view: ViewId,
     capture_view: ViewId,
     tonemap: FeatureId<post::Tonemap>,
+    /// Set once the path tracer has been given the export. Later frames keep that generation
+    /// and do not clone the geometry again.
+    trace_handed: bool,
+    /// Every message `lighting` reported (a light unshadowed because the page table was full, a
+    /// local light drawn without shadows), kept for the capture's JSON as well as printed once.
+    light_messages: Vec<String>,
+    /// How many messages there were in all: `lighting` repeats one every frame its light stays
+    /// unshadowed after a re-plan (25,024 in a 1,088-frame run with 32 shadowed lights).
+    light_message_total: u64,
 }
 
 impl PreviewRenderer {
@@ -728,8 +737,16 @@ impl PreviewRenderer {
         });
         let mut lighting = lighting::Lighting::new();
         lighting.set_hidden_terms(scene.view.hidden_light_terms);
-        if scene.view.virtual_shadows {
-            lighting.set_virtual_shadows(Some(lighting::VirtualShadowConfig::default())).map_err(FeatureError::from)?;
+        if scene.view.vsm_uncached || scene.view.vsm_pool_size.is_some() || scene.view.vsm_page_table_entries.is_some() {
+            let base = lighting::VirtualShadowConfig::default();
+            lighting
+                .set_virtual_shadows(lighting::VirtualShadowConfig {
+                    cache: !scene.view.vsm_uncached,
+                    pool_size: scene.view.vsm_pool_size.unwrap_or(base.pool_size),
+                    page_table_entries: scene.view.vsm_page_table_entries.unwrap_or(base.page_table_entries),
+                    ..base
+                })
+                .map_err(|e| format!("--vsm-uncached, --vsm-pool or --vsm-table: {e}"))?;
         }
         let lights = lighting.queue();
         let base_light = scene.sun(star);
@@ -738,6 +755,9 @@ impl PreviewRenderer {
             initial.shadows = None;
         }
         let sun = lights.create(initial);
+        for light in scene.local_lights(space) {
+            lights.create(light);
+        }
         let atmosphere = lights.create_atmosphere(scene.atmosphere(space));
         // Skylight for shadowed terrain, written by the sky feature each frame without the sun
         // disc. Unscaled: the reference path tracer's sky integral is the target, and no scene
@@ -750,16 +770,13 @@ impl PreviewRenderer {
         lights.set_default_environment(Some(sky_light));
         let lighting = core.add_feature(lighting)?;
         let mut sky_settings = sky::SkySettings::default();
-        if let Some(fog) = scene.view.valley_fog {
-            sky_settings.valley_fog = sky::ValleyFog {
-                density: fog.density,
-                top_altitude_m: fog.top_altitude_m,
-                falloff_m: fog.falloff_m,
-                min_distance_m: fog.min_distance_m,
-            };
+        let fog = scene.view.valley_fog.map(lighting::FogLayer::from);
+        if let Some(fog) = fog {
+            sky_settings.fog_layer = fog;
         }
-        if let Some(cloud) = scene.view.cloud {
-            sky_settings.cloud_layer = lighting::CloudLayer::from(cloud);
+        let cloud = scene.view.cloud.map(lighting::CloudLayer::from);
+        if let Some(cloud) = cloud {
+            sky_settings.cloud_layer = cloud;
         }
         let mut sky_feature = sky::Sky::new();
         sky_feature.set_settings(sky_settings);
@@ -792,7 +809,16 @@ impl PreviewRenderer {
         // resolve would only blur or darken what it computes. Sky, air, bloom and tonemap
         // run as for raster.
         let path = match path {
-            Some(settings) => Some(core.add_feature(trace::PathTracer::new(settings))?),
+            Some(settings) => {
+                let mut tracer = trace::PathTracer::new(settings);
+                if let Some(cloud) = cloud {
+                    tracer.set_cloud_layer(cloud);
+                }
+                if let Some(fog) = fog {
+                    tracer.set_fog_layer(fog);
+                }
+                Some(core.add_feature(tracer)?)
+            }
             None => {
                 core.add_feature(post::Ssao::default())?;
                 core.add_feature(post::Taa::new())?;
@@ -855,6 +881,9 @@ impl PreviewRenderer {
             window_view,
             capture_view,
             tonemap,
+            trace_handed: false,
+            light_messages: Vec::new(),
+            light_message_total: 0,
         })
     }
 
@@ -879,7 +908,7 @@ impl PreviewRenderer {
             .map(terrain::PlanetTerrain::report)
     }
 
-    /// Virtual shadow page counters of the last frame, when virtual shadows are on. Blocks.
+    /// Virtual shadow page counters of the last frame (planet scenes). Blocks.
     pub fn virtual_shadow_stats(&self) -> Result<Option<lighting::VsmStats>, FeatureError> {
         let RenderContent::Planet { lighting, .. } = self.content else {
             return Ok(None);
@@ -888,6 +917,44 @@ impl PreviewRenderer {
             Some(l) => l.virtual_shadow_stats(self.core.device()),
             None => Ok(None),
         }
+    }
+
+    /// Pages drawn in the last frame for each planned virtual shadow map (planet scenes). Blocks.
+    pub fn virtual_shadow_map_drawn(&self) -> Result<Vec<u32>, FeatureError> {
+        let RenderContent::Planet { lighting, .. } = self.content else {
+            return Ok(Vec::new());
+        };
+        match self.core.feature(lighting) {
+            Some(l) => l.virtual_shadow_map_drawn(self.core.device()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// How full the local lights' froxel lists of the last frame were (planet scenes). Blocks.
+    pub fn cluster_stats(&self) -> Result<Vec<lighting::ClusterStats>, FeatureError> {
+        let RenderContent::Planet { lighting, .. } = self.content else {
+            return Ok(Vec::new());
+        };
+        match self.core.feature(lighting) {
+            Some(l) => l.cluster_stats(self.core.device()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Lights resolved for the last view, and how many of them have a virtual shadow map
+    /// (planet scenes; the rest were asked to shadow and did not fit, or did not ask).
+    pub fn light_counts(&self) -> Option<(u32, u32)> {
+        let RenderContent::Planet { lighting, .. } = self.content else {
+            return None;
+        };
+        let lights = self.core.feature(lighting)?.view_lights();
+        Some((lights.len() as u32, lights.iter().filter(|l| l.vsm.is_some()).count() as u32))
+    }
+
+    /// What `lighting` has reported since the renderer was made: each distinct message once, in
+    /// order (at most 256), and the count of all of them.
+    pub fn light_messages(&self) -> (&[String], u64) {
+        (&self.light_messages, self.light_message_total)
     }
 
     pub fn toggle_terrain_diagnostic(&mut self) {
@@ -912,15 +979,41 @@ impl PreviewRenderer {
         Ok(())
     }
 
-    /// Freezes the terrain cut and exports it for the path tracer next frame. The camera
-    /// must stay where it is: the export is in this view's render space.
-    pub fn start_path_trace(&mut self) -> Result<(), FeatureError> {
+    /// Freezes the terrain cut and exports triangles for the path tracer next frame.
+    /// `world` exports the cut, a resident skirt, and coarser resident tiles. Otherwise the
+    /// export is the camera cut. Positions are in this frame's render space; a later camera
+    /// move transforms rays and does not rebuild the structures.
+    pub fn start_path_trace(&mut self, world: bool) -> Result<(), FeatureError> {
         let RenderContent::Planet { terrain, path: Some(_), .. } = self.content else {
             return Err("this renderer has no path tracer".into());
         };
         let feature = self.core.feature_mut(terrain).ok_or("terrain feature missing")?;
-        feature.set_frozen(true);
-        feature.request_trace_export(0);
+        if world {
+            // Keep selecting and uploading until the skirt and far pages have meshes.
+            // `finish_world_trace` freezes and exports.
+            feature.begin_world_trace(0);
+        } else {
+            feature.set_frozen(true);
+            feature.request_trace_export(0);
+        }
+        Ok(())
+    }
+
+    /// Tiles a pending world trace still has to load. `u32::MAX` when none is pending.
+    pub fn world_trace_blocked(&self) -> u32 {
+        let RenderContent::Planet { terrain, .. } = self.content else {
+            return u32::MAX;
+        };
+        self.core.feature(terrain).map(terrain::PlanetTerrain::world_trace_blocked).unwrap_or(u32::MAX)
+    }
+
+    /// Freezes the cut and exports the world set on the next frame.
+    pub fn finish_world_trace(&mut self) -> Result<(), FeatureError> {
+        let RenderContent::Planet { terrain, path: Some(_), .. } = self.content else {
+            return Err("this renderer has no path tracer".into());
+        };
+        let feature = self.core.feature_mut(terrain).ok_or("terrain feature missing")?;
+        feature.arm_world_trace();
         Ok(())
     }
 
@@ -929,6 +1022,14 @@ impl PreviewRenderer {
             return None;
         };
         self.core.feature(path)
+    }
+
+    pub fn restart_path_trace(&mut self) -> Result<(), FeatureError> {
+        let RenderContent::Planet { path: Some(path), .. } = self.content else {
+            return Err("this renderer has no path tracer".into());
+        };
+        self.core.feature_mut(path).ok_or("path tracer missing")?.restart();
+        Ok(())
     }
 
     pub fn reset_history(&self) {
@@ -992,12 +1093,15 @@ impl PreviewRenderer {
                 *exposure_ev100 - frame.exposure_stops
             }
         };
-        // Hand a finished export (recorded and submitted last frame) to the path tracer; it
-        // ignores a generation it already has.
-        if let RenderContent::Planet { terrain, path: Some(path), .. } = self.content
+        // The export is valid the frame after it was recorded. Hand it over once: repeating
+        // this clones the geometry on every accumulation frame for a generation the tracer
+        // already kept.
+        if !self.trace_handed
+            && let RenderContent::Planet { terrain, path: Some(path), .. } = self.content
             && let Some(geometry) = self.core.feature(terrain).and_then(terrain::PlanetTerrain::trace_geometry)
         {
             self.core.feature_mut(path).ok_or("path tracer missing")?.set_geometry(geometry);
+            self.trace_handed = true;
         }
         let camera = frame.camera.engine_camera(self.space, ev100);
         let report = self.core.render(&FrameDesc {
@@ -1011,6 +1115,19 @@ impl PreviewRenderer {
                 layers: !0,
             }],
         })?;
+        // Lights that were skipped or drawn without something they asked for (shadows, for local
+        // lights), each reported once by `lighting`.
+        if let RenderContent::Planet { lighting, .. } = self.content
+            && let Some(lighting) = self.core.feature_mut(lighting)
+        {
+            for message in lighting.take_errors() {
+                eprintln!("lighting: {message}");
+                self.light_message_total += 1;
+                if self.light_messages.len() < 256 && !self.light_messages.contains(&message) {
+                    self.light_messages.push(message);
+                }
+            }
+        }
         let mut errors = self.core.take_update_errors();
         errors.extend(self.core.take_gpu_errors());
         if !errors.is_empty() {

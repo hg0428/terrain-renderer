@@ -11,7 +11,7 @@
 //! - non-uniform scale and rotation (the bounding sphere's transform).
 
 use glam::{DQuat, DVec3, Vec3, Vec4};
-use lighting::{CascadeConfig, DirectionalLight, Illuminance, Lighting, Source};
+use lighting::{DirectionalLight, Illuminance, LightShadows, Lighting, Source};
 use material::{Materials, OpenPbr};
 use mesh::{DrawStatistics, InstanceId, MeshData, MeshInstance, Meshes};
 use render_core::determinism::{Seed, SimTime};
@@ -65,13 +65,12 @@ fn scene() -> Scene {
     let ground_m = mq.create(OpenPbr { base_color: Vec3::splat(0.5), specular_roughness: 0.6, ..Default::default() });
     let box_m = mq.create(OpenPbr { base_color: Vec3::new(0.8, 0.4, 0.2), specular_roughness: 0.4, ..Default::default() });
     let lq = renderer.feature(lighting).unwrap().queue();
-    let shadows = CascadeConfig { count: 3, near: 0.1, first_far: 15.0, max_distance: 150.0, map_size: 2048, caster_reach: 120.0, ..Default::default() };
     // A low sun from −x: shadows stretch toward +x.
     lq.create(DirectionalLight {
         source: Source::Direction { space: world, toward: DVec3::new(-0.9, 0.15, 0.4).normalize() },
         illuminance: Illuminance::Lux(100_000.0),
         color: [1.0, 1.0, 1.0],
-        shadows: Some(shadows),
+        shadows: Some(LightShadows::default()),
     });
 
     let gq = renderer.feature(meshes).unwrap().queue();
@@ -162,9 +161,6 @@ fn culling_changes_no_pixels() {
     assert_eq!(stats.instances, s.instances);
     assert_eq!(stats_all.views, vec![s.instances], "without frustum culling every instance is drawn");
     assert!(stats.views[0] > 20 && stats.views[0] < s.instances / 2, "camera view drew {} of {}", stats.views[0], s.instances);
-    assert!(!stats.shadow_views.is_empty());
-    let casters = stats_all.shadow_views[0];
-    assert!(stats.shadow_views.iter().all(|&n| n < casters), "every cascade culls some casters: {:?} of {casters}", stats.shadow_views);
     assert_eq!(stats, stats_fallback, "both draw paths cull the same");
 
     // And changed nothing.
@@ -184,9 +180,7 @@ fn a_caster_outside_the_view_still_shadows_it() {
     let (without, stats_without) = s.render(true, true);
     // The column is not in the camera view...
     assert_eq!(stats_with.views[0], stats_without.views[0], "the column must be outside the camera's frustum");
-    // ...but is drawn into the shadow map, and its shadow is in the image.
-    let shadow_draws = |s: &DrawStatistics| s.shadow_views.iter().sum::<u32>();
-    assert!(shadow_draws(&stats_with) > shadow_draws(&stats_without), "the column should be drawn into some cascade");
+    // ...but shadow pages are binned without the camera's cull, so its shadow is in the image.
     let changed = differing(&with, &without);
     let darker = with.iter().zip(&without).filter(|(a, b)| a.x < b.x * 0.5).count();
     eprintln!("column: {changed} pixels changed, {darker} at least twice as dark");
@@ -233,7 +227,7 @@ fn recording_two_hundred_meshes() {
     eprintln!(
         "{} instances, 203 meshes, {} cull views: median CPU record {multi:.3} ms with multi-draw, {fallback:.3} ms with a draw per mesh (whole frame, every feature)",
         stats.instances,
-        1 + stats.shadow_views.len()
+        stats.views.len()
     );
     assert!(s.device.take_errors().is_empty());
 }

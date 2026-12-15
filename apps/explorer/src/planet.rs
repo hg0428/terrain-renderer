@@ -41,15 +41,18 @@ pub struct TerrainView {
     #[serde(default)]
     pub no_snow: bool,
     pub sky_occlusion_dem: Option<PathBuf>,
+    /// Bake extent override in metres; `None` derives coverage from the DEM raster itself.
+    pub sky_occlusion_half_extent_m: Option<f32>,
+    /// Bake resolution override in texels; `None` derives 2.5-posting texels from the DEM.
+    pub sky_occlusion_resolution: Option<u32>,
     pub valley_fog: Option<ValleyFogConfig>,
     /// High-altitude cloud/cirrus shell shared by the sky view, environment probes and the
     /// path tracer; absent means a clear sky.
     pub cloud: Option<CloudLayerConfig>,
+    /// Local lights placed on the planet (see [`LightConfig`]); the sun is set by `sun_*`.
+    pub lights: Vec<LightConfig>,
     pub patch_budget: Option<u16>,
     pub mesh_mib: Option<u32>,
-    pub shadow_distance_m: Option<f64>,
-    /// Independent near-field shadow coverage for walkable terrain.
-    pub first_shadow_split_m: Option<f64>,
     pub latitude: f64,
     pub longitude: f64,
     pub altitude_m: f64,
@@ -74,10 +77,17 @@ pub struct TerrainView {
     /// for component captures. Never read from a view file.
     #[serde(skip)]
     pub hidden_light_terms: u32,
-    /// Shadow the sun with virtual shadow maps instead of cascades, set by `--vsm` while the
-    /// two are compared. Never read from a view file.
+    /// Redraw every requested shadow page every frame (`VirtualShadowConfig::cache` off), set by
+    /// `--vsm-uncached`: what a continuously moving sun costs. Never read from a view file.
     #[serde(skip)]
-    pub virtual_shadows: bool,
+    pub vsm_uncached: bool,
+    /// `--vsm-pool`: side of the virtual shadow page pool in texels, for pool-pressure tests.
+    /// Never read from a view file.
+    #[serde(skip)]
+    pub vsm_pool_size: Option<u32>,
+    /// `--vsm-table`: the virtual shadow page-table budget in entries. Never read from a view file.
+    #[serde(skip)]
+    pub vsm_page_table_entries: Option<u32>,
     /// Snow surface forms for terrain whose pages carry none, set by `--snow-form` while the
     /// cook does not yet write them. Never read from a view file.
     #[serde(skip)]
@@ -134,14 +144,188 @@ impl From<CloudLayerConfig> for lighting::CloudLayer {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum LightKind {
+    /// An emitting ball (radius 0 is a point), candela or lumens.
+    Sphere,
+    /// A sphere with a smooth cone about its direction, candela or lumens.
+    Spot,
+    /// A one-sided emitting rectangle, cd/m² or lumens.
+    Rect,
+}
+
+/// A local light in a terrain view file, in the planet's own coordinates. It stands at a
+/// latitude and longitude, `height_m` above the stored surface (ground plus snow) below it, or at
+/// an absolute `altitude_m` above the planet's radius; the brightness is in physical units. The
+/// aim (`heading_degrees` clockwise from north, `pitch_degrees` up from the horizon, as for the
+/// camera) is the axis of a spot and the normal a rectangle emits toward; the rectangle's width
+/// runs along the heading's right. Fields a kind does not use are rejected.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LightConfig {
+    pub kind: LightKind,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub height_m: Option<f64>,
+    pub altitude_m: Option<f64>,
+    /// Linear colour, scaled to luminance 1 at load.
+    pub color: [f32; 3],
+    /// Sphere and spot.
+    pub radius_m: f64,
+    pub candela: Option<f64>,
+    /// Sphere (over the full sphere) and spot (over its smooth cone), and rectangle (over its face).
+    pub lumens: Option<f64>,
+    /// Rectangle.
+    pub cd_per_m2: Option<f64>,
+    /// Rectangle width and height.
+    pub size_m: [f64; 2],
+    pub heading_degrees: f64,
+    pub pitch_degrees: f64,
+    /// Spot: half-angle of full intensity and of zero intensity.
+    pub inner_degrees: f64,
+    pub outer_degrees: f64,
+    /// Where the light ends; absent: where its peak illuminance falls to starlight.
+    pub range_m: Option<f64>,
+    /// Ask for shadows: perspective faces of virtual shadow maps, in the light's own space.
+    pub shadows: bool,
+}
+
+impl Default for LightConfig {
+    fn default() -> Self {
+        Self {
+            kind: LightKind::Sphere,
+            latitude: 0.0,
+            longitude: 0.0,
+            height_m: None,
+            altitude_m: None,
+            color: [1.0; 3],
+            radius_m: 0.0,
+            candela: None,
+            lumens: None,
+            cd_per_m2: None,
+            size_m: [0.0; 2],
+            heading_degrees: 0.0,
+            pitch_degrees: -90.0,
+            inner_degrees: 20.0,
+            outer_degrees: 35.0,
+            range_m: None,
+            shadows: false,
+        }
+    }
+}
+
+impl LightConfig {
+    fn validate(&self) -> Result<(), String> {
+        let positive = |name: &str, v: Option<f64>| v.map_or(Ok(()), |v| if v.is_finite() && v > 0.0 { Ok(()) } else { Err(format!("{name} must be positive")) });
+        if !(-90.0..=90.0).contains(&self.latitude) || !(-180.0..=180.0).contains(&self.longitude) {
+            return Err("latitude or longitude is out of range".into());
+        }
+        if self.height_m.is_some() == self.altitude_m.is_some() {
+            return Err("give exactly one of height_m and altitude_m".into());
+        }
+        if self.height_m.is_some_and(|h| !h.is_finite()) || self.altitude_m.is_some_and(|h| !h.is_finite() || h <= 0.0) {
+            return Err("height_m or altitude_m is not usable".into());
+        }
+        if !self.color.iter().all(|c| c.is_finite() && *c >= 0.0) || self.color.iter().all(|c| *c == 0.0) {
+            return Err("color must be finite, not negative, and not black".into());
+        }
+        positive("range_m", self.range_m)?;
+        positive("candela", self.candela)?;
+        positive("lumens", self.lumens)?;
+        positive("cd_per_m2", self.cd_per_m2)?;
+        if !(self.radius_m.is_finite() && self.radius_m >= 0.0) {
+            return Err("radius_m must not be negative".into());
+        }
+        let brightness = |a: Option<f64>, b: Option<f64>, names: &str| if a.is_some() != b.is_some() { Ok(()) } else { Err(format!("give exactly one of {names}")) };
+        match self.kind {
+            LightKind::Sphere | LightKind::Spot => {
+                brightness(self.candela, self.lumens, "candela and lumens")?;
+                if self.cd_per_m2.is_some() || self.size_m != [0.0; 2] {
+                    return Err("cd_per_m2 and size_m are for rectangles".into());
+                }
+                if self.kind == LightKind::Spot && !(0.0 <= self.inner_degrees && self.inner_degrees <= self.outer_degrees && self.outer_degrees < 180.0) {
+                    return Err("a spot needs 0 <= inner_degrees <= outer_degrees < 180".into());
+                }
+            }
+            LightKind::Rect => {
+                brightness(self.cd_per_m2, self.lumens, "cd_per_m2 and lumens")?;
+                if self.candela.is_some() || self.radius_m != 0.0 {
+                    return Err("candela and radius_m are for spheres and spots".into());
+                }
+                if !self.size_m.iter().all(|w| w.is_finite() && *w > 0.0) {
+                    return Err("a rectangle needs size_m, both positive".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The light as `lighting` takes it in `space` (the planet's), standing at `position` with
+    /// `local` turning the local frame (east, up, south) into the planet's axes.
+    fn describe(&self, space: SpaceId, position: DVec3, local: DQuat) -> lighting::LightDesc {
+        use lighting::{Intensity, Luminance};
+        let (sh, ch) = self.heading_degrees.to_radians().sin_cos();
+        let (sp, cp) = self.pitch_degrees.to_radians().sin_cos();
+        // Local axes: X east, Y up, Z south, so heading 0 looks along −Z.
+        let aim = DVec3::new(cp * sh, sp, -cp * ch);
+        let shadows = self.shadows.then(lighting::LightShadows::default);
+        let sphere = lighting::SphereLight {
+            space,
+            position,
+            radius: self.radius_m,
+            intensity: match (self.candela, self.lumens) {
+                (Some(cd), _) => Intensity::Candela(cd),
+                (_, lm) => Intensity::Lumens(lm.unwrap_or(0.0)),
+            },
+            color: self.color,
+            range: self.range_m,
+            shadows,
+        };
+        match self.kind {
+            LightKind::Sphere => sphere.into(),
+            LightKind::Spot => lighting::SpotLight {
+                light: sphere,
+                direction: local * aim,
+                inner: self.inner_degrees.to_radians(),
+                outer: self.outer_degrees.to_radians(),
+            }
+            .into(),
+            LightKind::Rect => {
+                let right = DVec3::new(ch, 0.0, sh);
+                let up = aim.cross(right);
+                lighting::RectLight {
+                    space,
+                    position,
+                    rotation: local * DQuat::from_mat3(&DMat3::from_cols(right, up, aim)),
+                    width: self.size_m[0],
+                    height: self.size_m[1],
+                    luminance: match (self.cd_per_m2, self.lumens) {
+                        (Some(l), _) => Luminance::CdPerM2(l),
+                        (_, lm) => Luminance::Lumens(lm.unwrap_or(0.0)),
+                    },
+                    color: self.color,
+                    range: self.range_m,
+                    shadows,
+                }
+                .into()
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ValleyFogConfig {
     pub density: f32,
     pub top_altitude_m: f32,
     pub falloff_m: f32,
-    #[serde(default)]
-    pub min_distance_m: f32,
+}
+
+impl From<ValleyFogConfig> for lighting::FogLayer {
+    fn from(fog: ValleyFogConfig) -> Self {
+        lighting::FogLayer::water_droplets(fog.density, fog.top_altitude_m, fog.falloff_m)
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -179,12 +363,13 @@ impl Default for TerrainView {
             moss: 0.0,
             no_snow: false,
             sky_occlusion_dem: None,
+            sky_occlusion_half_extent_m: None,
+            sky_occlusion_resolution: None,
             valley_fog: None,
             cloud: None,
+            lights: Vec::new(),
             patch_budget: None,
             mesh_mib: None,
-            shadow_distance_m: None,
-            first_shadow_split_m: None,
             latitude: 46.5,
             longitude: 11.5,
             altitude_m: 25_000.0,
@@ -199,7 +384,9 @@ impl Default for TerrainView {
             exposure_ev100: 14.0,
             display: TerrainDisplay::default(),
             hidden_light_terms: 0,
-            virtual_shadows: false,
+            vsm_uncached: false,
+            vsm_pool_size: None,
+            vsm_page_table_entries: None,
             snow_form: None,
         }
     }
@@ -212,20 +399,6 @@ impl TerrainView {
             Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
         };
         parse().map_err(|err| format!("{}: {err}", path.display()))
-    }
-
-    fn shadow_cascades(&self) -> lighting::CascadeConfig {
-        let mut cascades = lighting::CascadeConfig::default();
-        if let Some(max_dist) = self.shadow_distance_m {
-            let max_dist = max_dist.max(100.0);
-            cascades.max_distance = max_dist;
-            cascades.first_far = (max_dist * 0.0045).clamp(5.0, 280.0);
-            cascades.caster_reach = (max_dist * 0.50).max(2000.0);
-        }
-        if let Some(first) = self.first_shadow_split_m {
-            cascades.first_far = first;
-        }
-        cascades
     }
 
     pub fn rock_descriptor(&self) -> Result<material::RockDescriptorGpu, String> {
@@ -258,14 +431,10 @@ impl TerrainView {
 
     pub fn validate(&self) -> Result<(), String> {
         self.rock_descriptor()?;
-        let cascades = self.shadow_cascades();
         let invalid = [
             ("rock", self.rock.is_none() || self.rock.is_some()),
             ("wetness", (0.0..=1.0).contains(&self.wetness)),
             ("moss", (0.0..=1.0).contains(&self.moss)),
-            ("shadow_distance_m", self.shadow_distance_m.is_none_or(|d| d.is_finite() && d > 0.0)),
-            ("first_shadow_split_m", cascades.first_far > cascades.near
-                && cascades.first_far < cascades.max_distance),
             ("patch_budget", self.patch_budget.is_none_or(|count| count >= 6)),
             ("alpine", self.alpine.is_none_or(|r| {
                 (-90.0..=90.0).contains(&r.latitude) && (-180.0..=180.0).contains(&r.longitude)
@@ -311,6 +480,9 @@ impl TerrainView {
         ]
         .into_iter()
         .find(|(_, valid)| !valid);
+        for (i, light) in self.lights.iter().enumerate() {
+            light.validate().map_err(|why| format!("invalid light {i}: {why}"))?;
+        }
         match invalid {
             Some((name, _)) => Err(format!("invalid terrain view field {name}")),
             None => Ok(()),
@@ -338,6 +510,8 @@ pub struct PlanetScene {
     pub diagnostic_levels: bool,
     pub settings: terrain::TerrainSettings,
     basis: DQuat,
+    /// `view.lights` placed on the planet: position and local frame, in the planet's axes.
+    placed_lights: Vec<(DVec3, DQuat)>,
 }
 
 impl PlanetScene {
@@ -369,6 +543,23 @@ impl PlanetScene {
         }
         let east = DVec3::new(-slon, clon, 0.0);
         let basis = DQuat::from_mat3(&DMat3::from_cols(east, radial, east.cross(radial)));
+        let mut placed_lights = Vec::new();
+        for (i, light) in view.lights.iter().enumerate() {
+            let (sa, ca) = light.latitude.to_radians().sin_cos();
+            let (so, co) = light.longitude.to_radians().sin_cos();
+            let up = DVec3::new(ca * co, ca * so, sa);
+            let altitude = match (light.height_m, light.altitude_m) {
+                (Some(height), _) => {
+                    let ground = asset
+                        .surface_altitude(host.io.as_ref(), up)
+                        .map_err(|err| format!("ground below light {i} in {name}: {err}"))?;
+                    ground + height
+                }
+                (_, altitude) => altitude.unwrap_or(0.0),
+            };
+            let east = DVec3::new(-so, co, 0.0);
+            placed_lights.push((up * (asset.layout().radius() + altitude), DQuat::from_mat3(&DMat3::from_cols(east, up, east.cross(up)))));
+        }
         let mut settings = terrain::TerrainSettings::default();
         if let Some(count) = view.patch_budget {
             let quads = u64::from(asset.layout().quads());
@@ -395,8 +586,8 @@ impl PlanetScene {
                     region.latitude(),
                     region.longitude(),
                     asset.layout().radius(),
-                    28_000.0,
-                    768,
+                    view.sky_occlusion_half_extent_m,
+                    view.sky_occlusion_resolution,
                 ) {
                     Ok(map) => Some(map),
                     Err(err) => {
@@ -417,7 +608,13 @@ impl PlanetScene {
             sky_occlusion,
             diagnostic_levels,
             basis,
+            placed_lights,
         })
+    }
+
+    /// The view's local lights as `lighting` takes them, in the planet's `space`.
+    pub fn local_lights(&self, space: SpaceId) -> Vec<lighting::LightDesc> {
+        self.view.lights.iter().zip(&self.placed_lights).map(|(light, (position, local))| light.describe(space, *position, *local)).collect()
     }
 
     pub fn up(&self) -> DVec3 {
@@ -455,7 +652,8 @@ impl PlanetScene {
             },
             illuminance: lighting::Illuminance::Intensity(self.sun_luminous_intensity()),
             color: self.view.sun_color,
-            shadows: Some(self.view.shadow_cascades()),
+            // The sun's virtual shadow map, anchored to the camera's space (the planet).
+            shadows: Some(lighting::LightShadows::default()),
         }
     }
 
@@ -505,28 +703,6 @@ impl PlanetScene {
             exposure_stops: 0.0,
             empty: false,
             shadows,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TerrainView;
-
-    // A kilometre-scale first split smears the close-up drift's cast shadow.
-    #[test]
-    fn snow_closeup_keeps_near_shadow_resolution_and_distant_coverage() {
-        let mut view: TerrainView = serde_json::from_str(include_str!(
-            "../scenes/saentis-snow-closeup.json"
-        )).unwrap();
-        view.validate().unwrap();
-        let bounds = view.shadow_cascades().far_bounds();
-        assert_eq!(bounds[0], 90.0);
-        assert!(bounds.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!((bounds[3] - 45_000.0).abs() < 1e-6);
-        for split in [0.1, 45_000.0, f64::NAN] {
-            view.first_shadow_split_m = Some(split);
-            assert!(view.validate().is_err());
         }
     }
 }

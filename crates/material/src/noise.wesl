@@ -105,6 +105,81 @@ fn material_noise3(p: vec3f, seed: u32) -> Noise3 {
     return Noise3(value, vec3f(gx, gy, gz));
 }
 
+// Per-corner pseudo-random gradient direction in the cube [-1, 1]^3 from bit slices of the
+// same integer hash as the value noise. Mirrored bit-for-bit in Rust.
+fn material_gradient_dir(x: i32, y: i32, z: i32, seed: u32) -> vec3f {
+    let h = material_hash3i(x, y, z, seed);
+    return vec3f(
+        f32(h & 1023u) * (2.0 / 1023.0) - 1.0,
+        f32((h >> 10u) & 1023u) * (2.0 / 1023.0) - 1.0,
+        f32((h >> 20u) & 1023u) * (2.0 / 1023.0) - 1.0,
+    );
+}
+
+// Perlin-style gradient noise in roughly [-1, 1] with exact analytic derivatives per input
+// unit. Value noise's interpolated gradient is forced to zero on every lattice plane, so a
+// heightfield built from it shades as an axis-aligned quilt of rectangular patches; gradient
+// noise has continuous non-degenerate derivatives everywhere and no lattice-aligned structure.
+// Uses the quintic interpolant so the second derivative is continuous as well.
+fn material_gradient_noise3(p: vec3f, seed: u32) -> Noise3 {
+    let pf = floor(p);
+    let i = vec3i(pf);
+    let f = p - pf;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = f * f * (f * (f - 2.0) + 1.0) * 30.0;
+
+    let x = i.x;
+    let y = i.y;
+    let z = i.z;
+    let g000 = material_gradient_dir(x, y, z, seed);
+    let g100 = material_gradient_dir(x + 1, y, z, seed);
+    let g010 = material_gradient_dir(x, y + 1, z, seed);
+    let g110 = material_gradient_dir(x + 1, y + 1, z, seed);
+    let g001 = material_gradient_dir(x, y, z + 1, seed);
+    let g101 = material_gradient_dir(x + 1, y, z + 1, seed);
+    let g011 = material_gradient_dir(x, y + 1, z + 1, seed);
+    let g111 = material_gradient_dir(x + 1, y + 1, z + 1, seed);
+
+    let v000 = dot(g000, f);
+    let v100 = dot(g100, f - vec3f(1.0, 0.0, 0.0));
+    let v010 = dot(g010, f - vec3f(0.0, 1.0, 0.0));
+    let v110 = dot(g110, f - vec3f(1.0, 1.0, 0.0));
+    let v001 = dot(g001, f - vec3f(0.0, 0.0, 1.0));
+    let v101 = dot(g101, f - vec3f(1.0, 0.0, 1.0));
+    let v011 = dot(g011, f - vec3f(0.0, 1.0, 1.0));
+    let v111 = dot(g111, f - vec3f(1.0, 1.0, 1.0));
+
+    // Trilinear interpolation in coefficient form; the same coefficient combinations apply to
+    // the corner gradient vectors for the derivative's interpolation part.
+    let k0 = v000;
+    let k1 = v100 - v000;
+    let k2 = v010 - v000;
+    let k3 = v001 - v000;
+    let k4 = v000 - v100 - v010 + v110;
+    let k5 = v000 - v010 - v001 + v011;
+    let k6 = v000 - v100 - v001 + v101;
+    let k7 = -v000 + v100 + v010 - v110 + v001 - v101 - v011 + v111;
+
+    let value = k0 + k1 * u.x + k2 * u.y + k3 * u.z + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x + k7 * u.x * u.y * u.z;
+
+    let g0 = g000;
+    let g1 = g100 - g000;
+    let g2 = g010 - g000;
+    let g3 = g001 - g000;
+    let g4 = g000 - g100 - g010 + g110;
+    let g5 = g000 - g010 - g001 + g011;
+    let g6 = g000 - g100 - g001 + g101;
+    let g7 = -g000 + g100 + g010 - g110 + g001 - g101 - g011 + g111;
+
+    let gi = g0 + g1 * u.x + g2 * u.y + g3 * u.z + g4 * (u.x * u.y) + g5 * (u.y * u.z) + g6 * (u.z * u.x) + g7 * (u.x * u.y * u.z);
+
+    let dwx = du.x * (k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z);
+    let dwy = du.y * (k2 + k4 * u.x + k5 * u.z + k7 * u.x * u.z);
+    let dwz = du.z * (k3 + k5 * u.y + k6 * u.x + k7 * u.x * u.y);
+
+    return Noise3(value, gi + vec3f(dwx, dwy, dwz));
+}
+
 // Sine/cosine of a phase measured in turns, with integer turns removed before the
 // transcendental. Callers keep periodic phases in turns and still multiply derivatives by TAU.
 fn material_periodic_sin_turns(phase: f32) -> f32 {
@@ -125,11 +200,7 @@ fn material_filter_weight(feature_m: f32, footprint_m: f32) -> f32 {
     if footprint_m <= 0.0 {
         return 1.0;
     }
-    // Reconstruction limit: procedural detail must span several pixels before it can shade
-    // without undersampling moiré. Interpolated lattice noise carries energy above its nominal
-    // wavelength/2, so admitting detail at 1–2 px per wavelength (the previous ramp) froze
-    // swirling nyquist interference patterns into the frame at every distance.
-    return material_smoothstep(2.25, 4.0, feature_m / max(footprint_m, 1e-6));
+    return material_smoothstep(1.0, 2.0, feature_m / max(footprint_m, 1e-6));
 }
 
 // Fixed-persistence fractal noise. Removed octaves return their estimated slope variance for

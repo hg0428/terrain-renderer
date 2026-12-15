@@ -68,8 +68,10 @@ if [ -d "$terrain" ]; then
         reference-images/snow-covered-alpine-ridge-panorama.png "$out/snow-panorama.png" \
         apps/explorer/scenes/summit-regions.json "$out/summit-sheet.png" > "$out/summit-measures.json"
     step "frame budget: every frame after startup within 25 ms (40 fps), CPU and GPU"
-    python3 - "$out/snow-panorama.capture.json" "$out/pressure-12.capture.json" "$out/pressure-6.capture.json" "$out/holdout.capture.json" <<'PY'
+    rm -f "$out/gate-slow.txt"
+    if ! python3 - "$out/snow-panorama.capture.json" "$out/pressure-12.capture.json" "$out/pressure-6.capture.json" "$out/holdout.capture.json" <<'PY'
 import json, sys
+slow_runs = []
 # Regression bounds for this specific cooked view and grid. These check lost
 # coverage and settled detail independently from the renderer's 2 px goal.
 for path in sys.argv[1:]:
@@ -113,7 +115,10 @@ for path in sys.argv[1:]:
     print(f"{path} after startup: {len(late)} frames, worst {worst:.2f} ms, {len(over)} over 25 ms; "
           f"startup: {len(start)} frames, worst {max(max(r['cpu_ms']['total'], r['gpu_ms']) for r in start):.2f} ms")
     if over:
-        sys.exit(f"{path} frames over 25 ms after startup: {over[:10]}")
+        print(f"{path} frames over 25 ms after startup: {over[:10]}")
+        slow_runs.append(path)
+if slow_runs:
+    open(sys.argv[1].rsplit("/", 1)[0] + "/gate-slow.txt", "w").write("\n".join(slow_runs) + "\n")
 d = json.load(open(sys.argv[1]))
 cpu = d["timing"]["cpu"]["total_ms"]
 gpu = (d["timing"].get("gpu") or {}).get("total_ms")
@@ -126,7 +131,70 @@ if quiet:
     print(f"heap allocations per quiet frame: median {quiet['median']} over {quiet['frames']} frames")
 if not gpu:
     sys.exit("no GPU timing in the capture report")
+if slow_runs:
+    sys.exit("frame budget exceeded")
 PY
+    then
+        # The normal runs keep the shipped frame pacing, so they carry no per-pass times or shadow
+        # counters. Run each slow capture again with both diagnostics (the same deterministic replay;
+        # the diagnostic frame times are inflated by one submission per pass and read the GPU back
+        # every frame, so only the passes that grew and the counters mean anything) and say which
+        # passes grew in the frames that were slow, and what the shadow and terrain counters were.
+        if [ -s "$out/gate-slow.txt" ]; then
+            step "frame budget failed: diagnosing the slow runs (--frame-passes --vsm-stats)"
+            while read -r slow; do
+                name=$(basename "$slow" .capture.json)
+                case "$name" in
+                    pressure-12) extra="--mesh-mib 12"; scene=summit-panorama ;;
+                    pressure-6) extra="--mesh-mib 6"; scene=summit-panorama ;;
+                    holdout) extra=""; scene=summit-holdout ;;
+                    *) extra=""; scene=summit-panorama ;;
+                esac
+                # shellcheck disable=SC2086
+                target/release/explorer --terrain "$terrain" --terrain-view "apps/explorer/scenes/$scene.json" \
+                    --width 1920 --height 1080 --terrain-replay $extra --frame-passes --vsm-stats \
+                    --shot "$out/$name-diagnosed.png" > "$out/$name-diagnosed.log" 2>&1 || true
+                python3 - "$slow" "$out/$name-diagnosed.capture.json" <<'PY' || true
+import json, statistics, sys
+orig = json.load(open(sys.argv[1]))["timing"]["evidence"]["frames"]
+try:
+    diag = json.load(open(sys.argv[2]))["timing"]["evidence"]["frames"]
+except Exception as e:
+    print(f"{sys.argv[1]}: the diagnostic rerun wrote no capture ({e}); see its .log"); sys.exit(0)
+slow = [r["frame"] for r in orig if r["phase"] != "startup" and max(r["cpu_ms"]["total"], r["gpu_ms"]) > 25.0]
+by_id = {r["frame"]: r for r in diag}
+# Typical cost of each pass in each phase of the rerun, from its frames that are not in the slow list.
+typical = {}
+for r in diag:
+    if r["frame"] in slow:
+        continue
+    for name, ms in r.get("passes", []):
+        typical.setdefault((r["phase"], name), []).append(ms)
+typical = {k: statistics.median(v) for k, v in typical.items()}
+print(f"{sys.argv[1]}: {len(slow)} slow frames; rerun rows carry passes and shadow counters")
+for f in slow[:8]:
+    o, d = next(r for r in orig if r["frame"] == f), by_id.get(f)
+    t = o["terrain"]
+    print(f"  frame {f} [{o['phase']}] cpu {o['cpu_ms']['total']:.1f} ms gpu {o['gpu_ms']:.1f} ms; terrain drawn {t['drawn']} refining {t['refining']} "
+          f"reads {t['reads']} upload {t['upload_bytes']} B staged {t['staged_meshes']} mesh evictions {t['mesh_evictions']} pending pages {t['pending_pages']}")
+    if not d:
+        print("    no matching frame in the rerun"); continue
+    v = d.get("vsm")
+    if v:
+        print(f"    shadows (rerun): requested {v['requested']} needed {v['needed']} drawn {v['drawn']} pending {v['pending']} overflow {v['overflow']} "
+              f"resident {v['resident']} free {v['free']} bias {v['level_bias']:.2f} resets {v['resets']}")
+    grown = sorted(((ms - typical.get((d["phase"], n), ms), n, ms) for n, ms in d.get("passes", [])), reverse=True)[:4]
+    print("    passes that grew (rerun, over this phase's typical): " + ", ".join(f"{n} +{g:.2f} ms ({ms:.2f})" for g, n, ms in grown))
+# The rerun's own worst frames, in case this run's hitches fell elsewhere.
+worst = sorted((r for r in diag if r["phase"] != "startup"), key=lambda r: -r["cpu_ms"]["total"])[:3]
+for r in worst:
+    v = r.get("vsm") or {}
+    print(f"  rerun worst: frame {r['frame']} [{r['phase']}] cpu {r['cpu_ms']['total']:.1f} ms, shadows drawn {v.get('drawn')} pending {v.get('pending')} needed {v.get('needed')}")
+PY
+            done < "$out/gate-slow.txt"
+        fi
+        exit 1
+    fi
     echo
     echo "check passed; captures and their .capture.json files are in $out"
 else

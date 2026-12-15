@@ -2,7 +2,7 @@
 //! region. Fresnel branches are chosen stochastically (both polarisations averaged), so one
 //! geometric path serves all three colour channels; only the weight differs, through bulk
 //! absorption along the path length inside ice.
-use crate::geom::{fresnel, reflect, refract};
+use crate::geom::{Geo, fresnel, reflect, refract};
 use crate::rng::Rng;
 use crate::scene::{Air, Scene};
 use glam::DVec3 as V3;
@@ -111,6 +111,9 @@ pub enum End {
 pub struct WalkStats {
     pub tail_visits: u32,
     pub tail_scatters: u64,
+    /// A two-interface ray through one spherical component. The final exit may
+    /// still be blocked, so callers also require an escaped ray with two events.
+    pub single_sphere_transmission: bool,
 }
 
 impl Medium {
@@ -171,7 +174,8 @@ impl Medium {
                 },
                 Some((g, shift)) => {
                     let grain = &self.scene.grains[g as usize];
-                    let Some((t, n, pl)) = grain.cross(st.pos - shift, st.dir, true) else {
+                    let entry = st.pos - shift;
+                    let Some((t, n, pl)) = grain.cross(entry, st.dir, true) else {
                         // A point numerically outside the grain: treat as lost rather than loop.
                         CAPPED.fetch_add(1, Ordering::Relaxed);
                         return End::Dead;
@@ -186,6 +190,15 @@ impl Medium {
                     } else {
                         st.dir = refract(st.dir, -n, N_ICE, cos_i, cos_t.unwrap());
                         st.inside = None;
+                        if st.events == 2 && stats.tail_visits == 0
+                            && let Geo::Spheres { n, s } = grain.geo
+                        {
+                            stats.single_sphere_transmission = s[..n as usize].iter().any(|(c, r)| {
+                                let tolerance = 1e-8 * r;
+                                ((entry - *c).length() - r).abs() < tolerance
+                                    && ((pl - *c).length() - r).abs() < tolerance
+                            });
+                        }
                     }
                     if !roulette(&mut st.w, rng) {
                         return End::Dead;

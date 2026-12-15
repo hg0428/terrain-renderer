@@ -537,6 +537,26 @@ impl<'g> FrameGraph<'g> {
         self.push_buffer(BufEntry { origin: Origin::Transient, info: Some(info), import: None, usage: info.usage })
     }
 
+    /// Whether reading `tex` now would see contents: its contents are defined when the frame
+    /// starts (an imported or persistent texture), or a pass declared so far writes or renders
+    /// into it. Lets a feature that depends on another's output (a view's depth) skip work when
+    /// nobody produced it, where reading it would fail validation ("reads a resource before any
+    /// pass writes it"). Passes declared later don't count, so ask after the producers' phases.
+    pub fn has_writer(&self, tex: TextureRes) -> bool {
+        let g = &*self.g;
+        if g.textures[tex.0 as usize].origin.defined_at_start() {
+            return true;
+        }
+        g.accesses.iter().any(|a| {
+            a.res == Res::Texture(tex.0)
+                && match a.how {
+                    How::Texture(h) => h.writes(),
+                    How::Color | How::Depth => true,
+                    How::Buffer(_) => false,
+                }
+        })
+    }
+
     /// A texture from outside the graph (a surface frame, a host output, an asset).
     ///
     /// Importing the same texture again this frame (from any feature) returns the same

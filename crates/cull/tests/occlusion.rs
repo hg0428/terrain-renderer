@@ -1067,37 +1067,6 @@ fn each_participant_view_binds_its_own_pyramid() {
 }
 
 #[test]
-fn shadow_views_are_fully_culled_but_never_occluded() {
-    let occluding = vec![0.05; (WIDTH * HEIGHT) as usize];
-    let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
-    let mut harness = Harness::new(
-        "cull occlusion shadow views",
-        Mode::Realtime,
-        items,
-        &[occluding],
-    );
-    let clip = projection();
-    let views = [occlusion_view(clip, clip), CullView::shadow(0, clip)];
-    let frames = [identity_entry()];
-    let result = harness.run_frame(&views, &frames, &[None], true, true);
-    assert_eq!(
-        result.row_payloads(0),
-        HashSet::new(),
-        "the camera occludes the item"
-    );
-    assert_eq!(
-        result.row_payloads(1),
-        HashSet::from([0]),
-        "the shadow cascade still receives a full frustum cull"
-    );
-    assert_eq!(
-        result.row_payloads(2),
-        HashSet::new(),
-        "the camera has the only phase-2 row"
-    );
-}
-
-#[test]
 fn invalid_pyramids_fall_back_to_exact_single_phase_culling() {
     let occluding = vec![0.05; (WIDTH * HEIGHT) as usize];
     let items = vec![item(Vec3::new(0.0, 0.0, -10.0), 0.5, 0)];
@@ -1586,14 +1555,6 @@ fn malformed_occlusion_inputs_are_rejected_before_any_pass_is_declared() {
         build_error(&mut harness, &unused, 2, false)
             .unwrap()
             .contains("but only")
-    );
-    let mut shadow = CullView::shadow(0, clip);
-    shadow.hiz = 0;
-    let bad_shadow = [shadow];
-    assert!(
-        build_error(&mut harness, &bad_shadow, 1, false)
-            .unwrap()
-            .contains("shadow")
     );
 }
 

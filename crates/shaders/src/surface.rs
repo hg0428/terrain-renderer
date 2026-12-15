@@ -272,6 +272,15 @@ pub struct EnvLayer {
     /// Transport-filtered snow normal. Zero inherits the interface normal.
     pub volume_normal: Vec3,
     pub scattering: f32,
+    /// Up to four crystal faces. Each xyz is that face's normal times the fraction of the
+    /// footprint its specular lobe occupies, and w is its roughness. The fractions sum to at most
+    /// one and are removed from the smooth lobe. Zero leaves the whole ice reflection on the
+    /// smooth lobe.
+    pub interface_facets: [Vec4; 4],
+    /// Fraction of the footprint whose direct diffuse response uses each crystal face's normal.
+    /// Parallel to `interface_facets`. The components sum to at most one. Zero keeps the
+    /// aggregate normal.
+    pub grain_coverage: Vec4,
     /// Signed angular redistribution from the resolved grain population.
     pub grain_forward: f32,
     pub forward: f32,
@@ -314,6 +323,8 @@ impl EnvLayer {
             normal,
             volume_normal: Vec3::ZERO,
             scattering,
+            interface_facets: [Vec4::ZERO; 4],
+            grain_coverage: Vec4::ZERO,
             grain_forward: 0.0,
             forward,
         }
@@ -390,6 +401,13 @@ pub enum EnvironmentLayerError {
         /// The offending value.
         value: f32,
     },
+    /// Crystal-face area is outside [0, 1], its roughness is outside [0, 1], or either is not finite.
+    InvalidFacet {
+        /// Zero for `env0`, one for `env1`.
+        layer: usize,
+        /// The offending area or roughness.
+        value: f32,
+    },
 }
 
 impl std::fmt::Display for EnvironmentLayerError {
@@ -444,6 +462,10 @@ impl std::fmt::Display for EnvironmentLayerError {
             EnvironmentLayerError::InvalidForward { layer, value } => write!(
                 f,
                 "env{layer} snow forward redistribution {value} is outside its valid range or not finite"
+            ),
+            EnvironmentLayerError::InvalidFacet { layer, value } => write!(
+                f,
+                "env{layer} snow crystal face {value} is outside its valid range or not finite"
             ),
         }
     }
@@ -533,6 +555,45 @@ pub fn validate_environment_layer(
             value: total_forward,
         });
     }
+    let mut facet_sum = 0.0;
+    for slot in env.interface_facets {
+        let facet_area = slot.truncate().length();
+        if !facet_area.is_finite() || facet_area > 1.0 {
+            return Err(EnvironmentLayerError::InvalidFacet {
+                layer,
+                value: facet_area,
+            });
+        }
+        if !slot.w.is_finite() || !(0.0..=1.0).contains(&slot.w) {
+            return Err(EnvironmentLayerError::InvalidFacet {
+                layer,
+                value: slot.w,
+            });
+        }
+        facet_sum += facet_area;
+    }
+    if facet_sum > 1.0 + 1e-3 {
+        return Err(EnvironmentLayerError::InvalidFacet {
+            layer,
+            value: facet_sum,
+        });
+    }
+    let mut coverage_sum = 0.0;
+    for value in env.grain_coverage.to_array() {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(EnvironmentLayerError::InvalidFacet {
+                layer,
+                value,
+            });
+        }
+        coverage_sum += value;
+    }
+    if coverage_sum > 1.0 + 1e-3 {
+        return Err(EnvironmentLayerError::InvalidFacet {
+            layer,
+            value: coverage_sum,
+        });
+    }
     Ok(())
 }
 
@@ -609,6 +670,8 @@ impl SurfaceSample {
             normal: Vec3::ZERO,
             volume_normal: Vec3::ZERO,
             scattering: crate::pbr::layered::SNOW_SCATTERING_COEFFICIENT,
+            interface_facets: [Vec4::ZERO; 4],
+            grain_coverage: Vec4::ZERO,
             grain_forward: 0.0,
             forward: 0.0,
         };

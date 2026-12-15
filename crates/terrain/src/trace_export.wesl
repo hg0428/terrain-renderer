@@ -1,4 +1,4 @@
-import constants::{WIDE_INDICES};
+import constants::{WIDE_INDICES, PATCH_ROWS};
 import precision::{FrameView, GpuPos};
 import terrain::forward::{terrain_vertex, POINTS};
 
@@ -9,6 +9,7 @@ struct ExportParams {
     radius_m: f32,
     pocket_depth_m: f32,
     patch_count: u32,
+    local_indices: u32,
 }
 var<immediate> params: ExportParams;
 
@@ -38,25 +39,32 @@ fn raster_index(i: u32) -> u32 {
     return select(pair & 0xffffu, pair >> 16u, (i & 1u) != 0u);
 }
 
-// x: vertex of the row, y: row. Patch p owns vertices p * POINTS ..< (p + 1) * POINTS.
+fn patch_of(id: vec3u) -> u32 {
+    return id.y + id.z * PATCH_ROWS;
+}
+
+// x: vertex of the row, y/z: row. Patch p owns vertices p * POINTS ..< (p + 1) * POINTS.
 @compute @workgroup_size(64)
 fn export_vertices(@builtin(global_invocation_id) id: vec3u) {
-    if id.x >= POINTS || id.y >= params.patch_count { return; }
-    let row = trace_patches[id.y];
+    let row_id = patch_of(id);
+    if id.x >= POINTS || row_id >= params.patch_count { return; }
+    let row = trace_patches[row_id];
     let v = terrain_vertex(row.x + id.x, params.frame, params.origin, params.radius_m, params.pocket_depth_m);
-    let out = id.y * POINTS + id.x;
+    let out = row_id * POINTS + id.x;
     trace_positions[3u * out] = v.position.x;
     trace_positions[3u * out + 1u] = v.position.y;
     trace_positions[3u * out + 2u] = v.position.z;
     trace_attributes[out] = TraceVertex(v.radial, v.height, v.weighted_snow, v.shape, v.region);
 }
 
-// x: index of the row's draw, y: row. The draw's own stitch pattern, rebased to the
-// exported vertex range of its row.
+// x: index of the row's draw, y/z: row. Match mode writes indices already based at the patch.
+// World mode writes indices local to the patch; the BLAS first_vertex is the export base.
 @compute @workgroup_size(64)
 fn export_indices(@builtin(global_invocation_id) id: vec3u) {
-    if id.y >= params.patch_count { return; }
-    let row = trace_patches[id.y];
+    let row_id = patch_of(id);
+    if row_id >= params.patch_count { return; }
+    let row = trace_patches[row_id];
     if id.x >= row.z { return; }
-    trace_indices[row.w + id.x] = id.y * POINTS + raster_index(row.y + id.x);
+    let local = raster_index(row.y + id.x);
+    trace_indices[row.w + id.x] = select(row_id * POINTS + local, local, params.local_indices != 0u);
 }

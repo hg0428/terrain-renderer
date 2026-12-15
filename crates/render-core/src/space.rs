@@ -317,6 +317,14 @@ impl Spaces {
         Ok(self.pose_in(to, lca)?.to_local(p))
     }
 
+    /// The pose of `space` in the coordinates of space `to` (a point `p` in `space` is at
+    /// `pose.to_world(p)` in `to`), carried through their lowest common ancestor.
+    pub fn pose_relative_to(&self, space: SpaceId, to: SpaceId) -> Result<Pose, SpaceError> {
+        let lca = self.common_ancestor(space, to)?;
+        let (a, b) = (self.pose_in(space, lca)?, self.pose_in(to, lca)?);
+        Ok(Pose::new(b.to_local(a.position), (b.rotation.inverse() * a.rotation).normalize()))
+    }
+
     /// What a shader needs to bring positions stored in `space` to render space for a camera
     /// at `camera` (decision 0004): the camera's position in `space` as a `GpuPos`, and the
     /// rotation from `space`'s axes to render axes (the world root's).
@@ -383,6 +391,23 @@ mod tests {
         // The same through the sun is what we avoid: f64 at 30 AU has ~0.5 mm spacing.
         let via_root = w.spaces.transform_point(ship, cam.position, sun).unwrap() - w.spaces.transform_point(planet, rock, sun).unwrap();
         assert!((via_root.length() - 2.0).abs() > 1e-7, "the naive path loses precision (sanity check of the test)");
+    }
+
+    // Guards `pose_relative_to`, which the shadow cache compares frame to frame: it must place
+    // points exactly where `transform_point` does, for spaces on different branches.
+    #[test]
+    fn a_relative_pose_places_points_like_transform_point() {
+        let mut w = World::new();
+        let root = w.add("root", None, SpaceMotion::Fixed(Pose::WORLD));
+        let a = w.add("a", Some(root), SpaceMotion::Fixed(Pose::new(DVec3::new(10.0, 0.0, 0.0), DQuat::from_rotation_z(0.5))));
+        let b = w.add("b", Some(a), SpaceMotion::Driven(Pose::new(DVec3::new(0.0, 3.0, 1.0), DQuat::from_rotation_x(-0.2))));
+        let c = w.add("c", Some(root), SpaceMotion::Spin { position: DVec3::new(-4.0, 1.0, 0.0), pole: DQuat::IDENTITY, rate: 0.1, phase: 0.0 });
+        w.spaces.evaluate(3.0);
+        let p = DVec3::new(1.0, -2.0, 0.5);
+        for (from, to) in [(b, c), (c, b), (b, a), (a, b), (b, b)] {
+            let pose = w.spaces.pose_relative_to(from, to).unwrap();
+            assert!((pose.to_world(p) - w.spaces.transform_point(from, p, to).unwrap()).length() < 1e-12);
+        }
     }
 
     #[test]

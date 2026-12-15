@@ -24,6 +24,14 @@ const TERRAIN_REPLAY_TIMESTEP_SECONDS: f64 = 1.0 / 60.0;
 // PreviewRenderer currently submits Seed(0) for every Explorer frame. The seed is recorded
 // here because render_core::FrameReport does not echo the seed back to the application.
 const EXPLORER_FRAME_SEED: u64 = 0;
+/// Missed raster pixels may be this percent of the raster geometry. World and match use it.
+/// Extra hits are outside the budget: world rays legitimately hit skirt and far tiles the raster
+/// did not draw, and a view of empty sky has no raster geometry to miss.
+const COVERAGE_MISS_PERCENT: u64 = 1;
+/// Frames spent waiting for world-trace tiles before a partial export is refused.
+const WORLD_TRACE_WAIT_FRAMES: u32 = 240;
+/// Path-traced linear radiance. A miss carries sky radiance, not a geometry mask of zero.
+const PATH_RADIANCE_LAYOUT: &str = "image width x height, row-major from the top, 4 little-endian f32 per pixel: linear RGB radiance in nits (not exposed; sky radiance on misses, 0 only when that sky is black or left out), standard error of the mean luminance";
 
 #[derive(Clone, Copy)]
 pub(crate) enum CaptureMode {
@@ -79,6 +87,21 @@ struct TerrainReportMetadata {
     mesh_bytes: u64,
     resident: usize,
     resident_deepest: u8,
+    placement: PlacementMetadata,
+}
+
+/// Cell-table use of the terrain's shared grid: cells live and at peak against the cap, the
+/// mesh slots that share its buffer, patches declined for want of a cell, and lookup probes.
+#[derive(Clone, Serialize)]
+struct PlacementMetadata {
+    cells_live: u32,
+    cells_peak: u32,
+    cell_cap: u32,
+    mesh_slots: u32,
+    declined_patches: u32,
+    probe_mean: f32,
+    probe_max: u32,
+    probe_peak: u32,
 }
 
 impl From<terrain::TerrainReport> for TerrainReportMetadata {
@@ -117,6 +140,16 @@ impl From<terrain::TerrainReport> for TerrainReportMetadata {
             mesh_bytes: report.mesh_bytes,
             resident: report.resident,
             resident_deepest: report.resident_deepest,
+            placement: PlacementMetadata {
+                cells_live: report.placement.live,
+                cells_peak: report.placement.peak,
+                cell_cap: report.placement.cap,
+                mesh_slots: report.placement.slots,
+                declined_patches: report.placement.declines,
+                probe_mean: report.placement.probe_mean,
+                probe_max: report.placement.probe_max,
+                probe_peak: report.placement.probe_peak,
+            },
         }
     }
 }
@@ -301,9 +334,186 @@ fn assess_terrain(
     }
 }
 
-/// Reads back the converged reference, writes its linear radiance beside the PNG and checks
-/// that the traced rays saw the triangles the raster drew. A structure that silently misses
-/// every ray (seen on Metal in the ray-query spike) fails here instead of saving a sky-only image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PathCoverageSplit {
+    raster: u32,
+    traced: u32,
+    disagree: u32,
+    missed: u32,
+    extra: u32,
+}
+
+/// Splits `disagree` into raster pixels the rays missed and extra traced hits.
+/// `missed + extra = disagree` and `extra - missed = traced - raster`.
+fn path_coverage(coverage: trace::Coverage) -> Result<PathCoverageSplit, String> {
+    let raster = u64::from(coverage.raster);
+    let traced = u64::from(coverage.traced);
+    let disagree = u64::from(coverage.disagree);
+    let missed_twice = disagree.checked_add(raster).and_then(|sum| sum.checked_sub(traced));
+    let extra_twice = disagree.checked_add(traced).and_then(|sum| sum.checked_sub(raster));
+    let (Some(missed_twice), Some(extra_twice)) = (missed_twice, extra_twice) else {
+        return Err(format!(
+            "Path trace coverage counters are inconsistent: raster {raster}, traced {traced}, disagree {disagree}"
+        ));
+    };
+    if missed_twice % 2 != 0
+        || extra_twice % 2 != 0
+        || missed_twice / 2 + extra_twice / 2 != disagree
+    {
+        return Err(format!(
+            "Path trace coverage counters are inconsistent: raster {raster}, traced {traced}, disagree {disagree}"
+        ));
+    }
+    Ok(PathCoverageSplit {
+        raster: coverage.raster,
+        traced: coverage.traced,
+        disagree: coverage.disagree,
+        missed: u32::try_from(missed_twice / 2).unwrap_or(u32::MAX),
+        extra: u32::try_from(extra_twice / 2).unwrap_or(u32::MAX),
+    })
+}
+
+fn path_coverage_rejection(split: &PathCoverageSplit) -> Option<String> {
+    let raster = u64::from(split.raster);
+    let missed = u64::from(split.missed);
+    if raster == 0 || missed * 100 <= raster * COVERAGE_MISS_PERCENT {
+        return None;
+    }
+    Some(format!(
+        "Traced rays missed {missed} of {raster} raster geometry pixels (traced hits {}, extra {} px). A silent miss of the drawn cut is not a reference. Tolerance is {COVERAGE_MISS_PERCENT}% of raster geometry, the same for world and match; extra hits are not failures",
+        split.traced, split.extra,
+    ))
+}
+
+struct PathNoise {
+    relative_p50: Option<f32>,
+    relative_p95: Option<f32>,
+    relative_pixels: u32,
+    absolute_p50: Option<f32>,
+    absolute_p95: Option<f32>,
+    absolute_pixels: u32,
+}
+
+fn luminance(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+fn quantile(sorted: &[f32], q: f64) -> Option<f32> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let last = sorted.len() - 1;
+    let index = ((last as f64) * q).round() as usize;
+    sorted.get(index.min(last)).copied()
+}
+
+/// Relative error is over finite positive luminance. Absolute error includes sky pixels at zero.
+fn summarize_path_noise(mean: &[[f32; 3]], std_error: &[f32]) -> Result<PathNoise, String> {
+    if mean.len() != std_error.len() {
+        return Err(format!(
+            "Path trace noise: {} radiance pixels and {} error samples",
+            mean.len(),
+            std_error.len(),
+        ));
+    }
+    let mut relative = Vec::new();
+    let mut absolute = Vec::new();
+    for (rgb, error) in mean.iter().zip(std_error) {
+        if !error.is_finite() || *error < 0.0 {
+            continue;
+        }
+        let y = luminance(*rgb);
+        if !y.is_finite() {
+            continue;
+        }
+        absolute.push(*error);
+        if y > 0.0 {
+            relative.push(error / y);
+        }
+    }
+    relative.sort_by(f32::total_cmp);
+    absolute.sort_by(f32::total_cmp);
+    let pixels = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    Ok(PathNoise {
+        relative_p50: quantile(&relative, 0.5),
+        relative_p95: quantile(&relative, 0.95),
+        relative_pixels: pixels(relative.len()),
+        absolute_p50: quantile(&absolute, 0.5),
+        absolute_p95: quantile(&absolute, 0.95),
+        absolute_pixels: pixels(absolute.len()),
+    })
+}
+
+/// Heading of one terrain-capture frame. Fixed shots, including the world-geometry wait and the
+/// path trace, keep the requested camera. Only a terrain replay applies [`replay::pose`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShotMotion {
+    Fixed { phase: &'static str },
+    Replay { phase: &'static str, yaw_offset_deg: f32, far: bool },
+}
+
+fn shot_motion(
+    index: u32,
+    warmup_end: Option<u32>,
+    settled: u32,
+    world_waiting: bool,
+    path_started: bool,
+    replay_motion: bool,
+    cut: bool,
+) -> ShotMotion {
+    if path_started {
+        return ShotMotion::Fixed { phase: "path" };
+    }
+    if world_waiting {
+        return ShotMotion::Fixed { phase: "world" };
+    }
+    if let Some(end) = warmup_end {
+        let step = index.saturating_sub(end);
+        if step < settled || !replay_motion {
+            return ShotMotion::Fixed { phase: "settled" };
+        }
+        if cut {
+            let (phase, far) = replay::cut_pose(step - settled);
+            return ShotMotion::Replay { phase, yaw_offset_deg: 0.0, far };
+        }
+        let (phase, yaw_offset_deg) = replay::pose(step - settled);
+        return ShotMotion::Replay { phase, yaw_offset_deg, far: false };
+    }
+    ShotMotion::Fixed { phase: "startup" }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorldWait {
+    Continue,
+    Ready,
+    Partial { blocked: u32 },
+}
+
+/// `blocked == 0` exports. A timeout without `--path-partial` is an error, not a reference.
+fn world_wait_decision(blocked: u32, waited: u32, allow_partial: bool) -> Result<WorldWait, String> {
+    if blocked == 0 {
+        return Ok(WorldWait::Ready);
+    }
+    if waited <= WORLD_TRACE_WAIT_FRAMES {
+        return Ok(WorldWait::Continue);
+    }
+    if blocked == u32::MAX {
+        return Err(
+            "World trace never reported how many tiles were still loading; refusing to export a partial set as the reference."
+                .into(),
+        );
+    }
+    if !allow_partial {
+        return Err(format!(
+            "World trace still has {blocked} tiles without a mesh after {WORLD_TRACE_WAIT_FRAMES} frames. Refusing to treat that partial set as the reference. Pass --path-partial to trace what is resident and record geometry_status \"partial\"."
+        ));
+    }
+    Ok(WorldWait::Partial { blocked })
+}
+
+/// Reads back the converged reference and writes its linear radiance beside the PNG.
+/// A silent miss of raster geometry fails here. An empty sky and extra world hits do not:
+/// world and match share one miss tolerance.
 fn finish_path_trace(
     renderer: &PreviewRenderer,
     device: &Device,
@@ -311,38 +521,61 @@ fn finish_path_trace(
     shot: &Path,
     tracing_frames: u32,
     wall: std::time::Duration,
+    tiles_still_missing: Option<u32>,
 ) -> Result<PathTraceMetadata, String> {
     let tracer = renderer.path_tracer().ok_or("path tracer missing")?;
     let report = tracer.report();
     let coverage = tracer.read_coverage(device).map_err(|err| err.to_string())?;
     let image = tracer.read_mean(device).map_err(|err| err.to_string())?;
+    let geometry_status = if tiles_still_missing.is_some() { "partial" } else { "complete" };
     println!(
-        "Path trace: {} paths per pixel, {} triangles, {} restarts, {tracing_frames} frames, {:.1} s",
-        report.samples, report.triangles, report.restarts, wall.as_secs_f64(),
+        "Path trace: {} paths per pixel, {} triangles, {} instances, {} bytes, geometry {}, status {}, skirt absent {}, far absent {}, {} restarts, {tracing_frames} frames, {:.1} s",
+        report.samples,
+        report.triangles,
+        report.instances,
+        report.buffer_bytes,
+        report.mode.label(),
+        geometry_status,
+        report.absent_skirt,
+        report.absent_far,
+        report.restarts,
+        wall.as_secs_f64(),
     );
+    if let Some(missing) = tiles_still_missing {
+        println!(
+            "Path trace geometry is partial: {missing} world tiles had no mesh when the export was armed. This is not a complete reference."
+        );
+    }
     println!(
         "Path trace coverage: raster geometry {} px, traced hits {} px, disagreeing {} px",
         coverage.raster, coverage.traced, coverage.disagree,
     );
-    if coverage.raster == 0 || u64::from(coverage.disagree) * 100 > u64::from(coverage.raster) {
-        return Err(format!(
-            "Traced rays disagree with the raster on {} of {} geometry pixels; the acceleration structure is not the drawn cut",
-            coverage.disagree, coverage.raster,
-        ));
+    let split = path_coverage(coverage)?;
+    println!(
+        "Path trace coverage split: missed {} px, extra {} px (miss tolerance {COVERAGE_MISS_PERCENT}% of raster geometry; empty sky and extra hits are allowed, for world and match)",
+        split.missed, split.extra,
+    );
+    let noise = summarize_path_noise(&image.mean, &image.std_error)?;
+    match (noise.relative_p50, noise.relative_p95) {
+        (Some(p50), Some(p95)) => println!(
+            "Path trace noise: relative standard error of pixel luminance p50 {p50:.4} p95 {p95:.4} over {} pixels",
+            noise.relative_pixels
+        ),
+        _ => println!(
+            "Path trace noise: relative standard error undefined ({} pixels with finite positive luminance)",
+            noise.relative_pixels
+        ),
     }
-    let mut relative: Vec<f32> = image
-        .mean
-        .iter()
-        .zip(&image.std_error)
-        .filter_map(|(m, e)| {
-            let y = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2];
-            (y > 0.0 && y.is_finite()).then_some(e / y)
-        })
-        .collect();
-    relative.sort_by(f32::total_cmp);
-    let quantile = |q: f64| relative.get(((relative.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(f32::NAN);
-    let (p50, p95) = (quantile(0.5), quantile(0.95));
-    println!("Path trace noise: relative standard error of pixel luminance p50 {p50:.4} p95 {p95:.4}");
+    match (noise.absolute_p50, noise.absolute_p95) {
+        (Some(p50), Some(p95)) => println!(
+            "Path trace noise: absolute standard error of pixel luminance p50 {p50:.4} p95 {p95:.4} nits over {} pixels",
+            noise.absolute_pixels
+        ),
+        _ => println!("Path trace noise: absolute standard error undefined (no finite pixels)"),
+    }
+    if let Some(rejection) = path_coverage_rejection(&split) {
+        return Err(rejection);
+    }
     let radiance = shot.with_extension("pathtrace.f32");
     let mut bytes = Vec::with_capacity(image.mean.len() * 16);
     for (m, e) in image.mean.iter().zip(&image.std_error) {
@@ -359,18 +592,31 @@ fn finish_path_trace(
         no_sun: settings.no_sun,
         seed: settings.seed,
         triangles: report.triangles,
+        geometry: report.mode.label(),
+        instances: report.instances,
+        buffer_bytes: report.buffer_bytes,
+        absent_skirt: report.absent_skirt,
+        absent_far: report.absent_far,
         restarts: report.restarts,
         tracing_frames,
         tracing_wall_seconds: wall.as_secs_f64(),
         coverage: PathCoverageMetadata {
-            raster_geometry_pixels: coverage.raster,
-            traced_hit_pixels: coverage.traced,
-            disagreeing_pixels: coverage.disagree,
+            raster_geometry_pixels: split.raster,
+            traced_hit_pixels: split.traced,
+            disagreeing_pixels: split.disagree,
+            missed_raster_pixels: split.missed,
+            extra_hit_pixels: split.extra,
         },
-        relative_std_error_p50: p50,
-        relative_std_error_p95: p95,
+        relative_std_error_p50: noise.relative_p50,
+        relative_std_error_p95: noise.relative_p95,
+        relative_std_error_pixels: noise.relative_pixels,
+        absolute_std_error_p50_nits: noise.absolute_p50,
+        absolute_std_error_p95_nits: noise.absolute_p95,
+        absolute_std_error_pixels: noise.absolute_pixels,
+        geometry_status,
+        world_tiles_still_missing: tiles_still_missing,
         radiance_file: path_text(&radiance),
-        radiance_layout: "image width x height, row-major from the top, 4 little-endian f32 per pixel: linear RGB radiance in nits (not exposed; 0 where no geometry), standard error of the mean luminance",
+        radiance_layout: PATH_RADIANCE_LAYOUT,
     })
 }
 
@@ -1050,6 +1296,10 @@ struct PathCoverageMetadata {
     raster_geometry_pixels: u32,
     traced_hit_pixels: u32,
     disagreeing_pixels: u32,
+    /// Raster depth with no traced centre-ray hit. This is the coverage failure.
+    missed_raster_pixels: u32,
+    /// Traced hits where the raster has no geometry. Allowed for world and match.
+    extra_hit_pixels: u32,
 }
 
 #[derive(Clone, Serialize)]
@@ -1061,14 +1311,33 @@ struct PathTraceMetadata {
     no_sun: bool,
     seed: u32,
     triangles: u32,
+    /// `world` or `camera-cut`.
+    geometry: &'static str,
+    instances: u32,
+    buffer_bytes: u64,
+    absent_skirt: u32,
+    absent_far: u32,
     restarts: u32,
     tracing_frames: u32,
     tracing_wall_seconds: f64,
     /// Last frame: raster depth coverage against traced centre rays.
     coverage: PathCoverageMetadata,
-    /// Standard error of each geometry pixel's mean luminance over that mean.
-    relative_std_error_p50: f32,
-    relative_std_error_p95: f32,
+    /// Relative standard error of mean luminance, over pixels with finite positive luminance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relative_std_error_p50: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relative_std_error_p95: Option<f32>,
+    relative_std_error_pixels: u32,
+    /// Standard error of mean luminance in nits, over every finite pixel, sky included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absolute_std_error_p50_nits: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absolute_std_error_p95_nits: Option<f32>,
+    absolute_std_error_pixels: u32,
+    /// `complete`, or `partial` when `--path-partial` armed an export that still had tiles missing.
+    geometry_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    world_tiles_still_missing: Option<u32>,
     /// Raw linear radiance beside the PNG.
     radiance_file: String,
     radiance_layout: &'static str,
@@ -1600,6 +1869,10 @@ fn render_offscreen_capture(
     let gpu_samples = renderer.gpu_time(final_frame_report.frame)
         .map(|ms| (final_frame_report.frame, ms)).into_iter().collect();
     let mut evidence = replay::Evidence::default();
+    evidence.final_vsm = replay::read_vsm(renderer)?;
+    let (messages, total) = renderer.light_messages();
+    evidence.light_messages = messages.to_vec();
+    evidence.light_message_total = total;
     if profile && device.timer_status().submissions {
         evidence.diagnostic_passes = replay::profile(renderer, device, &target, frame, time, 1)?;
     }
@@ -1715,11 +1988,32 @@ pub(crate) fn terrain_capture(
     );
     let mut recorder = replay::Recorder::default();
     let timed = device.timer_status().submissions;
+    if options.frame_passes {
+        if !timed {
+            return Err("--frame-passes needs GPU submission timing".into());
+        }
+        recorder.profile_every_frame(&mut renderer);
+    }
     let mut frame = planet.frame(options.shadows);
     let settled = std::env::var("EXPLORER_SETTLED_FRAMES").ok()
         .map(|v| v.parse::<u32>().map_err(|_| "Invalid EXPLORER_SETTLED_FRAMES"))
         .transpose()?.unwrap_or(if options.pass_times { 120 } else { 0 });
-    let extra = if options.terrain_replay { replay::PATH_LEN } else { 0 };
+    let extra = match (options.terrain_replay, &options.terrain_cut) {
+        (false, _) => 0,
+        (true, Some(_)) => replay::CUT_LEN,
+        (true, None) => replay::PATH_LEN,
+    };
+    // The camera `--terrain-cut` jumps to: the pose of another view of the same terrain, with its
+    // ground clearance resolved against the terrain like the first view's.
+    let cut_camera = match &options.terrain_cut {
+        Some(path) => {
+            let view = TerrainView::load(path)?;
+            view.validate().map_err(|err| format!("{}: {err}", path.display()))?;
+            let destination = PlanetScene::load(planet.source_path.clone(), view, false, None)?;
+            Some(destination.frame(options.shadows).camera)
+        }
+        None => None,
+    };
     let mut settled_frames = None;
     let mut cpu_times = Vec::new();
     let mut peak_stitched = 0usize;
@@ -1751,28 +2045,40 @@ pub(crate) fn terrain_capture(
     let mut warmup_end = None;
     // Path trace: the frame the cut was frozen and exported, and when tracing began.
     let mut path_start: Option<(u32, std::time::Instant)> = None;
+    let mut world_wait: Option<u32> = None;
+    let mut partial_tiles: Option<u32> = None;
     let mut i = 0u32;
     let (target, final_frame_report, report) = loop {
-        let (phase, yaw) = if path_start.is_some() {
-            ("path", 0.0)
-        } else if let Some(frames) = options.terrain_flight {
+        let (phase, yaw) = if let Some(frames) = options.terrain_flight {
             let t = (f64::from(i) / (f64::from(frames.max(2) - 1) * 0.8)).min(1.0);
             let altitude = 12_000_000.0 * (planet.view.altitude_m / 12_000_000.0).powf(t);
             let pitch = -90.0 + (planet.view.pitch_degrees + 90.0) * t as f32;
             frame.camera = planet.camera(altitude, pitch);
             ("flight", 0.0)
-        } else if let Some(end) = warmup_end {
-            let step = i - end;
-            if step < settled {
-                ("settled", 0.0)
-            } else {
-                let pose = replay::pose(step - settled);
-                frame = planet.frame(options.shadows);
-                frame.camera.offset_heading(pose.1.to_radians());
-                pose
-            }
         } else {
-            ("startup", 0.0)
+            match shot_motion(
+                i,
+                warmup_end,
+                settled,
+                world_wait.is_some(),
+                path_start.is_some(),
+                options.terrain_replay,
+                options.terrain_cut.is_some(),
+            ) {
+                ShotMotion::Fixed { phase } => {
+                    // Requested camera. A longer stream or the world wait must not turn a still shot.
+                    frame = planet.frame(options.shadows);
+                    (phase, 0.0)
+                }
+                ShotMotion::Replay { phase, yaw_offset_deg, far } => {
+                    frame = planet.frame(options.shadows);
+                    frame.camera.offset_heading(yaw_offset_deg.to_radians());
+                    if let (true, Some(camera)) = (far, &cut_camera) {
+                        frame.camera = camera.clone();
+                    }
+                    (phase, yaw_offset_deg)
+                }
+            }
         };
         let target = recorder.target(device, &desc)?;
         let allocations_before = alloc::count();
@@ -1780,7 +2086,7 @@ pub(crate) fn terrain_capture(
             Target::Texture(&target), SimTime(f64::from(i) * TERRAIN_REPLAY_TIMESTEP_SECONDS), frame,
         ).map_err(|err| err.to_string())?;
         let allocations = alloc::count() - allocations_before;
-        if report.submissions != 1 || report.gpu_errors != 0 || report.update_errors != 0 {
+        if (report.submissions != 1 && !options.frame_passes) || report.submissions == 0 || report.gpu_errors != 0 || report.update_errors != 0 {
             return Err(format!("Invalid replay submission at frame {}: {report:?}", report.frame));
         }
         let terrain = renderer.terrain_report().ok_or("terrain observations missing")?;
@@ -1794,10 +2100,11 @@ pub(crate) fn terrain_capture(
             save_capture(&shot.with_extension(format!("replay-{step:04}.png")), options.size, &pixels)?;
         }
         cpu_times.push(report.cpu);
+        let vsm = if options.vsm_stats { replay::read_vsm(&renderer)? } else { None };
         recorder.record(replay::Sample {
             frame: report.frame, phase, yaw_offset_deg: yaw, cpu_ms: report.cpu.into(),
-            gpu_ms: None, terrain: terrain.into(), allocations,
-        }, &renderer, timed);
+            gpu_ms: None, terrain: terrain.into(), allocations, vsm, passes: Vec::new(),
+        }, &mut renderer, device, timed)?;
         i = i.checked_add(1).ok_or("Replay frame overflow")?;
         if let Some(frames) = options.terrain_flight {
             if i == frames { break (target, report, terrain); }
@@ -1807,10 +2114,41 @@ pub(crate) fn terrain_capture(
                 settled_frames = (settled != 0).then_some(settled);
             }
             if let Some(path) = options.path_trace {
+                if warmup_end.is_none() && i >= 360 {
+                    return Err("Terrain did not settle in 360 frames; refusing to freeze a refining cut".into());
+                }
                 match path_start {
-                    None if warmup_end.is_some() || i >= 360 => {
-                        renderer.start_path_trace().map_err(|err| err.to_string())?;
-                        path_start = Some((i, std::time::Instant::now()));
+                    // Honour the diagnostic window before switching phases. Starting immediately
+                    // after warmup left --pass-times with zero settled samples and no saved shot.
+                    None if warmup_end.is_some_and(|end| i - end >= settled) => {
+                        if options.path_match {
+                            renderer.start_path_trace(false).map_err(|err| err.to_string())?;
+                            path_start = Some((i, std::time::Instant::now()));
+                        } else if world_wait.is_none() {
+                            renderer.start_path_trace(true).map_err(|err| err.to_string())?;
+                            world_wait = Some(i);
+                        } else {
+                            let waited = i.saturating_sub(world_wait.unwrap_or(i));
+                            match world_wait_decision(
+                                renderer.world_trace_blocked(),
+                                waited,
+                                options.path_partial,
+                            )? {
+                                WorldWait::Continue => {}
+                                WorldWait::Ready => {
+                                    renderer.finish_world_trace().map_err(|err| err.to_string())?;
+                                    path_start = Some((i, std::time::Instant::now()));
+                                }
+                                WorldWait::Partial { blocked } => {
+                                    eprintln!(
+                                        "World trace partial: {blocked} tiles still have no mesh after {WORLD_TRACE_WAIT_FRAMES} frames; tracing the resident set because --path-partial was set. geometry_status is partial, not a complete reference."
+                                    );
+                                    partial_tiles = Some(blocked);
+                                    renderer.finish_world_trace().map_err(|err| err.to_string())?;
+                                    path_start = Some((i, std::time::Instant::now()));
+                                }
+                            }
+                        }
                     }
                     Some(_) if renderer.path_tracer().is_some_and(trace::PathTracer::converged) => {
                         break (target, report, terrain);
@@ -1836,16 +2174,45 @@ pub(crate) fn terrain_capture(
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
     };
-    recorder.finish(&renderer, device, options)?;
+    recorder.finish(&mut renderer, device, options)?;
     let final_frame_index = i - 1;
     let path_trace = match (options.path_trace, path_start) {
         (Some(settings), Some((start, began))) => {
             let shot = options.shot.as_deref().ok_or("--path-trace needs --shot")?;
-            Some(finish_path_trace(&renderer, device, settings, shot, final_frame_index + 1 - start, began.elapsed())?)
+            Some(finish_path_trace(
+                &renderer,
+                device,
+                settings,
+                shot,
+                final_frame_index + 1 - start,
+                began.elapsed(),
+                partial_tiles,
+            )?)
         }
         _ => None,
     };
     let mut evidence = recorder.evidence;
+    evidence.final_vsm = replay::read_vsm(&renderer)?;
+    let (messages, total) = renderer.light_messages();
+    evidence.light_messages = messages.to_vec();
+    evidence.light_message_total = total;
+    if options.terrain_cut.is_some() {
+        let rows: Vec<_> = evidence.frames.iter().map(|r| replay::CutRow {
+            phase: r.phase,
+            cpu_ms: r.cpu_ms.total,
+            gpu_ms: r.gpu_ms,
+            refining: r.terrain.refining,
+            shadow: r.vsm.as_ref().map(|v| (v.drawn, v.pending, v.overflow)),
+        }).collect();
+        evidence.cuts = replay::cut_reports(&rows);
+        for c in &evidence.cuts {
+            println!(
+                "Cut {}: {} frames, shadows settled after {:?}, terrain settled after {:?}, frames with incomplete shadows {:?}, peak pages drawn {:?}, worst CPU {:.2} ms, worst GPU {:?} ms",
+                c.phase, c.frames, c.frames_until_shadows_settled, c.frames_until_terrain_settled,
+                c.frames_with_incomplete_shadows, c.peak_drawn_pages, c.worst_cpu_ms, c.worst_gpu_ms,
+            );
+        }
+    }
     let gpu_samples: Vec<_> = evidence.frames.iter()
         .filter_map(|row| row.gpu_ms.map(|ms| (row.frame, ms))).collect();
     if settled_frames.is_some() {
@@ -1860,7 +2227,13 @@ pub(crate) fn terrain_capture(
     let time = SimTime(f64::from(final_frame_index) * TERRAIN_REPLAY_TIMESTEP_SECONDS);
     if options.pass_times || (timed && options.shot.is_some()) {
         let diagnostic = device.create_texture(&desc).map_err(|e| e.to_string())?;
-        let count = if options.pass_times { settled.max(1) } else { 1 };
+        let mut count = if options.pass_times { settled.max(1) } else { 1 };
+        if let Some(settings) = options.path_trace {
+            // Reference readback is complete, and the diagnostic target is independent.
+            // Profile actual path dispatches, not just repeated resolves of a finished image.
+            renderer.restart_path_trace().map_err(|e| e.to_string())?;
+            count = count.min(settings.target_samples.div_ceil(settings.samples_per_frame.max(1)));
+        }
         evidence.diagnostic_passes = replay::profile(&mut renderer, device, &diagnostic, frame, time, count)?;
     }
     let run_totals = TerrainRunTotals {
@@ -2268,6 +2641,7 @@ mod tests {
             mesh_bytes: 1 << 20,
             resident: 20,
             resident_deepest: 5,
+            placement: Default::default(),
         };
         let validation = assess_terrain(report, 0, Some(1.0));
         CaptureMetadata {
@@ -2505,5 +2879,157 @@ mod tests {
         assert_eq!(json["schema"], CAPTURE_METADATA_SCHEMA);
         assert_eq!(json["image"]["path"], path_text(&image_path));
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn world_wait_and_match_keep_the_same_requested_camera() {
+        // Catches world_wait falling through into replay::pose and turning a still shot.
+        let world = shot_motion(220, Some(20), 0, true, false, false, false);
+        let matched = shot_motion(22, Some(12), 0, false, true, false, false);
+        let tracing_after_wait = shot_motion(220, Some(20), 0, true, true, false, false);
+        assert_eq!(world, ShotMotion::Fixed { phase: "world" });
+        assert_eq!(matched, ShotMotion::Fixed { phase: "path" });
+        assert_eq!(tracing_after_wait, ShotMotion::Fixed { phase: "path" });
+        assert_eq!(super::replay::pose(200).1, 180.0);
+        assert_eq!(super::replay::pose(10).1, 15.0);
+        let still = shot_motion(220, Some(20), 0, false, false, false, false);
+        assert_eq!(still, ShotMotion::Fixed { phase: "settled" });
+    }
+
+    #[test]
+    fn replay_motion_still_uses_pose_after_settled_frames() {
+        // Catches a camera lock that also freezes the terrain replay's turn.
+        let holding = shot_motion(100, Some(20), 120, false, false, true, false);
+        assert_eq!(holding, ShotMotion::Fixed { phase: "settled" });
+        let turning = shot_motion(220, Some(20), 0, false, false, true, false);
+        let (phase, yaw) = super::replay::pose(200);
+        assert_eq!(turning, ShotMotion::Replay { phase, yaw_offset_deg: yaw, far: false });
+        assert_eq!(yaw, 180.0);
+    }
+
+    #[test]
+    fn world_wait_timeout_is_not_a_silent_reference() {
+        // Catches the 240-frame give-up exporting missing tiles as a complete ground truth.
+        assert_eq!(world_wait_decision(0, 500, false).unwrap(), WorldWait::Ready);
+        assert_eq!(world_wait_decision(4, WORLD_TRACE_WAIT_FRAMES, false).unwrap(), WorldWait::Continue);
+        let refused = world_wait_decision(12, WORLD_TRACE_WAIT_FRAMES + 1, false).unwrap_err();
+        assert!(refused.contains("12"));
+        assert!(refused.contains("partial"));
+        assert!(refused.contains("reference"));
+        assert_eq!(
+            world_wait_decision(12, WORLD_TRACE_WAIT_FRAMES + 1, true).unwrap(),
+            WorldWait::Partial { blocked: 12 },
+        );
+        assert!(world_wait_decision(u32::MAX, WORLD_TRACE_WAIT_FRAMES + 1, true).is_err());
+    }
+
+    #[test]
+    fn coverage_allows_empty_sky_and_extra_hits_and_rejects_missed_raster() {
+        // Catches a check that fails an empty sky or extra world hits, or accepts a silent miss.
+        let empty_sky = path_coverage(trace::Coverage { raster: 0, traced: 0, disagree: 0 }).unwrap();
+        assert!(path_coverage_rejection(&empty_sky).is_none());
+        let extra = path_coverage(trace::Coverage { raster: 10_000, traced: 14_900, disagree: 5_100 }).unwrap();
+        assert_eq!((extra.missed, extra.extra), (100, 5_000));
+        assert!(path_coverage_rejection(&extra).is_none());
+        let sky_with_hits = path_coverage(trace::Coverage { raster: 0, traced: 40, disagree: 40 }).unwrap();
+        assert_eq!((sky_with_hits.missed, sky_with_hits.extra), (0, 40));
+        assert!(path_coverage_rejection(&sky_with_hits).is_none());
+        let silent = path_coverage(trace::Coverage { raster: 800, traced: 0, disagree: 800 }).unwrap();
+        let rejection = path_coverage_rejection(&silent).unwrap();
+        assert!(rejection.contains("missed 800"));
+        assert!(rejection.contains("800"));
+        let over = path_coverage(trace::Coverage { raster: 10_000, traced: 9_899, disagree: 101 }).unwrap();
+        assert_eq!(over.missed, 101);
+        assert!(path_coverage_rejection(&over).is_some());
+        assert!(path_coverage(trace::Coverage { raster: 3, traced: 1, disagree: 1 }).is_err());
+    }
+
+    #[test]
+    fn path_noise_reports_pixels_including_dark_sky() {
+        // Catches noise quantiles that drop zero-luminance sky or hide how many pixels they used.
+        let mean = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [2.0, 2.0, 2.0]];
+        let error = [0.0, 0.1, 0.2, 0.4];
+        let noise = summarize_path_noise(&mean, &error).unwrap();
+        assert_eq!(noise.absolute_pixels, 4);
+        assert_eq!(noise.relative_pixels, 2);
+        assert_eq!(noise.absolute_p50, Some(0.2));
+        assert!(noise.relative_p50.unwrap() > 0.0);
+        let black = summarize_path_noise(&[[0.0, 0.0, 0.0]], &[0.05]).unwrap();
+        assert_eq!(black.relative_pixels, 0);
+        assert!(black.relative_p50.is_none());
+        assert_eq!(black.absolute_pixels, 1);
+        assert_eq!(black.absolute_p50, Some(0.05));
+    }
+
+    #[test]
+    fn path_radiance_layout_names_sky_on_misses() {
+        // Catches the layout string that called a miss zero instead of sky radiance.
+        assert!(PATH_RADIANCE_LAYOUT.contains("sky radiance on misses"));
+        assert!(!PATH_RADIANCE_LAYOUT.contains("0 where no geometry"));
+    }
+
+    #[test]
+    fn path_direct_is_sun_only_and_bounces_default_to_32() {
+        // Catches --path-direct leaving the sky on, and the help claiming a bounce default of 6.
+        let direct = Options::parse_args(&strings(&[
+            "--terrain",
+            "terrain",
+            "--shot",
+            "out.png",
+            "--path-trace",
+            "16",
+            "--path-direct",
+        ]))
+        .unwrap()
+        .unwrap();
+        let path = direct.path_trace.unwrap();
+        assert_eq!(path.max_bounces, 0);
+        assert!(path.no_sky);
+        assert!(!path.no_sun);
+        let defaults = Options::parse_args(&strings(&[
+            "--terrain",
+            "terrain",
+            "--shot",
+            "out.png",
+            "--path-trace",
+            "16",
+        ]))
+        .unwrap()
+        .unwrap();
+        let path = defaults.path_trace.unwrap();
+        assert_eq!(path.max_bounces, 32);
+        assert_eq!(path.sky_steps, 32);
+        assert!(!path.no_sky);
+        assert!(!path.no_sun);
+        assert!(crate::USAGE.contains("default 32"));
+        assert!(crate::USAGE.contains("sun only, no sky"));
+        assert!(!crate::USAGE.contains("default 6"));
+        assert!(!crate::USAGE.contains("only through bounces"));
+        let partial = Options::parse_args(&strings(&[
+            "--terrain",
+            "terrain",
+            "--shot",
+            "out.png",
+            "--path-trace",
+            "16",
+            "--path-partial",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(partial.path_partial);
+        assert!(!partial.path_match);
+        assert!(
+            Options::parse_args(&strings(&[
+                "--terrain",
+                "terrain",
+                "--shot",
+                "out.png",
+                "--path-trace",
+                "16",
+                "--path-match",
+                "--path-partial",
+            ]))
+            .is_err()
+        );
     }
 }

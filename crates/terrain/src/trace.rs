@@ -1,11 +1,11 @@
-//! Export of the drawn cut as triangles, for tracing exactly what the raster drew.
+//! Export of terrain patches as triangles for the hardware path tracer.
 //!
-//! One compute pass decodes every vertex of every patch of the selected cut with the same
-//! WESL function the raster vertex stage uses (`terrain_vertex`) and rebases the raster's own
-//! index patterns (stitching included) into one flat triangle list.
+//! One compute pass decodes every vertex with the same WESL function the raster vertex stage
+//! uses (`terrain_vertex`) and rebases the raster's own index patterns (stitching included)
+//! into one flat triangle list. Match mode exports the draw set. World mode exports that set
+//! plus the skirt and far tiles chosen in `trace_world`, still without drawing them.
 
 use bytemuck::{Pod, Zeroable, bytes_of};
-use cull::Batch;
 use render_core::FeatureError;
 use render_core::gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, Buffer, BufferDesc, BufferUsage, ComputePipeline,
@@ -22,6 +22,31 @@ use render_core::{BuildContext, ShaderLibrary};
 pub const TRACE_POSITION_STRIDE: u64 = 12;
 /// Bytes per exported attribute record (`TraceVertex` in `trace_export.wesl`).
 pub const TRACE_ATTRIBUTE_STRIDE: u64 = 64;
+
+/// Rows of one export dispatch. The same value is linked into `trace_export.wesl` as `PATCH_ROWS`.
+const PATCH_ROWS: u32 = 4096;
+
+/// One patch in the export table: where its mesh lives, and which raster index pattern it uses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExportPatch {
+    /// First vertex of this patch in the resident page buffer.
+    pub base_vertex: u32,
+    /// First index of this patch's pattern in the raster index buffer.
+    pub first_index: u32,
+    /// Indices in the pattern, a multiple of 3.
+    pub index_count: u32,
+}
+
+/// What one export pass writes, and how the path tracer should instance it.
+pub(crate) struct ExportJob<'a> {
+    pub patches: &'a [ExportPatch],
+    /// Index buffer stores patch-local vertices. World mode, one BLAS per patch.
+    pub local_indices: bool,
+    pub anchor: trace::TraceAnchor,
+    pub mode: trace::TraceMode,
+    pub absent_skirt: u32,
+    pub absent_far: u32,
+}
 
 /// Constants a hit shader needs to call `evaluate_terrain` the way the fragment shader does,
 /// for the view at export time. 64 bytes: `axes` are three `vec4` (`draw.frame.axis_x/y/z`,
@@ -65,7 +90,9 @@ struct ExportParams {
     radius_m: f32,
     pocket_depth_m: f32,
     patch_count: u32,
-    pad: [u32; 3],
+    /// Nonzero: indices are local to the patch. Zero: indices already include the patch vertex base.
+    local_indices: u32,
+    pad: [u32; 2],
 }
 
 const _: () = assert!(size_of::<ExportParams>() == 128);
@@ -99,13 +126,17 @@ struct Handles {
 }
 
 /// Facts about the latest export that do not depend on this frame's graph.
-#[derive(Clone, Copy)]
 struct Exported {
     params: ExportParams,
     vertex_count: u32,
     triangle_count: u32,
     view: u32,
     frame: u64,
+    ranges: Vec<trace::TraceRange>,
+    anchor: trace::TraceAnchor,
+    mode: trace::TraceMode,
+    absent_skirt: u32,
+    absent_far: u32,
 }
 
 pub(crate) const PASS_UPLOAD: u32 = 0;
@@ -114,6 +145,9 @@ pub(crate) const PASS_EXPORT: u32 = 1;
 /// Request, buffers and pipelines of the export.
 pub(crate) struct TraceExport {
     requested: Option<u32>,
+    /// Set by `begin_world` until `arm_world` turns it into `requested`.
+    pending_world: Option<u32>,
+    mode: trace::TraceMode,
     pipelines: Option<Pipelines>,
     buffers: Option<Buffers>,
     exported: Option<Exported>,
@@ -132,6 +166,8 @@ impl TraceExport {
     pub(crate) fn new() -> Self {
         Self {
             requested: None,
+            pending_world: None,
+            mode: trace::TraceMode::Match,
             pipelines: None,
             buffers: None,
             exported: None,
@@ -144,8 +180,36 @@ impl TraceExport {
         }
     }
 
-    pub(crate) fn request(&mut self, view: u32) {
+    pub(crate) fn request(&mut self, view: u32, mode: trace::TraceMode) {
         self.requested = Some(view);
+        self.mode = mode;
+    }
+
+    /// World export stays pending until [`Self::arm_world`]. The feature uses the wait to
+    /// stream skirt and far pages into mesh slots. Arming consumes the pending view into
+    /// the one-shot export.
+    pub(crate) fn begin_world(&mut self, view: u32) {
+        self.pending_world = Some(view);
+        self.mode = trace::TraceMode::World;
+    }
+
+    pub(crate) fn world_pending(&self) -> bool {
+        self.pending_world.is_some()
+    }
+
+    pub(crate) fn arm_world(&mut self) {
+        if let Some(view) = self.pending_world.take() {
+            self.requested = Some(view);
+            self.mode = trace::TraceMode::World;
+        }
+    }
+
+    pub(crate) fn requested_view(&self) -> Option<u32> {
+        self.requested
+    }
+
+    pub(crate) fn mode(&self) -> trace::TraceMode {
+        self.mode
     }
 
     /// Compiles the export pipelines for `device` and drops the buffers of an earlier one.
@@ -154,7 +218,7 @@ impl TraceExport {
         device: &Device,
         shaders: &mut ShaderLibrary,
         quads: u32,
-        compact: bool,
+        words: crate::placement::PlacementWords,
         has_snow_state: bool,
         wide_indices: bool,
     ) -> Result<(), FeatureError> {
@@ -165,12 +229,14 @@ impl TraceExport {
             device,
             "planet terrain trace export",
             // The constants of the raster link, which `terrain_vertex` is compiled with.
-            &Link::new("terrain::trace_export")
-                .constant("GRID_QUADS", format!("{quads}u"))
-                .constant("COMPACT", compact)
-                .constant("RADIX", format!("{}u", crate::gpu::RADIX))
-                .constant("HAS_STATE", has_snow_state)
-                .constant("WIDE_INDICES", wide_indices),
+            &crate::placement::with_words(
+                Link::new("terrain::trace_export")
+                    .constant("GRID_QUADS", format!("{quads}u"))
+                    .constant("HAS_STATE", has_snow_state)
+                    .constant("WIDE_INDICES", wide_indices)
+                    .constant("PATCH_ROWS", format!("{PATCH_ROWS}u")),
+                words,
+            ),
         )?;
         let storage = |read_only| BindingKind::Storage { read_only };
         let outputs = device.create_binding_layout(&BindingLayoutDesc {
@@ -216,8 +282,9 @@ impl TraceExport {
         Ok(())
     }
 
-    /// Takes a pending request: tabulates the batches of the cut and sizes the buffers. Call
-    /// after the cut is final for the frame; `batches` is every selected patch, culled or not.
+    /// Takes a pending request: tabulates `job.patches` and sizes the buffers. Call after the
+    /// cut is final for the frame. Match jobs are the draw set. World jobs add skirt and far
+    /// tiles. Patches are never dropped to stay under a dispatch limit.
     pub(crate) fn prepare(
         &mut self,
         device: &Device,
@@ -227,7 +294,7 @@ impl TraceExport {
         no_snow: bool,
         rock: material::rock_model::RockDescriptorGpu,
         snow_form: material::snow::SnowFormGpu,
-        batches: &[Batch],
+        job: ExportJob<'_>,
     ) -> Result<(), FeatureError> {
         self.running = false;
         let Some(view) = self.requested.take() else {
@@ -238,27 +305,48 @@ impl TraceExport {
             .copied()
             .flatten()
             .ok_or("terrain trace export: the view does not see the terrain")?;
-        if batches.is_empty() {
+        if job.patches.is_empty() {
             return Err("terrain trace export: no patches are selected yet".into());
         }
-        if batches.len() > u16::MAX as usize {
-            return Err("terrain trace export: more patches than one dispatch row covers".into());
-        }
         let points = u64::from(self.quads + 1).pow(2);
+        let points_u32 = u32::try_from(points).map_err(|_| "terrain trace export: patch is larger than u32")?;
         let mut next = 0u32;
         self.table.clear();
-        for batch in batches {
+        let mut ranges = Vec::with_capacity(if job.local_indices { job.patches.len() } else { 1 });
+        let mut vertex_cursor = 0u32;
+        for patch in job.patches {
+            if patch.index_count == 0 || patch.index_count % 3 != 0 {
+                return Err("terrain trace export: a patch has a partial triangle".into());
+            }
             self.table
-                .push([batch.base_vertex as u32, batch.first_index, batch.index_count, next]);
-            next += batch.index_count;
+                .push([patch.base_vertex, patch.first_index, patch.index_count, next]);
+            if job.local_indices {
+                ranges.push(trace::TraceRange {
+                    first_vertex: vertex_cursor,
+                    vertex_count: points_u32,
+                    first_index: next,
+                    index_count: patch.index_count,
+                });
+                vertex_cursor = vertex_cursor
+                    .checked_add(points_u32)
+                    .ok_or("terrain trace export: vertex count exceeds u32")?;
+            }
+            next = next.checked_add(patch.index_count).ok_or("terrain trace export: index count exceeds u32")?;
         }
-        if next % 3 != 0 {
-            return Err("terrain trace export: a patch has a partial triangle".into());
+        if !job.local_indices {
+            let vertex_count = u32::try_from(job.patches.len() as u64 * points)
+                .map_err(|_| "terrain trace export: vertex count exceeds u32")?;
+            ranges.push(trace::TraceRange {
+                first_vertex: 0,
+                vertex_count,
+                first_index: 0,
+                index_count: next,
+            });
         }
-        let patches = batches.len() as u64;
-        let vertex_count = u32::try_from(patches * points)
+        let patch_count = job.patches.len() as u64;
+        let vertex_count = u32::try_from(patch_count * points)
             .map_err(|_| "terrain trace export: vertex count exceeds u32")?;
-        self.reserve(device, patches, u64::from(vertex_count), u64::from(next))?;
+        self.reserve(device, patch_count, u64::from(vertex_count), u64::from(next))?;
         let (origin, radius_m, pocket_depth_m) = alpine;
         let shading = TraceShading {
             axes: frame_view.axes,
@@ -281,13 +369,19 @@ impl TraceExport {
                 origin,
                 radius_m,
                 pocket_depth_m,
-                patch_count: batches.len() as u32,
-                pad: [0; 3],
+                patch_count: job.patches.len() as u32,
+                local_indices: u32::from(job.local_indices),
+                pad: [0; 2],
             },
             vertex_count,
             triangle_count: next / 3,
             view,
             frame,
+            ranges,
+            anchor: job.anchor,
+            mode: job.mode,
+            absent_skirt: job.absent_skirt,
+            absent_far: job.absent_far,
         });
         self.running = true;
         Ok(())
@@ -413,6 +507,15 @@ impl TraceExport {
             triangle_count: exported.triangle_count,
             view: exported.view,
             generation: exported.frame,
+            ranges: exported.ranges.clone(),
+            anchor: exported.anchor,
+            mode: exported.mode,
+            absent_skirt: exported.absent_skirt,
+            absent_far: exported.absent_far,
+            buffer_bytes: buffers.positions.size()
+                + buffers.indices.size()
+                + buffers.attributes.size()
+                + buffers.constants.size(),
         })
     }
 
@@ -453,7 +556,9 @@ impl TraceExport {
             cp.set_binding_set(2, &none);
             cp.set_binding_set(3, &pages);
             cp.set_immediates(0, bytes_of(&exported.params));
-            cp.dispatch(width.div_ceil(GROUP) as u32, patch_count, 1);
+            let rows = patch_count.min(PATCH_ROWS).max(1);
+            let slabs = patch_count.div_ceil(PATCH_ROWS).max(1);
+            cp.dispatch(width.div_ceil(GROUP) as u32, rows, slabs);
         }
         Ok(())
     }

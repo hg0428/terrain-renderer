@@ -23,6 +23,5 @@
   ],
   "exposure_ev100": 13.8,
   "patch_budget": 8192,
-  "sky_occlusion_dem": "target/relief/rock.f32",
-  "cloud": {}
+  "sky_occlusion_dem": "target/relief/rock.f32"
 }

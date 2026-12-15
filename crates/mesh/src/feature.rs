@@ -1,5 +1,5 @@
 //! The meshes feature: static triangle meshes, instances placed in spaces, drawn forward-lit
-//! into every view and into every shadow map (cascades, or virtual shadow pages).
+//! into every view and into the virtual shadow pages of every shadowed light.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use cull::{BIN_PASSES, Batch, BinFrame, BinOutput, Binner, CullFrame, CullItem, CullOutput, CullView, Culler, FrameEntry, ITEM_CASTS_SHADOWS, PASSES as CULL_PASSES};
-use glam::{DMat3, DQuat, DVec3, Mat4, Vec3};
-use lighting::{GROUP2_ENTRIES, LightingFrame, ShadowCasterChanges, ShadowViews, VSM_PAGE_ENTRIES, VsmFrame};
+use glam::{DMat3, DQuat, DVec3, Vec3};
+use lighting::{GROUP2_ENTRIES, LightingFrame, ShadowCasterChanges, ShadowCasterSpaces, VSM_PAGE_ENTRIES, VsmFrame};
 use material::{MaterialFrame, MaterialId, OPENPBR_PURE};
 use render_core::gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, Blend, BufferDesc, BufferUsage, ColorTarget, Compare, Cull, DepthState, IndexFormat,
@@ -46,7 +46,7 @@ pub struct MeshInstance {
     pub placement: Placement,
     /// Scale along the object's axes (non-uniform scale keeps normals correct).
     pub scale: Vec3,
-    /// Draw into shadow maps.
+    /// Draw into shadow pages.
     pub cast_shadows: bool,
 }
 
@@ -207,8 +207,7 @@ impl Arena {
 
 const PASS_UPLOAD: u32 = 0;
 const PASS_CULL0: u32 = 1;
-const PASS_SHADOWS: u32 = PASS_CULL0 + CULL_PASSES;
-const PASS_STATISTICS: u32 = PASS_SHADOWS + 1;
+const PASS_STATISTICS: u32 = PASS_CULL0 + CULL_PASSES;
 const PASS_PAGES: u32 = PASS_STATISTICS + 1;
 const PASS_BIN0: u32 = PASS_PAGES + 1;
 const PASS_PREPASS0: u32 = PASS_BIN0 + BIN_PASSES;
@@ -225,15 +224,12 @@ pub struct DrawStatistics {
     pub instances: u32,
     /// Instances drawn into each camera view, in the frame's view order.
     pub views: Vec<u32>,
-    /// Instances drawn into each shadow view, in `lighting::ShadowViews` order.
-    pub shadow_views: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct StatisticsLayout {
     instances: u32,
     views: u32,
-    cull_views: u32,
     batches: u32,
 }
 
@@ -288,10 +284,8 @@ pub struct Meshes {
     column_counts: Vec<u32>,
     frames: Vec<FrameEntry>,
     cull_views: Vec<CullView>,
-    view_count: u32,
     cull: Option<CullOutput>,
     res: Option<FrameRes>,
-    shadow_views: ShadowViews,
     lighting: Option<LightingFrame>,
     materials: Option<MaterialFrame>,
     view_set: Option<BindingSet>,
@@ -302,6 +296,9 @@ pub struct Meshes {
     casters_prev: Vec<CasterBound>,
     /// This frame's changed bounds in each view's render space: view, centre, radius.
     caster_changes: Vec<(u32, [f32; 3], f32)>,
+    /// The spaces the casters sit in, each with a sphere over its casters in that space's
+    /// coordinates: where a space moving relative to a shadow anchor invalidates.
+    caster_spaces: ShadowCasterSpaces,
     /// This frame's virtual shadow pages and the instances binned into them.
     pages: Option<(VsmFrame, BinOutput)>,
 }
@@ -317,8 +314,7 @@ struct CasterBound {
     radius: f64,
 }
 
-/// Drawing casters into virtual shadow pages, where the device can (clip distances and
-/// first-instance indirect draws).
+/// Drawing casters into virtual shadow pages.
 #[derive(Debug)]
 struct PagePipelines {
     pipeline: RenderPipeline,
@@ -340,8 +336,7 @@ struct Gpu {
     empty_set: BindingSet,
     forward: RenderPipeline,
     prepass: RenderPipeline,
-    shadow: RenderPipeline,
-    page: Option<PagePipelines>,
+    page: PagePipelines,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -396,10 +391,8 @@ impl Meshes {
             column_counts: Vec::new(),
             frames: Vec::new(),
             cull_views: Vec::new(),
-            view_count: 0,
             cull: None,
             res: None,
-            shadow_views: ShadowViews::default(),
             lighting: None,
             materials: None,
             view_set: None,
@@ -407,6 +400,7 @@ impl Meshes {
             casters_now: Vec::new(),
             casters_prev: Vec::new(),
             caster_changes: Vec::new(),
+            caster_spaces: ShadowCasterSpaces::default(),
             pages: None,
         }
     }
@@ -416,8 +410,8 @@ impl Meshes {
         self.queue.clone()
     }
 
-    /// Turns frustum culling off (every instance is drawn into every view and every shadow
-    /// view) or on (the default). For debugging and for proving culling changes no pixels.
+    /// Turns frustum culling off (every instance is drawn into every view) or on (the
+    /// default). For debugging and for proving culling changes no pixels.
     pub fn set_frustum_culling(&mut self, on: bool) {
         self.frustum_culling = on;
     }
@@ -445,14 +439,13 @@ impl Meshes {
     /// after the number of views or meshes grew). Waits for the GPU; for tools and tests.
     pub fn read_statistics(&self, device: &render_core::gpu::Device) -> Result<Option<DrawStatistics>, FeatureError> {
         let (Some(layout), Some(buffer)) = (self.statistics_layout, &self.statistics_buffer) else { return Ok(None) };
-        let draws = layout.cull_views as u64 * layout.batches as u64;
+        let draws = layout.views as u64 * layout.batches as u64;
         let bytes = device.read_buffer(buffer, 0, (draws * cull::DRAW_ARGS_SIZE).max(4))?;
         let args: &[[u32; 5]] = bytemuck::cast_slice(&bytes[..(draws * cull::DRAW_ARGS_SIZE) as usize]);
         let count = |v: u32| (0..layout.batches).map(|b| args[(v * layout.batches + b) as usize][1]).sum::<u32>();
         Ok(Some(DrawStatistics {
             instances: layout.instances,
             views: (0..layout.views).map(count).collect(),
-            shadow_views: (layout.views..layout.cull_views).map(count).collect(),
         }))
     }
 
@@ -683,10 +676,13 @@ impl Meshes {
     }
 
     /// Compares the casting instances with last frame's and records, in every view's render
-    /// space, the bounds of those that appeared, vanished, moved or changed shape: the places
-    /// whose cached virtual shadow pages must be drawn again.
+    /// space, the bounds of those that appeared, vanished, moved or changed shape within their
+    /// space: the places whose cached virtual shadow pages must be drawn again. An instance is
+    /// compared in its own space, so a space moving relative to a shadow anchor is not seen here:
+    /// each space's casters are published as `ShadowCasterSpaces`, which lighting places itself.
     fn diff_casters(&mut self, ctx: &PrepareContext) {
         self.caster_changes.clear();
+        self.caster_spaces.clear();
         self.casters_now.clear();
         for &id in &self.order {
             let Some(live) = self.instances.get(id) else { continue };
@@ -704,6 +700,7 @@ impl Meshes {
                 centre: live.desc.placement.position + linear * range.centre.as_dvec3(),
                 radius: radius as f64,
             });
+            self.caster_spaces.include(live.desc.placement.space, live.desc.placement.position + linear * range.centre.as_dvec3(), radius as f64);
         }
         self.casters_now.sort_by_key(|c| c.id);
         // Each view's camera: its space, its place there, and that space's axes → render axes
@@ -925,7 +922,7 @@ impl RenderFeature for Meshes {
             depth: depth(true),
             primitive: Primitive::default(),
             sets: &[ctx.view_layout, &empty, &mesh_layout],
-            immediate_size: 80,
+            immediate_size: 16,
         })?;
         let forward = device.create_render_pipeline(&RenderPipelineDesc {
             label: "meshes forward",
@@ -938,22 +935,10 @@ impl RenderFeature for Meshes {
             depth: Some(DepthState { format: ViewTargets::DEPTH, write: false, compare: Compare::Equal }),
             primitive: Primitive::default(),
             sets: &[ctx.view_layout, &lighting_layout, &mesh_layout],
-            immediate_size: 80,
+            immediate_size: 16,
         })?;
-        let shadow = device.create_render_pipeline(&RenderPipelineDesc {
-            label: "meshes shadow",
-            shader: &shader,
-            vertex_entry: "vs_shadow",
-            fragment_entry: None,
-            vertex_buffers: &[],
-            targets: &[],
-            depth: depth(true),
-            primitive: Primitive { cull: Cull::Back, ..Primitive::default() },
-            sets: &[ctx.view_layout, &empty, &mesh_layout],
-            immediate_size: 80,
-        })?;
-        let caps = device.caps().features;
-        let page = if caps.contains(render_core::gpu::Features::CLIP_DISTANCES) && caps.contains(render_core::gpu::Features::INDIRECT_FIRST_INSTANCE) {
+        // Lighting refuses devices without clip distances and first-instance indirect draws.
+        let page = {
             ctx.shaders.add("mesh::page", include_str!("page.wesl"));
             let page_shader = ctx.shaders.shader(device, "meshes shadow pages", &Link::new("mesh::page"))?;
             let vsm = device.create_binding_layout(&BindingLayoutDesc { label: "meshes shadow pages vsm", entries: &VSM_PAGE_ENTRIES })?;
@@ -970,11 +955,9 @@ impl RenderFeature for Meshes {
                 depth: Some(DepthState { format: render_core::gpu::Format::Depth32Float, write: true, compare: Compare::Greater }),
                 primitive: Primitive { cull: Cull::None, ..Primitive::default() },
                 sets: &[ctx.view_layout, &vsm, &geometry],
-                immediate_size: 80,
+                immediate_size: 16,
             })?;
-            Some(PagePipelines { pipeline, vsm, geometry, binner: Binner::new(device, ctx.shaders, PAGE_INSTANCES)? })
-        } else {
-            None
+            PagePipelines { pipeline, vsm, geometry, binner: Binner::new(device, ctx.shaders, PAGE_INSTANCES)? }
         };
         // On a new device (recovery), re-upload every mesh from the arenas' CPU copies.
         let (vertices, indices, instances, items) = match self.gpu.take() {
@@ -992,8 +975,8 @@ impl RenderFeature for Meshes {
                 GpuTable::new(device, "mesh cull items", 64, BufferUsage::empty())?,
             ),
         };
-        self.gpu = Some(Gpu { vertices, indices, instances, items, culler, mesh_layout, lighting_layout, empty_set, forward, prepass, shadow, page });
-        ctx.build_in(&[Phase::Upload, Phase::Shadows, Phase::Prepass, Phase::ShadowPages, Phase::Opaque]);
+        self.gpu = Some(Gpu { vertices, indices, instances, items, culler, mesh_layout, lighting_layout, empty_set, forward, prepass, page });
+        ctx.build_in(&[Phase::Upload, Phase::Cull, Phase::Prepass, Phase::ShadowPages, Phase::Opaque]);
         Ok(())
     }
 
@@ -1011,7 +994,6 @@ impl RenderFeature for Meshes {
         self.sync_instances(ctx)?;
         self.diff_casters(ctx);
         self.frames.clear();
-        self.view_count = ctx.views.len() as u32;
         let mut skipped = Vec::new();
         for view in 0..ctx.views.len() {
             for (c, &space) in self.column_spaces.iter().enumerate() {
@@ -1077,7 +1059,7 @@ impl RenderFeature for Meshes {
                     .finish()?;
                 self.res = Some(res);
             }
-            Phase::Shadows => {
+            Phase::Cull => {
                 if !self.caster_changes.is_empty() {
                     let mut changes = graph.blackboard().get::<ShadowCasterChanges>().unwrap_or_default();
                     for &(view, centre, radius) in &self.caster_changes {
@@ -1085,19 +1067,22 @@ impl RenderFeature for Meshes {
                     }
                     graph.blackboard().insert(changes);
                 }
+                let mut spaces = graph.blackboard().get::<ShadowCasterSpaces>().unwrap_or_default();
+                for (space, centre, radius) in self.caster_spaces.iter() {
+                    spaces.include(space, centre, radius);
+                }
+                graph.blackboard().insert(spaces);
                 let res = self.res.ok_or("meshes: no upload this frame")?;
                 let lighting = graph.blackboard().get::<LightingFrame>().ok_or("meshes need the Lighting feature")?;
                 let materials = graph.blackboard().get::<MaterialFrame>().ok_or("meshes need the Materials feature")?;
-                self.shadow_views = graph.blackboard().get::<ShadowViews>().unwrap_or_default();
                 self.lighting = Some(lighting);
                 self.materials = Some(materials);
                 self.view_set = Some(ctx.view_set.clone());
                 self.viewports.clear();
                 self.viewports.extend(ctx.views.iter().map(|v| v.viewport));
-                // Cull views: the cameras first (index = view), then every shadow view.
+                // One cull view per camera (index = view).
                 self.cull_views.clear();
                 self.cull_views.extend(ctx.views.iter().enumerate().map(|(v, info)| CullView::camera(v as u32, info.view_projection)));
-                self.cull_views.extend(self.shadow_views.as_slice().iter().map(|sv| CullView::shadow(sv.view, sv.clip_from_render)));
                 let gpu = self.gpu.as_mut().ok_or("meshes: not registered")?;
                 let frame = CullFrame {
                     items: res.items,
@@ -1123,22 +1108,9 @@ impl RenderFeature for Meshes {
                         .finish()?;
                     self.statistics_res = Some(stats);
                     self.statistics_layout =
-                        Some(StatisticsLayout { instances: self.order.len() as u32, views: self.view_count, cull_views: out.view_count, batches: out.batch_count });
+                        Some(StatisticsLayout { instances: self.order.len() as u32, views: out.view_count, batches: out.batch_count });
                 } else if self.statistics {
                     self.statistics_layout = None;
-                }
-                if !self.shadow_views.as_slice().is_empty() && !self.order.is_empty() && self.casters > 0 {
-                    graph
-                        .render_pass("meshes shadows", ctx.owner(PASS_SHADOWS))
-                        .depth(lighting.atlas, Attach::Keep)
-                        .buffer(res.vertices, BufferAccess::StorageRead)
-                        .buffer(res.instances, BufferAccess::StorageRead)
-                        .buffer(res.indices, BufferAccess::Index)
-                        .buffer(materials.openpbr, BufferAccess::StorageRead)
-                        .buffer(out.visible, BufferAccess::StorageRead)
-                        .buffer(out.frames, BufferAccess::StorageRead)
-                        .buffer(out.args, BufferAccess::Indirect)
-                        .finish()?;
                 }
             }
             Phase::Prepass => {
@@ -1171,10 +1143,7 @@ impl RenderFeature for Meshes {
                 let materials = self.materials.ok_or("meshes need the Materials feature")?;
                 let out = self.cull.ok_or("meshes: not culled this frame")?;
                 let gpu = self.gpu.as_mut().ok_or("meshes: not registered")?;
-                let Some(page) = gpu.page.as_mut() else {
-                    return Err("virtual shadows need clip distances and first-instance indirect draws, which this device lacks".into());
-                };
-                let bin = page.binner.build(
+                let bin = gpu.page.binner.build(
                     graph,
                     |p| ctx.owner(PASS_BIN0 + p),
                     &BinFrame {
@@ -1185,6 +1154,7 @@ impl RenderFeature for Meshes {
                         batches: out.batches,
                         batch_count: out.batch_count,
                         list: vsm.list,
+                        spaces: vsm.spaces,
                         list_capacity: vsm.list_capacity,
                     },
                 )?;
@@ -1246,8 +1216,7 @@ impl RenderFeature for Meshes {
             return gpu.culler.execute(pass - PASS_CULL0, ctx);
         }
         if (PASS_BIN0..PASS_BIN0 + BIN_PASSES).contains(&pass) {
-            let page = gpu.page.as_ref().ok_or("meshes: shadow pages missing")?;
-            return page.binner.execute(pass - PASS_BIN0, ctx);
+            return gpu.page.binner.execute(pass - PASS_BIN0, ctx);
         }
         let out = self.cull.ok_or("meshes: not culled this frame")?;
         if pass == PASS_STATISTICS {
@@ -1270,7 +1239,7 @@ impl RenderFeature for Meshes {
         )?;
         let view_set = self.view_set.as_ref().ok_or("meshes: not built")?;
         if pass == PASS_PAGES {
-            let page = gpu.page.as_ref().ok_or("meshes: shadow pages missing")?;
+            let page = &gpu.page;
             let (vsm, bin) = self.pages.ok_or("meshes: no shadow pages this frame")?;
             let vsm_set = ctx.binding_set(&page.vsm, vsm.page_bindings())?;
             let geometry = ctx.binding_set(
@@ -1291,7 +1260,7 @@ impl RenderFeature for Meshes {
             rp.set_binding_set(2, &vsm_set);
             rp.set_binding_set(3, &geometry);
             rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
-            rp.set_immediates(0, &immediates(Mat4::IDENTITY, 0, 0, out.frame_count));
+            rp.set_immediates(0, &immediates(0, 0, out.frame_count));
             if bin.batch_count > 0 {
                 rp.multi_draw_indexed_indirect(&bin_args, 0, bin.batch_count);
             }
@@ -1310,26 +1279,7 @@ impl RenderFeature for Meshes {
             rp.set_binding_set(2, &gpu.empty_set);
             rp.set_binding_set(3, &mesh_set);
             rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
-            draw.record(rp, v as u32, Mat4::IDENTITY, v as u32);
-            return Ok(());
-        }
-        if pass == PASS_SHADOWS {
-            let atlas = self.lighting.ok_or("meshes: no lighting")?.atlas_size;
-            let rp = ctx.render()?;
-            rp.set_pipeline(&gpu.shadow);
-            rp.set_binding_set(1, view_set);
-            rp.set_binding_set(2, &gpu.empty_set);
-            rp.set_binding_set(3, &mesh_set);
-            rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
-            for (k, sv) in self.shadow_views.as_slice().iter().enumerate() {
-                let [x, y, w, h] = sv.rect;
-                if x + w > atlas || y + h > atlas {
-                    continue;
-                }
-                rp.set_viewport(x as f32, y as f32, w as f32, h as f32);
-                rp.set_scissor(x, y, w, h);
-                draw.record(rp, self.view_count + k as u32, sv.clip_from_render, sv.view);
-            }
+            draw.record(rp, v as u32);
             return Ok(());
         }
         let v = (pass - PASS_VIEW0) as usize;
@@ -1344,7 +1294,7 @@ impl RenderFeature for Meshes {
         rp.set_binding_set(2, &light_set);
         rp.set_binding_set(3, &mesh_set);
         rp.set_index_buffer(gpu.indices.buffer(), 0, IndexFormat::U32);
-        draw.record(rp, v as u32, Mat4::IDENTITY, v as u32);
+        draw.record(rp, v as u32);
         Ok(())
     }
 
@@ -1366,32 +1316,26 @@ struct Draws<'a> {
 }
 
 impl Draws<'_> {
-    /// Draws cull view `cull_view` with `clip` (shadow views; unused by forward passes),
-    /// placing instances with camera view `view`'s frame-table row.
-    fn record(&self, rp: &mut render_core::gpu::RenderPass, cull_view: u32, clip: Mat4, view: u32) {
+    /// Draws camera view `view`: its cull view and its frame-table row.
+    fn record(&self, rp: &mut render_core::gpu::RenderPass, view: u32) {
         let o = &self.out;
         if o.batch_count == 0 {
             return;
         }
         if self.culler.uses_first_instance() {
-            rp.set_immediates(0, &immediates(clip, view, 0, o.frame_count));
-            rp.multi_draw_indexed_indirect(self.args, o.view_args(cull_view), o.batch_count);
+            rp.set_immediates(0, &immediates(view, 0, o.frame_count));
+            rp.multi_draw_indexed_indirect(self.args, o.view_args(view), o.batch_count);
         } else {
             for b in 0..o.batch_count {
-                rp.set_immediates(0, &immediates(clip, view, self.culler.list_start(cull_view, b), o.frame_count));
-                rp.draw_indexed_indirect(self.args, o.draw_args(cull_view, b));
+                rp.set_immediates(0, &immediates(view, self.culler.list_start(view, b), o.frame_count));
+                rp.draw_indexed_indirect(self.args, o.draw_args(view, b));
             }
         }
     }
 }
 
-/// The `Draw` immediates (80 bytes): a matrix, the view (frame-table row), the list start
-/// added to `instance_index`, and the frame table's row length.
-fn immediates(m: Mat4, view: u32, base: u32, frame_count: u32) -> [u8; 80] {
-    let mut out = [0u8; 80];
-    out[..64].copy_from_slice(bytemuck::cast_slice(&m.to_cols_array()));
-    out[64..68].copy_from_slice(&view.to_le_bytes());
-    out[68..72].copy_from_slice(&base.to_le_bytes());
-    out[72..76].copy_from_slice(&frame_count.to_le_bytes());
-    out
+/// The `Draw` immediates (16 bytes): the view (frame-table row), the list start added to
+/// `instance_index`, and the frame table's row length.
+fn immediates(view: u32, base: u32, frame_count: u32) -> [u8; 16] {
+    bytemuck::cast([view, base, frame_count, 0u32])
 }

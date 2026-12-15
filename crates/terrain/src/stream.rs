@@ -214,44 +214,67 @@ impl StreamingElevation {
             if request.key.parent() != Some(parent) || self.pages.contains_key(&parent) {
                 continue;
             }
-            let Some(crc) = self.asset.info(parent).and_then(|info| info.children_crc) else {
-                continue;
-            };
-            if self.pages.len() >= self.max_detail_pages && !self.evict_one() {
-                break;
+            if self.start_page(parent) {
+                started += 1;
             }
-
-            self.pages.insert(
-                parent,
-                Entry {
-                    state: State::Pending {
-                        started: self.frame,
-                    },
-                    last_use: self.frame,
-                    path_pinned: 0,
-                },
-            );
-            self.pending += 1;
-            started += 1;
-            let path = child_path(&self.asset.directory, parent);
-            let layout = self.asset.layout();
-            let io = Arc::clone(&self.host.io);
-            let completion = Notify {
-                parent,
-                tx: self.tx.clone(),
-                sent: false,
-            };
-            self.host.jobs.spawn(Box::new(move || {
-                io.read(
-                    &path,
-                    Box::new(move |result| {
-                        completion
-                            .send(result.and_then(|bytes| Page::decode(bytes, layout, 4, crc)));
-                    }),
-                );
-            }));
         }
         started
+    }
+
+    /// Starts a read of each detail page that is not already cached. Used to bring a path-tracer
+    /// skirt into residency without replacing the selector's own request list. Returns how many
+    /// reads started.
+    pub(crate) fn request_pages(&mut self, pages: impl IntoIterator<Item = TileKey>) -> usize {
+        let mut started = 0;
+        for parent in pages {
+            if self.pending >= self.budget.in_flight {
+                break;
+            }
+            if self.pages.contains_key(&parent) {
+                continue;
+            }
+            if self.start_page(parent) {
+                started += 1;
+            }
+        }
+        started
+    }
+
+    fn start_page(&mut self, parent: TileKey) -> bool {
+        let Some(crc) = self.asset.info(parent).and_then(|info| info.children_crc) else {
+            return false;
+        };
+        if self.pages.len() >= self.max_detail_pages && !self.evict_one() {
+            return false;
+        }
+        self.pages.insert(
+            parent,
+            Entry {
+                state: State::Pending {
+                    started: self.frame,
+                },
+                last_use: self.frame,
+                path_pinned: 0,
+            },
+        );
+        self.pending += 1;
+        let path = child_path(&self.asset.directory, parent);
+        let layout = self.asset.layout();
+        let io = Arc::clone(&self.host.io);
+        let completion = Notify {
+            parent,
+            tx: self.tx.clone(),
+            sent: false,
+        };
+        self.host.jobs.spawn(Box::new(move || {
+            io.read(
+                &path,
+                Box::new(move |result| {
+                    completion.send(result.and_then(|bytes| Page::decode(bytes, layout, 4, crc)));
+                }),
+            );
+        }));
+        true
     }
 
     /// Provides the samples for one resident patch. The borrow lasts until the cache mutates.

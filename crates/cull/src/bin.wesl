@@ -7,35 +7,38 @@
 import precision::{GpuPos, FrameView, gpu_pos, frame_to_render};
 import cull::cull::{CullItem, FrameEntry, Batch, ITEM_CASTS_SHADOWS};
 
-const BIN_MAX_SPACES: u32 = 8u;
+// Spaces whose item centres one thread keeps while it walks the rectangles (a direct-mapped
+// cache by space index): a list may name any number of spaces, and a thread recomputes a
+// centre only when two spaces it meets share a slot.
+const BIN_SPACE_CACHE: u32 = 8u;
 
 struct BinHeader {
     count: u32,            // rectangles in the list (may exceed capacity: only capacity are read)
     capacity: u32,         // rectangles the list holds
-    space_count: u32,
+    space_count: u32,      // spaces `bin_spaces` holds; a rectangle naming one past it is skipped
     _pad: u32,
 }
 
-// A rotated space: rows of the rotation from a camera view's render axes, origin at its camera.
+// A rotated space: rows of the rotation from a camera view's render axes, then the shift (w) to
+// the space's origin, which is the camera for an orthographic space.
 struct BinSpace {
     rows: array<vec4f, 3>,
     view: u32,             // frame-table row
-    _pad0: u32,
+    perspective: u32,      // 1: pages of a pinhole view from the origin along −z (see `touches`)
     _pad1: u32,
     _pad2: u32,
 }
 
 struct BinRect {
-    rect: vec4f,           // min x, min y, max x, max y in the space, metres
+    rect: vec4f,           // min x, min y, max x, max y in the space, metres; perspective: of x / d, y / d where d = −z
     space: u32,
-    z_min: f32,            // items entirely below this z (the space's third axis) are skipped
+    z_min: f32,            // items entirely below this z (the space's third axis) are skipped; perspective: d below this
     _pad0: u32,
     _pad1: u32,
 }
 
 struct BinList {
     header: BinHeader,
-    spaces: array<BinSpace, 8>,
     rects: array<BinRect>,
 }
 
@@ -65,13 +68,25 @@ var<immediate> bin: BinParams;
 @group(1) @binding(4) var<storage, read_write> bin_counts: array<atomic<u32>>;
 @group(1) @binding(5) var<storage, read_write> bin_args: array<u32>;      // DrawIndexedIndirect per batch
 @group(1) @binding(6) var<storage, read_write> bin_instances: array<vec2u>; // (payload, rectangle)
+@group(1) @binding(7) var<storage, read> bin_spaces: array<BinSpace>;       // the spaces rectangles name
 
 var<workgroup> chunk: array<BinRect, 256>;
 
-// Whether the sphere (centre c in the space, radius r) touches the rectangle.
-fn touches(r: BinRect, c: vec3f, radius: f32) -> bool {
+// Whether the sphere (centre c in the space, radius r) touches the rectangle: the box over it
+// along z, or for a perspective space the pyramid from the origin through the rectangle's
+// tangent range (four planes through the origin), cut off nearer than `z_min`.
+fn touches(r: BinRect, perspective: bool, c: vec3f, radius: f32) -> bool {
     // Rounding margin: four f32 ULPs of the centre's distance, as the frustum test.
     let rr = radius + 4.76837158203125e-7 * length(c);
+    if perspective {
+        let d = -c.z;
+        let lo = r.rect.xy;
+        let hi = r.rect.zw;
+        // Signed distances to the four side planes (positive inside): x ≥ lo.x d, x ≤ hi.x d, ...
+        let inside = vec4f(c.x - lo.x * d, hi.x * d - c.x, c.y - lo.y * d, hi.y * d - c.y)
+            * inverseSqrt(vec4f(1.0 + lo.x * lo.x, 1.0 + hi.x * hi.x, 1.0 + lo.y * lo.y, 1.0 + hi.y * hi.y));
+        return all(inside >= vec4f(-rr)) && d + rr >= r.z_min;
+    }
     let q = clamp(c.xy, r.rect.xy, r.rect.zw);
     return dot(c.xy - q, c.xy - q) <= rr * rr && c.z + rr >= r.z_min;
 }
@@ -81,7 +96,7 @@ fn item_center(item: CullItem, space: BinSpace, ok: ptr<function, bool>) -> vec3
     let f = bin_frames[space.view * bin.frame_count + item.frame];
     *ok = f.valid != 0u && (item.flags & ITEM_CASTS_SHADOWS) != 0u;
     let p = frame_to_render(f.current, gpu_pos(item.center));
-    return vec3f(dot(space.rows[0].xyz, p), dot(space.rows[1].xyz, p), dot(space.rows[2].xyz, p));
+    return vec3f(dot(space.rows[0].xyz, p) + space.rows[0].w, dot(space.rows[1].xyz, p) + space.rows[1].w, dot(space.rows[2].xyz, p) + space.rows[2].w);
 }
 
 fn rect_count() -> u32 {
@@ -123,18 +138,25 @@ fn bin_pass(i: u32, lid: u32, k: u32, write: bool) {
     let n = load_chunk(k, lid);
     if i >= bin.item_count || n == 0u { return; }
     let item = bin_items[i];
+    var tag: array<u32, 8>;
     var centers: array<vec3f, 8>;
     var valid: array<bool, 8>;
-    for (var s = 0u; s < min(bin_list.header.space_count, BIN_MAX_SPACES); s++) {
-        var ok = false;
-        centers[s] = item_center(item, bin_list.spaces[s], &ok);
-        valid[s] = ok;
-    }
+    var perspective: array<bool, 8>;
+    for (var s = 0u; s < BIN_SPACE_CACHE; s++) { tag[s] = 0xffffffffu; }
     var hits = 0u;
     for (var j = 0u; j < n; j++) {
         let r = chunk[j];
-        if r.space >= BIN_MAX_SPACES || !valid[r.space] { continue; }
-        if !touches(r, centers[r.space], item.radius) { continue; }
+        if r.space >= bin_list.header.space_count { continue; }
+        let slot = r.space % BIN_SPACE_CACHE;
+        if tag[slot] != r.space {
+            var ok = false;
+            let space = bin_spaces[r.space];
+            centers[slot] = item_center(item, space, &ok);
+            valid[slot] = ok;
+            perspective[slot] = space.perspective != 0u;
+            tag[slot] = r.space;
+        }
+        if !valid[slot] || !touches(r, perspective[slot], centers[slot], item.radius) { continue; }
         if write {
             let at = atomicAdd(&bin_counts[bin.batch_count + item.batch], 1u);
             // The scan clamped each batch to what fits; its cursor starts at its offset.

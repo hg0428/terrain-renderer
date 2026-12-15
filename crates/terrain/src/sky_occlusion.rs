@@ -13,7 +13,10 @@ use std::path::Path;
 #[cfg(feature = "heightmap")]
 use crate::regional::RegionalHeightmap;
 
-const MAGIC: [u8; 8] = *b"SKYOCC02";
+// Bump the version when bake semantics change: v03 starts the march near the surface
+// (posting-scaled) rather than at a 40 m floor, so caches baked before canyon-scale
+// occlusion existed must not be reused.
+const MAGIC: [u8; 8] = *b"SKYOCC03";
 const AZIMUTHS: usize = 16;
 
 /// Preintegrated regional sky visibility and bent-normal map centered on an alpine anchor.
@@ -116,6 +119,7 @@ impl SkyOcclusionMap {
         half_extent_m: f32,
         radius_m: f64,
         max_distance_m: f64,
+        min_start_m: f64,
         height_at: F,
     ) -> Self
     where
@@ -131,7 +135,11 @@ impl SkyOcclusionMap {
             (phi.cos(), phi.sin())
         });
         let mut dists = Vec::new();
-        let mut d = (step_m * 1.1).max(40.0);
+        // The first sample sits just beyond one texel so the texel's own surface slope is not
+        // double-counted, and never closer than the source DEM can honestly resolve
+        // (`min_start_m`, typically twice the DEM posting). Canyon-scale enclosure a few metres
+        // from the surface is exactly what fine-posting bakes exist to capture.
+        let mut d = (step_m * 1.1).max(min_start_m);
         while d <= max_distance_m {
             dists.push(d);
             d *= 1.18;
@@ -193,11 +201,18 @@ impl SkyOcclusionMap {
         let lon0 = origin_lon_deg.to_radians();
         let cos_lat0 = lat0.cos().max(1e-4);
         let inv_r = 1.0 / radius_m;
+        // Samples closer than about two DEM postings alias the raster rather than the terrain;
+        // beyond four half-extents the source carries no data in crop-scale bakes, and in
+        // regional bakes the remaining horizon contribution is negligible.
+        let posting_m = metric_posting_m(dem, radius_m);
+        let min_start_m = (posting_m * 2.0).max(1.0);
+        let max_distance_m = 18_000.0_f64.min(f64::from(half_extent_m) * 4.0).max(2_000.0);
         Self::bake_from_fn(
             resolution,
             half_extent_m,
             radius_m,
-            18_000.0,
+            max_distance_m,
+            min_start_m,
             |east_m, north_m| {
                 let lat = (lat0 + north_m * inv_r).clamp(-FRAC_PI_2 + 1e-6, FRAC_PI_2 - 1e-6);
                 let lon = lon0 + east_m * inv_r / cos_lat0;
@@ -209,7 +224,12 @@ impl SkyOcclusionMap {
         )
     }
 
-    /// Loads a cached map if present and matching `(resolution, half_extent_m)`, otherwise bakes from `dem_path` and caches it.
+    /// Loads a cached map if present and matching `(resolution, half_extent_m)`, otherwise
+    /// bakes from `dem_path` and caches it. `None` parameters derive from the DEM itself:
+    /// the extent covers the raster with a small margin and the texel size is 2.5 postings,
+    /// so the bake always samples at the data's information content — canyon-scale occlusion
+    /// appears exactly when the source raster resolves it, and coarse regional rasters keep
+    /// their coarse efficient bakes.
     #[cfg(feature = "heightmap")]
     pub fn load_or_bake_from_f32(
         dem_path: &Path,
@@ -217,9 +237,13 @@ impl SkyOcclusionMap {
         origin_lat_deg: f64,
         origin_lon_deg: f64,
         radius_m: f64,
-        half_extent_m: f32,
-        resolution: u32,
+        half_extent_m: Option<f32>,
+        resolution: Option<u32>,
     ) -> io::Result<Self> {
+        let dem = RegionalHeightmap::load(dem_path)?;
+        let (derived_extent, derived_resolution) = derive_bake_params(&dem, radius_m);
+        let half_extent_m = half_extent_m.unwrap_or(derived_extent);
+        let resolution = resolution.unwrap_or(derived_resolution);
         if let Ok(cached) = Self::load(cache_path)
             && cached.width == resolution
             && cached.height == resolution
@@ -227,7 +251,6 @@ impl SkyOcclusionMap {
         {
             return Ok(cached);
         }
-        let dem = RegionalHeightmap::load(dem_path)?;
         let map = Self::bake_from_regional(
             &dem,
             origin_lat_deg,
@@ -239,6 +262,34 @@ impl SkyOcclusionMap {
         let _ = map.save(cache_path);
         Ok(map)
     }
+}
+
+/// Mean metric DEM posting in metres: longitude degrees scale with cos(latitude), latitude
+/// degrees do not. The max of the two axes is the honesty floor for march sampling.
+#[cfg(feature = "heightmap")]
+fn metric_posting_m(dem: &RegionalHeightmap, radius_m: f64) -> f64 {
+    let [west, south, east, north] = dem.bounds_degrees();
+    let (width, height, _) = dem.grid();
+    let mid_lat = ((south + north) * 0.5).to_radians();
+    let lon_m = ((east - west) / width as f64).abs().to_radians() * radius_m * mid_lat.cos().max(1e-4);
+    let lat_m = ((north - south) / height as f64).abs().to_radians() * radius_m;
+    lon_m.max(lat_m)
+}
+
+/// Derives bake extent and resolution from the DEM coverage and posting: the map covers the
+/// raster with a 10% margin, and texels span 2.5 postings so every texel carries information
+/// the source actually resolves. Resolution is clamped to `[256, 1024]` texels.
+#[cfg(feature = "heightmap")]
+fn derive_bake_params(dem: &RegionalHeightmap, radius_m: f64) -> (f32, u32) {
+    let [west, south, east, north] = dem.bounds_degrees();
+    let mid_lat = ((south + north) * 0.5).to_radians();
+    let east_m = (east - west).to_radians() * radius_m * mid_lat.cos().max(1e-4);
+    let north_m = (north - south).to_radians() * radius_m;
+    let half_extent = (east_m.max(north_m) * 0.5 * 1.1) as f32;
+    let posting_m = metric_posting_m(dem, radius_m);
+    let texel_m = posting_m * 2.5;
+    let resolution = ((2.0 * f64::from(half_extent)) / texel_m).ceil() as u32;
+    (half_extent.max(500.0), resolution.clamp(256, 1024))
 }
 
 fn integrate_texel<F: Fn(f64, f64) -> f64>(
@@ -337,7 +388,7 @@ mod tests {
     // Verifies a flat plane yields full sky visibility and an upward bent normal.
     #[test]
     fn flat_terrain_has_full_sky_visibility_and_vertical_bent_normal() {
-        let map = SkyOcclusionMap::bake_from_fn(8, 1000.0, 6_371_000.0, 2000.0, |_, _| 1000.0);
+        let map = SkyOcclusionMap::bake_from_fn(8, 1000.0, 6_371_000.0, 2000.0, 1.0, |_, _| 1000.0);
         let center = map.texels[4 * 8 + 4];
         let ox = ((center & 0xff) as f32 / 255.0) * 2.0 - 1.0;
         let oy = (((center >> 8) & 0xff) as f32 / 255.0) * 2.0 - 1.0;
@@ -349,7 +400,7 @@ mod tests {
     // Verifies a tall eastern mountain wall reduces sky visibility and bends the normal westward.
     #[test]
     fn eastern_wall_reduces_sky_visibility_and_bends_normal_west() {
-        let map = SkyOcclusionMap::bake_from_fn(8, 1000.0, 6_371_000.0, 4000.0, |east, _| {
+        let map = SkyOcclusionMap::bake_from_fn(8, 1000.0, 6_371_000.0, 4000.0, 1.0, |east, _| {
             if east > 450.0 { 3000.0 } else { 1000.0 }
         });
         let center = map.texels[4 * 8 + 4];

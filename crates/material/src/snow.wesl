@@ -2,8 +2,9 @@
 // relief and application as an environment layer.
 import shaders::surface::{Dual3, EnvLayer, SurfaceSample, ENV_NONE, ENV_SNOW, PROFILE_ENV};
 import material::noise::{
-    material_filter_weight, material_folded_roughness, material_noise3, material_refined_reciprocal,
-    material_periodic_cos_turns, material_periodic_sin_turns, material_smoothstep, MAX_HEIGHTFIELD_SLOPE,
+    material_filter_weight, material_folded_roughness, material_gradient_noise3, material_hash3i, material_hash_unit,
+    material_noise3, material_refined_reciprocal, material_periodic_cos_turns, material_periodic_sin_turns,
+    material_smoothstep, MAX_HEIGHTFIELD_SLOPE,
 };
 
 struct SnowState {
@@ -75,6 +76,10 @@ struct SnowSurfaceDetail {
     volume_normal: vec3f,
     grain_response: f32,
     folded_slope_variance: f32,
+    // Up to four crystal faces. xyz is the normal times its specular footprint fraction; w is roughness.
+    facet: array<vec4f, 4>,
+    // Fraction of the footprint each face shades as its own diffuse normal.
+    coverage: vec4f,
 }
 
 
@@ -323,37 +328,313 @@ fn snow_form_relief(point: Dual3, n: vec3f, form: SnowForm, grain_radius_m: f32,
     return out;
 }
 
-// First-order local variation of the diffuse scattering lobe. Mean zero under
-// translations of the body-fixed lattice. Integrated directional albedo is
-// unchanged before the dielectric interface, as for the slab's forward term.
-fn snow_grain_response(point: Dual3, n: vec3f, state: SnowState, depth_m: f32) -> f32 {
-    let ice_fraction = max(state.density_kg_m3 / 917.0, 1e-3);
-    // Approximate cluster correlation length from two mean grain spacings.
-    let spacing = 4.0 * state.grain_radius_m * pow(ice_fraction, -1.0 / 3.0);
+struct SnowPorous {
+    response: f32,
+    normal: vec3f,
+    coverage: f32,
+    spec_area: f32,
+    // Heightfield slope of the aggregate, tangent to `n`. This is the pore
+    // micro-relief the diffuse body shades, not a colour.
+    tangent_slope: vec3f,
+}
+
+// Unit-variance octave amplitudes of the packing deviation, before the footprint
+// filter. At the 09 cluster film (sun zenith 78°, view zenith 73.5°, azimuth 158°,
+// tangent correlation about -0.87, forward about 0.04) radiance CV is about 0.81
+// times the filtered std of `response`. The packed-cluster non-specular CVs there
+// are 0.47, 0.16 and 0.08 at 0.26, 1.04 and 2.08 mm (`target/powder-transport/grains09`).
+const SNOW_AGG_FINE_AMP: f32 = 0.95;
+const SNOW_AGG_MID_AMP: f32 = 0.15;
+const SNOW_AGG_COARSE_AMP: f32 = 0.12;
+const SNOW_AGG_SEED: u32 = 0xa4d30961u;
+// Value RMS of `material_gradient_noise3`, from the same lattice the noise unit
+// test measures. Value noise cannot build this heightfield: its gradient is
+// forced to zero on every lattice plane, so the normal quilts into rectangular
+// patches instead of rounded grains.
+const SNOW_GRAD_VALUE_SIGMA: f32 = 0.192;
+
+// Minor and major tangent-footprint lengths, in metres. Either axis filters the
+// aggregate on its own; a long grazing axis must not discard a resolved short axis.
+fn snow_footprint_axes(point: Dual3, n: vec3f) -> vec2f {
     let x = point.dx - n * dot(n, point.dx);
     let y = point.dy - n * dot(n, point.dy);
     let xx = dot(x, x);
     let yy = dot(y, y);
     let xy = dot(x, y);
     let span = sqrt((xx - yy) * (xx - yy) + 4.0 * xy * xy);
-    let major = 0.5 * (xx + yy + span);
-    let minor = max(xx + yy - major, 0.0);
-    let inv_cell2 = 1.0 / (spacing * spacing);
-    let bandwidth = 1.0 - smoothstep(1.0, 3.0, sqrt(major) / spacing);
-    if bandwidth <= 0.0 {
+    let major2 = 0.5 * (xx + yy + span);
+    let minor2 = max(xx + yy - major2, 0.0);
+    return vec2f(sqrt(minor2), sqrt(major2));
+}
+
+// Alias gate on the short axis (nothing subpixel), times the count of correlation
+// lengths inside both axes. The long axis therefore averages as 1/sqrt(N) and a
+// resolved short axis still draws a streak.
+fn snow_aggregate_weight(spacing_m: f32, foot_minor_m: f32, foot_major_m: f32) -> f32 {
+    let gate = material_filter_weight(spacing_m, foot_minor_m);
+    if gate <= 0.0 {
         return 0.0;
     }
-    // Square root of the inverse effective count of visible clusters.
-    let average = inverseSqrt(sqrt((1.0 + major * inv_cell2) * (1.0 + minor * inv_cell2)));
-    let cluster = material_noise3(point.v / spacing, 0xa4d30961u).value * 2.0 - 1.0;
+    let inv = material_refined_reciprocal(spacing_m);
+    let minor_r = foot_minor_m * inv;
+    let major_r = foot_major_m * inv;
+    return gate * inverseSqrt((1.0 + minor_r * minor_r) * (1.0 + major_r * major_r));
+}
+
+// Odd map of a centred signal. Mean stays zero when the input is symmetric, and
+// the derivative grows with |x|, so pore walls and mound shoulders get steeper
+// than a linear noise blob while crowns and pit floors stay rounded.
+fn snow_pore_profile(x: f32) -> vec2f {
+    let a = abs(x);
+    return vec2f(x * (1.0 + 0.28 * a), 1.0 + 0.56 * a);
+}
+
+// One world-fixed porous aggregate. Three gradient-noise octaves (grain spacing,
+// ×3, ×8) share a domain warp: finer grains sit on the coarse mounds and are
+// absent in the gaps, so the holes stay open instead of filling with hash.
+// Packing is mean-zero before the clamp, so `grain_forward` does not invent
+// diffuse energy. The same field's slope is a resolved heightfield. That slope
+// is what shades: a low sun lights the crowns and misses the pore walls, and
+// the sky irradiance follows the wall normal. It is not a blue albedo.
+fn snow_porous_aggregate(
+    stable: vec3f, n: vec3f, state: SnowState, centre: f32, foot_minor: f32, foot_major: f32, occupied: f32,
+) -> SnowPorous {
+    let crust = clamp(state.crust, 0.0, 1.0);
+    let phi = max(state.density_kg_m3 / 917.0, 1e-3);
+    // Powder φ 0.164 against the φ 0.35 cluster run: (0.164/φ)^1.6 is 1 and about 0.30.
+    let contrast = clamp(pow(0.1636 / phi, 1.6), 0.2, 1.35);
+    let open_pores = 1.0 - 0.65 * crust;
+    let fine_l = centre;
+    let mid_l = centre * 3.0;
+    let coarse_l = centre * 8.0;
+    let w_f = snow_aggregate_weight(fine_l, foot_minor, foot_major);
+    let w_m = snow_aggregate_weight(mid_l, foot_minor, foot_major);
+    let w_c = snow_aggregate_weight(coarse_l, foot_minor, foot_major);
+    if occupied <= 0.0 || w_f + w_m + w_c <= 0.0 {
+        return SnowPorous(0.0, n, 0.0, 0.0, vec3f(0.0));
+    }
+
+    let inv_sigma = material_refined_reciprocal(SNOW_GRAD_VALUE_SIGMA);
+    let nc = material_gradient_noise3(stable / coarse_l, SNOW_AGG_SEED);
+    let c = nc.value * inv_sigma;
+    let gc = nc.gradient * (inv_sigma * material_refined_reciprocal(coarse_l));
+    let warp_c = nc.gradient * inv_sigma;
+    // Coarse mounds against open pores. The low side of the cluster is a gap:
+    // mid and fine grains are not drawn there, so the pit is the coarse bowl
+    // rather than another octave of salt.
+    let edge0 = -0.55;
+    let edge1 = 0.45;
+    let bt = clamp((c - edge0) / (edge1 - edge0), 0.0, 1.0);
+    let belong = bt * bt * (3.0 - 2.0 * bt);
+    let d_belong = gc * (6.0 * bt * (1.0 - bt) / (edge1 - edge0));
+    let dome = snow_pore_profile(c);
+
+    // Height per unit signal, in metres. On the powder test state the resolved
+    // body slope² averages about 0.49 (length RMS ~0.7): a 12° sun misses the
+    // away-facing wall while the crown still faces the beam.
+    let h_c = centre * 0.95;
+    let h_m = centre * 0.30;
+    let h_f = centre * 0.09;
+
+    var packing = SNOW_AGG_COARSE_AMP * dome.x * w_c;
+    var slope = gc * (dome.y * h_c * w_c);
+    if w_m > 0.0 || w_f > 0.0 {
+        let nm = material_gradient_noise3(stable / mid_l + warp_c * 0.22, SNOW_AGG_SEED + 0x9e3779b9u);
+        let m = nm.value * inv_sigma;
+        let gm = nm.gradient * (inv_sigma * material_refined_reciprocal(mid_l));
+        packing += SNOW_AGG_MID_AMP * m * belong * w_m;
+        slope += (gm * belong + d_belong * m) * (h_m * w_m);
+        if w_f > 0.0 {
+            let warp_m = nm.gradient * inv_sigma;
+            let nf = material_gradient_noise3(stable / fine_l + warp_c * 0.10 + warp_m * 0.18, SNOW_AGG_SEED + 0x3c6ef372u);
+            let f = nf.value * inv_sigma;
+            let gf = nf.gradient * (inv_sigma * material_refined_reciprocal(fine_l));
+            packing += SNOW_AGG_FINE_AMP * f * belong * w_f;
+            slope += (gf * belong + d_belong * f) * (h_f * w_f);
+        }
+    }
+    let scale = contrast * open_pores * occupied;
+    packing *= scale;
+    slope *= scale;
+    var tangent_slope = slope - n * dot(slope, n);
+    let slope_len = length(tangent_slope);
+    // About 53°. Steeper than a 12° sun's complement, short of an overhang.
+    if slope_len > 1.35 {
+        tangent_slope *= 1.35 / slope_len;
+    }
+    let resolved = max(w_c, max(w_m, w_f));
+    // Rounded-ice Fresnel share of the footprint. Diffuse coverage stays zero:
+    // the body normal carries the pores. A facet area here would only steal
+    // the smooth lobe, not paint the pits.
+    let spec_area = resolved * mix(0.008, 0.004, crust) * occupied * min(contrast, 1.0);
+    let grain_n = snow_normalize_or(n - tangent_slope, n);
+    return SnowPorous(clamp(-packing, -1.0, 1.0), grain_n, 0.0, spec_area, tangent_slope);
+}
+
+// A body-fixed tilt. `salt` keeps a plate from sharing another grain's orientation.
+fn snow_tilted_normal(n: vec3f, t: vec3f, b: vec3f, cell: vec3i, slope_rms: f32, salt: u32, slope_limit: f32) -> vec3f {
+    let h_mag = max(material_hash_unit(material_hash3i(cell.x, cell.y, cell.z, salt)), 1e-4);
+    let h_ang = material_hash_unit(material_hash3i(cell.x, cell.y, cell.z, salt ^ 0x9e3779b9u));
+    let mag = min(slope_rms * sqrt(-2.0 * log(h_mag)), slope_limit);
+    let ang = h_ang * SNOW_TAU;
+    return normalize(n + t * (cos(ang) * mag) + b * (sin(ang) * mag));
+}
+
+// Plates are a separate crystal control. The aggregate in slot 0 is the porous
+// packing, shared with `response`. `sample_offset_px` is the shading position's
+// offset from the pixel centre, in pixels; temporal jitter would otherwise swap
+// which grain a pixel sees. Zero keeps the shading position.
+struct SnowCrystalFaces {
+    faces: array<vec4f, 4>,
+    coverage: vec4f,
+    // Mean-zero packing deviation consumed as `grain_forward`. A negative value
+    // is a mound: less of the forward redistribution, so the lit face is brighter.
+    // The pore colour itself is `tangent_slope` on the diffuse body normal.
+    response: f32,
+    tangent_slope: vec3f,
+}
+
+fn snow_crystal_facets(point: Dual3, n: vec3f, state: SnowState, depth_m: f32, sample_offset_px: vec2f) -> SnowCrystalFaces {
+    var out: SnowCrystalFaces;
+    if depth_m <= 0.0 || state.grain_radius_m <= 0.0 {
+        return out;
+    }
+    let ice_fraction = max(state.density_kg_m3 / 917.0, 1e-3);
+    // Mean centre spacing of grains in the aggregate.
+    let spacing = max(2.0 * state.grain_radius_m * pow(ice_fraction, -1.0 / 3.0), 1e-5);
+    let crust = clamp(state.crust, 0.0, 1.0);
+    // One basal face, most of the grain's geometric cross-section. A smaller share
+    // leaves the sun-sized highlight under the resolved lobe at centimetre footprints.
+    let section = (0.5 * SNOW_TAU) * state.grain_radius_m * state.grain_radius_m;
+    let face_area = min(section * (0.9 + 0.4 * crust), 0.5 * spacing * spacing);
+    if face_area <= 0.0 {
+        return out;
+    }
+    var faces: array<vec4f, 4>;
+
+    let x = point.dx - n * dot(n, point.dx);
+    let y = point.dy - n * dot(n, point.dy);
+    let xx = dot(x, x);
+    let yy = dot(y, y);
+    let xy = dot(x, y);
+    let pixel_area = sqrt(max(xx * yy - xy * xy, 0.0));
+    let span_n = dot(cross(x, y), n);
+
+    let stable = point.v - point.dx * sample_offset_px.x - point.dy * sample_offset_px.y;
+    let axis = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), abs(n.z) > 0.92);
+    let t = normalize(cross(axis, n));
+    let b = cross(n, t);
     let occupied = smoothstep(0.0, spacing, depth_m);
-    return cluster * (average * bandwidth * occupied);
+    let grain_cell = spacing * spacing;
+    // Macro (one grain in the pixel) and the wide view are the same functions.
+    // `close` only hands diffuse coverage to a plate; it does not switch fields.
+    let close = 1.0 - material_smoothstep(0.5 * grain_cell, 1.5 * grain_cell, pixel_area);
+    var coverages: array<f32, 4>;
+
+    let foot = snow_footprint_axes(point, n);
+    let porous = snow_porous_aggregate(stable, n, state, spacing, foot.x, foot.y, occupied);
+    if porous.spec_area > 1e-4 {
+        // Specular-only. The diffuse body uses `tangent_slope` through the volume normal.
+        faces[0] = vec4f(porous.normal * porous.spec_area, 0.45);
+        coverages[0] = 0.0;
+    }
+
+    let plate_roughness = mix(0.09, 0.07, crust);
+    let plate_chance = mix(mix(0.22, 0.08, crust), mix(0.35, 0.12, crust), close);
+    let plate_rms = mix(mix(0.5, 0.18, crust), mix(0.38, 0.14, crust), close);
+    let plate_limit = mix(1.25, 1.1, close);
+    // Every plate in this pixel has the same area fraction. Skip the search when
+    // that fraction cannot move the smooth lobe.
+    let plate_share = min(face_area * material_refined_reciprocal(max(pixel_area, 1e-12)), 1.0);
+    var slot = 1u;
+    var seen: array<vec3i, 25>;
+    var seen_n = 0u;
+    for (var ring: i32 = 0; ring <= 2 && plate_share > 1e-4; ring++) {
+        if slot >= 4u {
+            break;
+        }
+        for (var iu: i32 = -ring; iu <= ring; iu++) {
+            for (var iv: i32 = -ring; iv <= ring; iv++) {
+                if max(abs(iu), abs(iv)) != ring || slot >= 4u {
+                    continue;
+                }
+                let sample = stable + (t * f32(iu) + b * f32(iv)) * spacing;
+                let cell_f = floor(sample / spacing);
+                let cell = vec3i(cell_f);
+                var duplicate = false;
+                for (var s = 0u; s < seen_n; s++) {
+                    if all(seen[s] == cell) {
+                        duplicate = true;
+                    }
+                }
+                if duplicate {
+                    continue;
+                }
+                if seen_n < 25u {
+                    seen[seen_n] = cell;
+                    seen_n++;
+                }
+                if material_hash_unit(material_hash3i(cell.x, cell.y, cell.z, 0x27d4eb2du)) >= plate_chance {
+                    continue;
+                }
+                let h_u = material_hash_unit(material_hash3i(cell.x, cell.y, cell.z, 0x85ebca6bu));
+                let h_v = material_hash_unit(material_hash3i(cell.x, cell.y, cell.z, 0xc2b2ae35u));
+                let local = stable - cell_f * spacing;
+                let du = dot(local, t) - (h_u - 0.5) * spacing;
+                let dv = dot(local, b) - (h_v - 0.5) * spacing;
+                let offset = -(t * du + b * dv);
+                // The face belongs to this pixel only when its centre lies in the pixel.
+                if abs(span_n) <= 1e-12 {
+                    continue;
+                }
+                let alpha = dot(cross(offset, y), n) / span_n;
+                let beta = dot(cross(x, offset), n) / span_n;
+                if abs(alpha) > 0.5 || abs(beta) > 0.5 {
+                    continue;
+                }
+                let unresolved = min(face_area * material_refined_reciprocal(max(pixel_area, 1e-12)), 1.0);
+                if unresolved <= 1e-4 {
+                    continue;
+                }
+                let plate_n = snow_tilted_normal(n, t, b, cell, plate_rms, 0x6c62272eu, plate_limit);
+                faces[slot] = vec4f(plate_n * unresolved * occupied, plate_roughness);
+                coverages[slot] = close * mix(0.82, 0.5, crust) * occupied * unresolved;
+                slot++;
+            }
+        }
+    }
+
+    var total = 0.0;
+    for (var s = 0u; s < 4u; s++) {
+        total += length(faces[s].xyz);
+    }
+    if total > 1.0 {
+        let scale = 1.0 / total;
+        for (var s = 0u; s < 4u; s++) {
+            faces[s] = vec4f(faces[s].xyz * scale, faces[s].w);
+        }
+    }
+    var cover_sum = 0.0;
+    for (var s = 0u; s < 4u; s++) {
+        cover_sum += coverages[s];
+    }
+    if cover_sum > 1.0 {
+        let scale = 1.0 / cover_sum;
+        for (var s = 0u; s < 4u; s++) {
+            coverages[s] *= scale;
+        }
+    }
+    out.faces = faces;
+    out.coverage = vec4f(coverages[0], coverages[1], coverages[2], coverages[3]);
+    out.response = porous.response;
+    out.tangent_slope = porous.tangent_slope;
+    return out;
 }
 
 // Snow surface relief at a stable material point: deposition roughness everywhere plus the
 // producer's forms. Returns the relief normal and the slope variance of relief finer than the
 // pixel, which `snow_apply_detail` folds into the interface roughness.
-fn snow_surface_relief(point: Dual3, normal: vec3f, state: SnowState, form: SnowForm, depth_m: f32, scattering: f32) -> SnowSurfaceDetail {
+fn snow_surface_relief(point: Dual3, normal: vec3f, state: SnowState, form: SnowForm, depth_m: f32, scattering: f32, sample_offset_px: vec2f) -> SnowSurfaceDetail {
     let n = snow_normalize_or(normal, vec3f(0.0, 0.0, 1.0));
     // A thin deposit truncates the available transport path. The measured
     // wavelength fit is a semi-infinite approximation for deep snow.
@@ -367,12 +648,16 @@ fn snow_surface_relief(point: Dual3, normal: vec3f, state: SnowState, form: Snow
         tangent_slope *= MAX_HEIGHTFIELD_SLOPE / slope_len;
     }
     let detail_normal = snow_normalize_or(n - tangent_slope, n);
+    let crystals = snow_crystal_facets(point, detail_normal, state, depth_m, sample_offset_px);
+    // Broad forms stay transport-filtered. Pore walls do not: they are a
+    // first-hit microshadow on the diffuse body, so a crown facing the sun
+    // stays in the direct beam and a wall facing away is left to the sky.
     var volume_slope = base.volume_gradient + forms.volume_gradient;
+    volume_slope += crystals.tangent_slope;
     volume_slope -= n * dot(volume_slope, n);
     volume_slope *= min(1.0, MAX_HEIGHTFIELD_SLOPE / max(length(volume_slope), 1e-6));
     let volume_normal = snow_normalize_or(n - volume_slope, n);
-    let grain_response = snow_grain_response(point, n, state, depth_m);
-    return SnowSurfaceDetail(detail_normal, volume_normal, grain_response, base.folded_slope_variance + forms.folded_slope_variance);
+    return SnowSurfaceDetail(detail_normal, volume_normal, crystals.response, base.folded_slope_variance + forms.folded_slope_variance, crystals.faces, crystals.coverage);
 }
 
 fn snow_cover_point(state: SnowState) -> SnowCover {
@@ -414,9 +699,9 @@ fn snow_apply(
     var sample = sample_in;
     let optics = snow_optics(state, optics_params);
     // Exact zero coverage leaves the layer inactive; do not pay for detail that cannot shade.
-    var detail = SnowSurfaceDetail(vec3f(0.0), vec3f(0.0), 0.0, 0.0);
+    var detail = SnowSurfaceDetail(vec3f(0.0), vec3f(0.0), 0.0, 0.0, array<vec4f, 4>(), vec4f(0.0));
     if cover.coverage > 0.0 {
-        detail = snow_surface_relief(point, sample.geom.normal, state, form, cover.covered_depth_m, optics.scattering);
+        detail = snow_surface_relief(point, sample.geom.normal, state, form, cover.covered_depth_m, optics.scattering, vec2f(0.0));
     }
     return snow_apply_detail(sample, optics, cover, detail, slot);
 }
@@ -440,6 +725,8 @@ fn snow_apply_detail(
     layer.scattering = optics.scattering;
     layer.forward = optics.forward;
     layer.grain_forward = (1.0 - optics.forward) * detail.grain_response;
+    layer.interface_facets = detail.facet;
+    layer.grain_coverage = detail.coverage;
     return snow_write_env(sample, slot, layer);
 }
 

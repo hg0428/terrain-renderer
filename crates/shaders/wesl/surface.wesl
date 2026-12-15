@@ -125,7 +125,8 @@ struct EnvLayer {
     normal: vec3f,            // snow surface normal; squared length <= 1e-12 (including zero) inherits the geometry normal
     volume_normal: vec3f,     // transport-filtered normal, zero inherits the interface normal
     scattering: f32,          // snow: transport scattering coefficient, m^-1
-    interface_facet: vec4f,   // xyz is normal times area fraction, w is roughness
+    interface_facets: array<vec4f, 4>, // each xyz is normal times specular-area fraction, w is roughness; areas sum to at most 1
+    grain_coverage: vec4f,    // per-face fraction of the footprint whose diffuse response uses that grain normal
     grain_forward: f32,      // signed spatial variation of the directional volume response
     forward: f32,             // snow: energy-neutral first-order forward redistribution strength, 0..1
 }
@@ -177,7 +178,7 @@ fn surface_default(position: vec3f, normal: vec3f, tangent: vec3f) -> SurfaceSam
     );
     s.thin_film = ThinFilm(0.0, 0.5, 1.4);
     s.coat = Coat(0.0, vec3f(1.0), 0.0, 0.0, 1.6, 1.0);
-    s.env0 = EnvLayer(ENV_NONE, 0.0, vec3f(1.0), 0.0, 1.33, 0.0, vec3f(0.0), vec3f(0.0), 300.0, vec4f(0.0), 0.0, 0.0);
+    s.env0 = EnvLayer(ENV_NONE, 0.0, vec3f(1.0), 0.0, 1.33, 0.0, vec3f(0.0), vec3f(0.0), 300.0, array<vec4f, 4>(), vec4f(0.0), 0.0, 0.0);
     s.env1 = s.env0;
     s.fuzz = Fuzz(0.0, vec3f(1.0), 0.5);
     s.emission = vec3f(0.0);

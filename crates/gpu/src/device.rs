@@ -493,6 +493,7 @@ impl Device {
     pub fn wait_idle(&self) -> Result<()> {
         self.alive()?;
         self.poll(wgpu::PollType::wait_indefinitely())?;
+        crate::sync::lock(&self.shared.timers).wait_for_markers();
         self.maintain();
         Ok(())
     }

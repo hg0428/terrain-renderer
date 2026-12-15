@@ -673,41 +673,21 @@ pub fn compile_rock_descriptor(
         _ => 1.0,
     };
     let base_color = (mean_albedo * porosity_darken * age_darken * class_darken).clamp(Vec3::ZERO, Vec3::ONE);
-    let sec_darken = if lith.class == RockClass::Sedimentary { 0.66 } else { 1.0 };
-    let secondary_color = (dark_col * porosity_darken * age_darken * class_darken * sec_darken)
-        .clamp(Vec3::ZERO, Vec3::ONE);
-    // Pale felsic/chalk/buff end-member derived from non-dark mineral optics (e.g. quartz/calcite/kaolinite).
-    // Real interbedded lithology contrasts are bounded: bright beds sit at most ~1.6x the base
-    // rock reflectance per channel, so chalk beds never wash the cliff out to plaster.
+    let secondary_color = (dark_col * porosity_darken * age_darken * class_darken).clamp(Vec3::ZERO, Vec3::ONE);
     let light_color = base_color
         .lerp((light_col * (1.0 - 0.18 * lith.porosity) * class_darken * 1.18).clamp(Vec3::ZERO, Vec3::splat(0.76)), 0.78)
         .clamp(Vec3::ZERO, Vec3::splat(0.78))
         .min(base_color * 1.6 + Vec3::splat(0.02));
 
-    // Nonlinear pigment response: trace hematite/goethite coats grain surfaces with high optical
-    // absorption cross-section (2% hematite yields strong terracotta staining), while zero-Fe
-    // lithologies (rock salt, ice, anorthosite) remain unstained.
-    let fe_pigment = (1.0 - (-mean_fe_ox * 16.0).exp()).clamp(0.0, 1.0);
+    // Iron-rich rocks oxidize toward warm ochre/hematite; low-Fe rocks weather toward muted grey-brown.
     let oxide_color = Vec3::new(0.16, 0.145, 0.125)
-        .lerp(Vec3::new(0.31, 0.115, 0.048), fe_pigment)
+        .lerp(Vec3::new(0.32, 0.15, 0.065), mean_fe_ox.clamp(0.0, 1.0))
         .clamp(Vec3::ZERO, Vec3::ONE);
 
-    // Bulk grain-coating staining: in a pigment-coated granular medium, light scatteres through
-    // many grain-contact transmission events, so even trace ferric coatings absorb blue-green
-    // far out of proportion to their volumetric fraction. The whole rock body — not just
-    // oxide-marker beds — takes the terracotta cast; unit optical depth transmission is the
-    // measured response of hematite-stained quartz arenite.
-    let stain_t = fe_pigment * 1.25;
-    let stain = Vec3::new(0.90f32.powf(stain_t), 0.45f32.powf(stain_t), 0.25f32.powf(stain_t));
-    let base_color = (base_color * stain).clamp(Vec3::ZERO, Vec3::ONE);
-    let secondary_color = (secondary_color * stain).clamp(Vec3::ZERO, Vec3::ONE);
-    let light_color = light_color * Vec3::new(1.0, stain.y.max(0.82), stain.z.max(0.72));
-
-    // Weathered clastic debris/dust: finely ground host mineral + mild ferric dust desaturation.
     let debris_lum = base_color.dot(Vec3::new(0.2126, 0.7152, 0.0722));
     let debris_color = base_color
         .lerp(Vec3::splat(debris_lum * 1.08), 0.25)
-        .lerp(oxide_color * 1.12, 0.22 * fe_pigment)
+        .lerp(oxide_color * 1.12, 0.22 * mean_fe_ox.clamp(0.0, 1.0))
         .clamp(Vec3::ZERO, Vec3::splat(0.72));
 
     let strain = tect.strain;
@@ -741,26 +721,26 @@ pub fn compile_rock_descriptor(
             } else if is_carbonate {
                 5.4
             } else {
-                3.4
+                3.2
             };
             (
                 RockFabric::Stratified,
-                if is_shale { 0.76 } else { 0.88 },
+                if is_shale { 0.72 } else { 0.85 },
                 bed_sp,
-                if is_shale { 0.08 } else { 0.16 },
-                if is_carbonate { 0.15 } else { 0.28 },
+                if is_shale { 0.06 } else { 0.12 },
+                if is_carbonate { 0.12 } else { 0.24 },
                 0.90,
                 3.8 + (1.0 - strain) * 3.5,
                 0.28_f32,
-                0.12 + 0.07 * strain,
+                0.10 + 0.06 * strain,
                 0.85,
-                0.60 + 0.36 * strain,
-                0.28 + 0.18 * strain,
+                0.55 + 0.40 * strain,
+                0.22 + 0.16 * strain,
                 16.0,
                 3.2,
                 0.14 + 0.12 * phase_balance,
                 (mica_fraction * 1.5).clamp(0.0, 0.45),
-                0.48 + 0.32 * age,
+                0.35 + 0.30 * age,
                 if is_shale { 22.0 } else if is_carbonate { 42.0 } else { 36.0 },
                 0.829, // cos(34 deg) clastic sedimentary scree repose
             )
@@ -902,7 +882,7 @@ pub fn compile_rock_descriptor(
         weathering_scale_m: 20.0,
         weathering_strength: (0.18 + 0.35 * age).clamp(0.0, 1.0),
         runoff_strength: runoff_strength.clamp(0.0, 1.0),
-        fe_oxidation: (fe_pigment * (0.35 + 0.65 * age)).clamp(0.0, 1.0),
+        fe_oxidation: (mean_fe_ox * (0.35 + 0.65 * age)).clamp(0.0, 1.0),
         grain_contrast,
         cleavage_glint: mean_glint.clamp(0.0, 1.0),
         anisotropy,

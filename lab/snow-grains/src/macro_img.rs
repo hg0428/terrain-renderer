@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-fn srgb(x: f64) -> u8 {
+pub fn srgb(x: f64) -> u8 {
     let x = x.clamp(0.0, 1.0);
     let v = if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
     (v * 255.0 + 0.5) as u8
@@ -19,7 +19,7 @@ fn srgb(x: f64) -> u8 {
 
 // Linear RGBA f32, top-left row first, like the Explorer film. Radiance units are
 // relative to white Lambertian at normal incidence under the direct sun.
-fn write_film(path: &Path, pixels: impl Iterator<Item = V3>) -> std::io::Result<()> {
+pub fn write_film(path: &Path, pixels: impl Iterator<Item = V3>) -> std::io::Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
     for c in pixels {
         for value in [c.x as f32, c.y as f32, c.z as f32, 1.0] {

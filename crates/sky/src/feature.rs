@@ -1,7 +1,7 @@
 //! The [`Sky`] render feature.
 
 use bytemuck::{Pod, Zeroable, bytes_of};
-use lighting::{AtmosphereAmbient, CloudLayer, CloudLayerGpu, GROUP2_ENTRIES, LightingFrame};
+use lighting::{AtmosphereAmbient, CloudLayer, CloudLayerGpu, FogLayer, FogLayerGpu, GROUP2_ENTRIES, LightingFrame};
 use render_core::gpu::{
     BindingKind, BindingLayout, BindingLayoutDesc, BindingSet, Blend, ColorTarget, ComputePipeline,
     ComputePipelineDesc, Format, Limits, Primitive, RenderPipeline, RenderPipelineDesc, SampleKind,
@@ -40,31 +40,6 @@ pub const MAX_RAYMARCH_STEPS: u32 = 1024;
 /// usually bind first; this guards against accidental pathological allocations.
 pub const MAX_AERIAL_SLICES: u32 = 1024;
 
-/// World-space basin-confined valley inversion fog layer, integrated with aerial perspective
-/// in a single pass so atmospheric extinction and in-scattering are counted once.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ValleyFog {
-    /// Peak extinction coefficient in m⁻¹. Zero disables valley fog.
-    pub density: f32,
-    /// Altitude of the flat inversion top above planet `bottom_radius` in metres.
-    pub top_altitude_m: f32,
-    /// Vertical transition softness at the inversion top in metres.
-    pub falloff_m: f32,
-    /// Optional minimum ray distance before fog begins (metres).
-    pub min_distance_m: f32,
-}
-
-impl Default for ValleyFog {
-    fn default() -> Self {
-        Self {
-            density: 0.0,
-            top_altitude_m: 1200.0,
-            falloff_m: 160.0,
-            min_distance_m: 0.0,
-        }
-    }
-}
-
 /// Quality settings of [`Sky`].
 ///
 /// Step counts are midpoint samples of `lighting::atmosphere::atmosphere_raymarch`, per
@@ -96,8 +71,9 @@ pub struct SkySettings {
     /// transition and the strongest low-Sun forward-scattering gradient. Zero disables the band;
     /// larger values cost composite time but use the accurate march for more grazing surfaces.
     pub horizon_direct_width: f32,
-    /// Optional world-space valley inversion fog layer.
-    pub valley_fog: ValleyFog,
+    /// Optional fog layer, marched in the composite with the same medium the path tracer
+    /// scatters (`FogLayer::none()` disables it).
+    pub fog_layer: FogLayer,
     /// Optional high-altitude spherical cloud/cirrus shell (`CloudLayer::none()` disables it).
     pub cloud_layer: CloudLayer,
 }
@@ -111,7 +87,7 @@ impl Default for SkySettings {
             aerial_size: DEFAULT_AERIAL_SIZE,
             aerial_slices: DEFAULT_AERIAL_SLICES,
             horizon_direct_width: 0.10,
-            valley_fog: ValleyFog::default(),
+            fog_layer: FogLayer::none(),
             cloud_layer: CloudLayer::none(),
         }
     }
@@ -184,6 +160,9 @@ impl SkySettings {
         self.cloud_layer
             .validate()
             .map_err(|e| FeatureError::from(format!("sky: cloud_layer: {e}")))?;
+        self.fog_layer
+            .validate()
+            .map_err(|e| FeatureError::from(format!("sky: fog_layer: {e}")))?;
         Ok(())
     }
 
@@ -228,10 +207,7 @@ struct SkyDraw {
     slices: u32,
     steps: u32,
     horizon_direct_width: f32,
-    fog_density: f32,
-    fog_top_m: f32,
-    fog_falloff_m: f32,
-    fog_min_dist_m: f32,
+    fog: FogLayerGpu,
     cloud: CloudLayerGpu,
 }
 
@@ -252,7 +228,7 @@ struct ShParams {
     dirs: u32,
 }
 
-const _: () = assert!(size_of::<SkyDraw>() == 80);
+const _: () = assert!(size_of::<SkyDraw>() == 100);
 const _: () = assert!(size_of::<SkyBakeParams>() == 12);
 const _: () = assert!(size_of::<ShParams>() == 16);
 
@@ -907,10 +883,7 @@ impl RenderFeature for Sky {
                     slices: self.settings.aerial_slices,
                     steps: self.settings.background_steps,
                     horizon_direct_width: self.settings.horizon_direct_width,
-                    fog_density: self.settings.valley_fog.density.max(0.0),
-                    fog_top_m: self.settings.valley_fog.top_altitude_m,
-                    fog_falloff_m: self.settings.valley_fog.falloff_m.max(1.0),
-                    fog_min_dist_m: self.settings.valley_fog.min_distance_m.max(0.0),
+                    fog: self.settings.fog_layer.to_gpu(),
                     cloud: self.settings.cloud_layer.to_gpu(),
                 };
                 let rp = ctx.render()?;

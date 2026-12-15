@@ -1281,6 +1281,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ltc-fit"
+version = "0.1.0"
+
+[[package]]
 name = "macro_rules_attribute"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1338,6 +1342,7 @@ dependencies = [
  "post",
  "render-core",
  "sky",
+ "trace",
 ]
 
 [[package]]
@@ -2508,6 +2513,7 @@ dependencies = [
  "log",
  "material",
  "post",
+ "rayon",
  "render-core",
  "serde",
  "serde_json",
@@ -2667,6 +2673,7 @@ name = "trace"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "glam",
  "lighting",
  "render-core",
 ]

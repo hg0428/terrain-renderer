@@ -31,7 +31,7 @@ Planned and not built: a GPU scene layer, a provider layer, virtual geometry, an
 1. Apply queued updates (instances, lights, spaces).
 2. Resolve each view: camera pose in 64-bit, per-space conversion to that view's render space.
 3. Each feature prepares on the CPU. Terrain selects its level-of-detail cut and stages new tiles; meshes update instance records.
-4. Each feature declares passes, phase by phase: upload, cull, shadows, opaque, sky, post, output.
+4. Each feature declares passes, phase by phase: upload, cull, prepass, shadow pages (virtual shadow maps), opaque, sky, post, output.
 5. The graph drops unused passes, assigns transient textures, picks load and store actions, and records every pass into one command buffer.
 6. Submit. Up to two frames are in flight.
 
@@ -40,7 +40,7 @@ Known limits of this frame, all tracked in [plan.md §7](plan.md#7-register-ever
 - every view repeats every pass;
 - shading is forward, with no depth prepass, no G-buffer and no temporal anti-aliasing;
 - each feature keeps its own instance data, so there is no single scene on the GPU;
-- terrain builds displaced positions on the CPU. Both passes fetch them from GPU storage pages with shared stitched indices. The normal path uses indexed multi-draw, with individual indirect draws for level diagnostics and devices without first-instance support.
+- terrain reconstructs displaced positions on the GPU from the resident height page and a shared cell grid. Both passes use that function, with shared stitched indices. The normal path uses indexed multi-draw, with individual indirect draws for level diagnostics and devices without first-instance support.
 
 ## 4. GPU layer and shaders
 

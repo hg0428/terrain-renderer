@@ -12,7 +12,7 @@ As far as is possible, **every change must be a general engine improvement**, ne
 - **Keep core crate interfaces general.** Do not leak terrain-, snow-, or scene-specific structs, parameters, or ad-hoc bindings into `lighting`, `sky`, `post`, `render-core`, or `gpu`.
 - **Replace instead of stacking.** Do not leave parallel overlapping passes patching each other or private preview paths beside shared crates (`mesh`, `material`). When a general mechanism lands, remove the workaround in the same change.
 - **Share transport with `crates/trace`.** Keep surface, lighting, and medium evaluation shared with the reference path tracer rather than adding unvalidated raster-only stand-ins.
-- **Pass/shader gate:** Before adding any new pass, shader module, or binding, confirm (1) what general capability it provides across arbitrary worlds, (2) why it belongs outside the existing shared foundation, and (3) how `crates/trace` shares or validates it. If any answer is weak, fix the underlying system instead.
+- **Pass/shader gate:** Before adding any new pass, shader module, or binding, confirm (1) what general capability it provides across arbitrary worlds, (2) why it belongs outside the existing shared foundation, (3) how `crates/trace` shares or validates it, and (4) does it work under path tracing too? Full path tracing draws from the same description without raster passes, so what this shows must appear there, or the gap gets a row in `docs/plan.md` §7 ([plan §2](docs/plan.md) item 7). If any answer is weak, fix the underlying system instead.
 
 ## What counts as progress
 

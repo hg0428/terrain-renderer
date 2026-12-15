@@ -5,6 +5,7 @@
     "radius_m": 9500.0,
     "pocket_depth_m": 0.065
   },
+  "rock": "sandstone",
   "no_snow": true,
   "latitude": 46.45155205253534,
   "longitude": 11.665832476178151,
@@ -22,6 +23,5 @@
   ],
   "exposure_ev100": 13.0,
   "patch_budget": 8192,
-  "sky_occlusion_dem": "target/relief/rock.f32",
-  "cloud": {}
+  "sky_occlusion_dem": "target/relief/rock.f32"
 }

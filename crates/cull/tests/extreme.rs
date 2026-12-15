@@ -1,5 +1,4 @@
-//! The large-scale culling proof: 100,000 items in 50 frames, 16 camera views and 4 shadow
-//! cascades each (80 cull views), 200 batches. The GPU's lists must contain the f64-exact
+//! The large-scale culling proof: 100,000 items in 50 frames, 16 camera views, 200 batches. The GPU's lists must contain the f64-exact
 //! visible set of every cull view; extras may only be items within the stated inflation of a
 //! plane, and 2,000 items are placed in a band 10⁻⁹–10⁻⁴ |c| either side of a plane to
 //! exercise exactly that.
@@ -8,8 +7,8 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use cull::{Batch, CullFrame, CullItem, CullOutput, CullView, Culler, FrameEntry, ITEM_CASTS_SHADOWS, PASSES};
-use glam::{DMat4, DQuat, DVec3, DVec4, Mat4, Vec3, Vec4};
+use cull::{Batch, CullFrame, CullItem, CullOutput, CullView, Culler, FrameEntry, PASSES};
+use glam::{DMat4, DQuat, DVec3, DVec4, Mat4};
 use render_core::gpu::*;
 use render_core::graph::{BufferAccess, Graph, GraphDesc, Import, PassContext, PassError, PassOwner, PassRunner};
 use render_core::precision::{FrameView, GpuPos, Pose};
@@ -19,7 +18,6 @@ const ITEMS: usize = 100_000;
 const BAND: usize = 2_000;
 const FRAMES: usize = 50;
 const CAMERAS: usize = 16;
-const CASCADES: usize = 4;
 const BATCHES: usize = 200;
 
 /// splitmix64: a reproducible stream without a dependency.
@@ -89,22 +87,6 @@ impl Scene {
             let clip = proj * Mat4::from_quat(rot.inverse().as_quat());
             views.push(CullView::camera(v as u32, clip));
         }
-        for (v, camera) in cameras.iter().enumerate() {
-            let toward = rng.vec(1.0).normalize().as_vec3();
-            for c in 0..CASCADES {
-                let half = 50.0 * 4f32.powi(c as i32);
-                let centre = camera.1.as_quat() * Vec3::new(0.0, 0.0, -half);
-                // The light looks down its −z (toward −toward); the box starts 4·half before the centre.
-                let z = toward;
-                let x = (if z.z.abs() < 0.9 { Vec3::Z } else { Vec3::X }).cross(z).normalize();
-                let y = z.cross(x);
-                let eye = centre + toward * 4.0 * half;
-                let light_view = Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), Vec4::W).transpose() * Mat4::from_translation(-eye);
-                let d = 8.0 * half;
-                let proj = Mat4::from_cols(Vec4::new(1.0 / half, 0.0, 0.0, 0.0), Vec4::new(0.0, 1.0 / half, 0.0, 0.0), Vec4::new(0.0, 0.0, 1.0 / d, 0.0), Vec4::new(0.0, 0.0, 1.0, 1.0));
-                views.push(CullView::shadow(v as u32, proj * light_view));
-            }
-        }
         // Frames 48 and 49 are in another world for even cameras.
         let valid: Vec<bool> = (0..CAMERAS * FRAMES).map(|i| !((i / FRAMES).is_multiple_of(2) && i % FRAMES >= 48)).collect();
         let frames: Vec<FrameEntry> = (0..CAMERAS * FRAMES)
@@ -124,9 +106,8 @@ impl Scene {
         };
         for _ in 0..ITEMS {
             let frame = (rng.u64() % FRAMES as u64) as usize;
-            let flags = if rng.f64() < 0.7 { ITEM_CASTS_SHADOWS } else { 0 };
             let (local, radius) = (rng.vec(3000.0), rng.range(0.5, 20.0) as f32);
-            push(&mut items, frame, local, radius, flags, &mut rng);
+            push(&mut items, frame, local, radius, 0, &mut rng);
         }
         // The band: spheres whose signed distance to a side plane of a camera view is −r ± 1e-4·|c|.
         for _ in 0..BAND {
@@ -145,7 +126,7 @@ impl Scene {
             // Render space → frame-local: render axes are world axes, the camera at the origin.
             let frame = (rng.u64() % 48) as usize; // valid for every camera
             let local = poses[frame].to_local(cam + c);
-            push(&mut items, frame, local, radius as f32, ITEM_CASTS_SHADOWS, &mut rng);
+            push(&mut items, frame, local, radius as f32, 0, &mut rng);
         }
         let batches = counts.iter().enumerate().map(|(i, &c)| Batch { index_count: 36 + i as u32, first_index: 3 * i as u32, base_vertex: i as i32, capacity: c, ..Default::default() }).collect();
         Scene { poses, cameras, views, frames, items, batches, valid }
@@ -160,9 +141,6 @@ impl Scene {
         let mut inside = HashSet::new();
         let mut closeness = vec![f64::INFINITY; self.items.len()];
         for (i, item) in self.items.iter().enumerate() {
-            if v.flags & cull::VIEW_SHADOW != 0 && item.flags & ITEM_CASTS_SHADOWS == 0 {
-                continue;
-            }
             if !self.valid[cam * FRAMES + item.frame as usize] {
                 continue;
             }
@@ -261,7 +239,6 @@ fn every_exactly_visible_item_is_drawn_in_every_view() {
         Some(base)
     }).collect();
     let mut drawn_total = 0usize;
-    let mut drawn_shadow = 0usize;
     let mut extras = 0usize;
     let mut worst_extra = 0.0f64;
     let mut band_kept = 0usize;
@@ -289,12 +266,9 @@ fn every_exactly_visible_item_is_drawn_in_every_view() {
             }
         }
         drawn_total += drawn.len();
-        if vi >= CAMERAS {
-            drawn_shadow += drawn.len();
-        }
     }
     eprintln!(
-        "{} items × {} cull views: {drawn_total} drawn ({drawn_shadow} in shadow views); {extras} extra (worst {worst_extra:.2e} of |c| + |d| outside), {band_kept} of them band items; execute + wait {:.2} ms (wall clock, warm)",
+        "{} items × {} cull views: {drawn_total} drawn; {extras} extra (worst {worst_extra:.2e} of |c| + |d| outside), {band_kept} of them band items; execute + wait {:.2} ms (wall clock, warm)",
         scene.items.len(),
         scene.views.len(),
         seconds * 1e3
@@ -303,7 +277,6 @@ fn every_exactly_visible_item_is_drawn_in_every_view() {
     // rotation of the frame axes.
     assert!(worst_extra < 2e-6, "an extra item was {worst_extra:e} outside");
     assert!(drawn_total > 100_000, "the scene should show a lot: {drawn_total}");
-    assert!(drawn_shadow > 10_000 && drawn_total - drawn_shadow > 10_000, "both kinds of view should see items: {drawn_shadow} of {drawn_total} in shadow views");
 }
 
 #[test]

@@ -1,0 +1,11 @@
+[package]
+name = "ltc-fit"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Fits the linearly-transformed-cosine table for the renderer's GGX lobe (crates/lighting/src/ltc_ggx.bin)"
+
+[[bin]]
+name = "ltc-fit"
+path = "src/main.rs"

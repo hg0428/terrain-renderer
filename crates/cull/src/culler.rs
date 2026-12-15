@@ -11,7 +11,7 @@ use render_core::graph::{
 use render_core::shaders::compose::Link;
 use render_core::{FeatureError, Mode, ShaderLibrary};
 
-use crate::gpu::{Batch, CullView, FrameEntry, VIEW_SHADOW};
+use crate::gpu::{Batch, CullView, FrameEntry};
 use crate::hiz::HiZPyramid;
 
 /// Passes a culler can declare per frame, numbered 0.. for the `owner` functions and
@@ -83,8 +83,7 @@ impl From<HiZPyramid> for CullPyramid {
 
 /// The pyramids for two-phase occlusion. `CullView::hiz` values of the frame's camera views are
 /// dense indices into `pyramids` and also select the visibility-bit rows. Every camera view must
-/// participate when this input is supplied, with a distinct pyramid texture per view; shadow
-/// views always have `hiz == -1` and never occlude.
+/// participate when this input is supplied, with a distinct pyramid texture per view.
 #[derive(Clone, Copy, Debug)]
 pub struct CullOcclusion<'a> {
     /// One pyramid per occlusion-enabled camera view.
@@ -400,17 +399,6 @@ impl Culler {
         self.occlusion_seen.clear();
         self.occlusion_seen.resize(occlusion.pyramids.len(), false);
         for (vi, view) in frame.views.iter().enumerate() {
-            let shadow = (view.flags & VIEW_SHADOW) != 0;
-            if shadow && view.hiz >= 0 {
-                return Err(format!(
-                    "cull: shadow cull view {vi} names occlusion pyramid {}",
-                    view.hiz
-                )
-                .into());
-            }
-            if shadow {
-                continue;
-            }
             if view.hiz < 0 {
                 return Err(format!("cull: camera cull view {vi} has no occlusion pyramid; every camera view must participate").into());
             }
@@ -764,9 +752,8 @@ impl Culler {
         Ok(())
     }
 
-    /// Records one realtime/deterministic occlusion phase. Participant camera views are
-    /// dispatched one at a time so each binds exactly its own pyramid. Non-participant views
-    /// (shadow views) need no occlusion result and are covered by the full phase-1 dispatch.
+    /// Records one realtime/deterministic occlusion phase. Every view participates and is
+    /// dispatched alone so it binds exactly its own pyramid.
     fn execute_phase(
         &self,
         ctx: &mut PassContext,
@@ -774,11 +761,6 @@ impl Culler {
         phase1: bool,
     ) -> Result<(), FeatureError> {
         let bits = f.bits.expect("two-phase culling has visibility bits");
-        let first_texture = self
-            .occlusion_views
-            .first()
-            .map(|(_, _, texture)| *texture)
-            .ok_or("cull: two-phase frame without occlusion views")?;
         let bindings = |texture| {
             [
                 PassBinding::Buffer(f.items),
@@ -799,17 +781,6 @@ impl Culler {
         {
             let cp = ctx.compute()?;
             cp.set_pipeline(pipeline);
-        }
-        if phase1 && self.params.view_count > self.params.occlusion_count {
-            let set = ctx.binding_set(&self.pipelines.occlusion.layout, bindings(first_texture))?;
-            let cp = ctx.compute()?;
-            cp.set_binding_set(1, &set);
-            cp.set_immediates(0, bytemuck::bytes_of(&self.params));
-            cp.dispatch(
-                self.params.item_count.div_ceil(64),
-                self.params.view_count,
-                1,
-            );
         }
         for (_, view, texture) in &self.occlusion_views {
             let set = ctx.binding_set(&self.pipelines.occlusion.layout, bindings(*texture))?;

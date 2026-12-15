@@ -1,0 +1,129 @@
+{
+  "alpine": {
+    "latitude": 47.2494,
+    "longitude": 9.3433,
+    "radius_m": 180000.0,
+    "pocket_depth_m": 0.08
+  },
+  "sky_occlusion_dem": "target/regional-elevation/saentis-mid.f32",
+  "valley_fog": {
+    "density": 0.00024,
+    "top_altitude_m": 1240.0,
+    "falloff_m": 95.0
+  },
+  "patch_budget": 1792,
+  "mesh_mib": 48,
+  "latitude": 47.247,
+  "longitude": 9.336,
+  "altitude_m": 2110.2,
+  "heading_degrees": 188.0,
+  "pitch_degrees": -18.0,
+  "vertical_fov_degrees": 45.0,
+  "sun_azimuth_degrees": 250.0,
+  "sun_elevation_degrees": -2.0,
+  "sun_lux": 127500.0,
+  "sun_color": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "exposure_ev100": 9.5,
+  "ground_clearance_m": 2.0,
+  "lights": [
+    {
+      "kind": "sphere",
+      "latitude": 47.2469696,
+      "longitude": 9.3360338,
+      "height_m": 1.0,
+      "radius_m": 0.08,
+      "candela": 3000.0,
+      "color": [
+        1.0,
+        0.62,
+        0.3
+      ],
+      "range_m": 30
+    },
+    {
+      "kind": "sphere",
+      "latitude": 47.2469554,
+      "longitude": 9.335944,
+      "height_m": 1.0,
+      "radius_m": 0.08,
+      "candela": 3000.0,
+      "color": [
+        1.0,
+        0.62,
+        0.3
+      ],
+      "range_m": 30
+    },
+    {
+      "kind": "sphere",
+      "latitude": 47.2469371,
+      "longitude": 9.3359937,
+      "height_m": 1.0,
+      "radius_m": 0.08,
+      "candela": 3000.0,
+      "color": [
+        1.0,
+        0.62,
+        0.3
+      ],
+      "range_m": 40
+    },
+    {
+      "kind": "sphere",
+      "latitude": 47.2469841,
+      "longitude": 9.3359767,
+      "height_m": 0.3,
+      "radius_m": 0.03,
+      "candela": 300.0,
+      "color": [
+        1.0,
+        0.55,
+        0.25
+      ],
+      "range_m": 12
+    },
+    {
+      "kind": "spot",
+      "latitude": 47.246965,
+      "longitude": 9.3359861,
+      "height_m": 2.5,
+      "radius_m": 0.05,
+      "candela": 15000.0,
+      "color": [
+        0.85,
+        0.92,
+        1.0
+      ],
+      "heading_degrees": 188.0,
+      "pitch_degrees": -50,
+      "inner_degrees": 12,
+      "outer_degrees": 28,
+      "range_m": 40,
+      "shadows": true
+    },
+    {
+      "kind": "rect",
+      "latitude": 47.246965,
+      "longitude": 9.3359393,
+      "height_m": 1.0,
+      "size_m": [
+        1.6,
+        0.9
+      ],
+      "cd_per_m2": 12000.0,
+      "color": [
+        0.75,
+        0.88,
+        1.0
+      ],
+      "heading_degrees": 8.0,
+      "pitch_degrees": -5,
+      "range_m": 50,
+      "shadows": true
+    }
+  ]
+}

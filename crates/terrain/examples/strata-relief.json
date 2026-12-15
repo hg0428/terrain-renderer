@@ -1,0 +1,25 @@
+{
+  "bounds": [
+    11.653,
+    46.443,
+    11.687,
+    46.467
+  ],
+  "origin": [
+    11.67,
+    46.455
+  ],
+  "anchor": [
+    11.67,
+    46.455
+  ],
+  "spacing_m": 1.0,
+  "rock_preset": "sandstone",
+  "min_angle_deg": 45.0,
+  "max_angle_deg": 87.0,
+  "bedrock_erod_scale": 0.1,
+  "bedrock_erod_power": 2.5,
+  "bedrock_creep": 0.25,
+  "max_iterations": 2500,
+  "creep_fines_loss": 0.65
+}

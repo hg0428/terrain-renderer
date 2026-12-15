@@ -31,10 +31,11 @@
 // (a known gap at strong anisotropy, pinned in tests/layered.rs).
 import shaders::surface::{SurfaceSample, EnvLayer, ENV_NONE, ENV_SNOW, PROFILE_COAT, PROFILE_ENV, PROFILE_FUZZ, PROFILE_THIN_FILM};
 import shaders::pbr::microfacet::{
-    MX_FLOAT_EPS, MX_PI_INV,
+    MX_FLOAT_EPS, MX_PI, MX_PI_INV,
     mx_init_fresnel_dielectric, mx_init_fresnel_schlick, mx_compute_fresnel,
-    mx_ggx_ndf, mx_ggx_smith_g2, mx_average_alpha, mx_ggx_dir_albedo, mx_ior_to_f0,
+    mx_ggx_ndf, mx_ggx_smith_g2, mx_average_alpha, mx_ggx_dir_albedo, mx_ior_to_f0, mx_ggx_dir_albedo_dielectric,
     mx_ggx_energy_compensation, mx_oren_nayar_compensated_diffuse, mx_ggx_dir_albedo_fd, mx_orthonormal_basis,
+    mx_ggx_vndf_sample, mx_ggx_reflection_pdf,
     mx_oren_nayar_compensated_diffuse_dir_albedo,
     mx_zeltner_sheen_brdf, mx_zeltner_sheen_dir_albedo, mx_fresnel_schlick_exp,
 };
@@ -59,8 +60,10 @@ struct LayeredResponse {
 // and the finite slab has reflectance R and transmittance T with R + T = 1 − absorption. The
 // directional shape of the volume return is Lambertian plus a bounded first-order forward
 // redistribution whose cosine-weighted hemispherical mean is exactly zero. Lateral BSSRDF
-// transport and discrete macroscopic crystal rendering remain outside this compact contract;
-// filtered facet variance belongs in the interface roughness/normal rather than in `color`.
+// transport remains outside this compact contract. `interface_facets` carries up to four
+// crystal faces (xyz = normal times footprint fraction, w = roughness). Those fractions are
+// removed from the smooth lobe and sum to at most one. Filtered facet variance still belongs
+// in the interface roughness rather than in `color`.
 //
 // The interface is a rough dielectric GGX lobe (`roughness`, `ior`), like OpenPBR's snow example
 // (specular IOR 1.31 over a subsurface volume). Within the renderer's albedo-scaling layer model,
@@ -153,19 +156,108 @@ struct SnowDirect {
     throughput: vec3f,
 }
 
+// Direct crystal faces, already scaled by the footprint fraction removed from the smooth lobe.
+struct FacetDirect {
+    spec: vec3f,
+    thr: vec3f,
+    used: f32,
+}
+
+fn layered_facet_direct(e: EnvLayer, x: vec3f, l: vec3f, v: vec3f) -> FacetDirect {
+    var spec = vec3f(0.0);
+    var thr = vec3f(0.0);
+    var used = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let slot = e.interface_facets[i];
+        let area = length(slot.xyz);
+        if !(area > 1e-4) || used >= 1.0 { continue; }
+        let a = min(area, 1.0 - used);
+        used += a;
+        let face_n = layered_forward(slot.xyz / area, v);
+        if dot(face_n, l) > 0.0 {
+            let face = layered_dielectric(face_n, x, l, v, 1.0, vec3f(1.0), e.ior, openpbr_alpha(slot.w, 0.0), 0.0, 1.0);
+            spec += face.response * a;
+            thr += face.throughput * a;
+        }
+    }
+    return FacetDirect(spec, thr, used);
+}
+
+// xyz is the area-weighted dominant direction, w the area-weighted roughness.
+// Zero faces return the smooth lobe unchanged.
+fn layered_facet_shape(e: EnvLayer, v: vec3f, roughness_in: f32, dir_in: vec3f) -> vec4f {
+    var used = 0.0;
+    var extra_dir = vec3f(0.0);
+    var extra_rough = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let slot = e.interface_facets[i];
+        let area = length(slot.xyz);
+        if !(area > 1e-4) || used >= 1.0 { continue; }
+        let a = min(area, 1.0 - used);
+        used += a;
+        let face_n = layered_forward(slot.xyz / area, v);
+        let face_alpha2 = openpbr_alpha(slot.w, 0.0);
+        let face_alpha = mx_average_alpha(clamp(face_alpha2, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
+        extra_dir += layered_dominant_direction(face_n, v, face_alpha) * a;
+        extra_rough += slot.w * a;
+    }
+    if used <= 0.0 {
+        return vec4f(dir_in, roughness_in);
+    }
+    let keep = 1.0 - used;
+    let mixed = dir_in * keep + extra_dir;
+    let len = length(mixed);
+    let dir = select(dir_in, mixed / max(len, 1e-20), len > 1e-6);
+    return vec4f(dir, roughness_in * keep + extra_rough);
+}
+
 fn layered_snow_direct(n: vec3f, x: vec3f, l: vec3f, v: vec3f, e: EnvLayer) -> SnowDirect {
     let ns = layered_snow_normal(n, v, e);
-    if dot(ns, l) <= 0.0 {
-        return SnowDirect(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+    let facets = layered_facet_direct(e, x, l, v);
+    let macro_lit = dot(ns, l) > 0.0;
+    if !macro_lit {
+        return SnowDirect(vec3f(0.0), facets.spec, vec3f(0.0));
     }
     let rt = layered_snow_rt(e.color, e.thickness, e.scattering);
     let boundary = layered_dielectric(ns, x, l, v, 1.0, vec3f(1.0), e.ior, openpbr_alpha(e.roughness, 0.0), 0.0, 1.0);
     let nv = layered_snow_volume_normal(ns, v, e);
     let body = layered_oren_nayar(nv, l, v, 1.0, rt.reflectance, 0.0);
+    let diffuse = layered_grain_diffuse(e, l, v, body.response, rt.reflectance);
     // Energy-neutral first-order forward redistribution (see the Rust mirror).
     let tangent_dot = clamp(dot(l, v) - dot(nv, l) * dot(nv, v), -1.0, 1.0);
     let forward_shape = 1.0 - (e.forward + e.grain_forward) * tangent_dot;
-    return SnowDirect(body.response * boundary.throughput * forward_shape, boundary.response, rt.transmittance * boundary.throughput);
+    var spec = boundary.response;
+    var thr = boundary.throughput;
+    if facets.used > 0.0 {
+        let keep = 1.0 - facets.used;
+        spec = spec * keep + facets.spec;
+        thr = thr * keep + facets.thr;
+    }
+    return SnowDirect(diffuse * thr * forward_shape, spec, rt.transmittance * thr);
+}
+
+// Footprint fraction of the aggregate diffuse response evaluated on each grain normal.
+// Zero coverage returns `base` unchanged. A wide sky uses one aggregate direction; its
+// weight is the horizon-clipped average of these lobes (`layered_snow_body_horizon`).
+fn layered_grain_diffuse(e: EnvLayer, l: vec3f, v: vec3f, base: vec3f, reflectance: vec3f) -> vec3f {
+    var used = 0.0;
+    var extra = vec3f(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let coverage = e.grain_coverage[i];
+        let area = length(e.interface_facets[i].xyz);
+        if !(coverage > 1e-4) || !(area > 1e-6) || used >= 1.0 { continue; }
+        let c = min(coverage, 1.0 - used);
+        used += c;
+        let face_n = layered_forward(e.interface_facets[i].xyz / area, v);
+        if dot(face_n, l) > 0.0 {
+            let face = layered_oren_nayar(face_n, l, v, 1.0, reflectance, 0.0);
+            extra += face.response * c;
+        }
+    }
+    if used > 0.0 {
+        return base * (1.0 - used) + extra;
+    }
+    return base;
 }
 
 fn layered_valid_unit(x: f32) -> bool {
@@ -192,7 +284,33 @@ fn layered_valid_snow_contract(e: EnvLayer) -> bool {
         && e.scattering > 0.0
         && e.scattering <= 3.4028235e38
         && layered_valid_unit(e.forward)
-        && abs(e.forward + e.grain_forward) <= 1.0;
+        && abs(e.forward + e.grain_forward) <= 1.0
+        && layered_crystal_facets_valid(e)
+        && layered_grain_coverage_valid(e);
+}
+
+fn layered_grain_coverage_valid(e: EnvLayer) -> bool {
+    var sum = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let value = e.grain_coverage[i];
+        if !layered_valid_unit(value) {
+            return false;
+        }
+        sum += value;
+    }
+    return sum <= 1.0 + 1e-3;
+}
+
+fn layered_crystal_facets_valid(e: EnvLayer) -> bool {
+    var sum = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let area = length(e.interface_facets[i].xyz);
+        if area > 1.0 || !layered_valid_unit(e.interface_facets[i].w) {
+            return false;
+        }
+        sum += area;
+    }
+    return sum <= 1.0 + 1e-3;
 }
 
 // Applies one environment layer over `under`, with exact horizontal coverage interpolation.
@@ -262,7 +380,7 @@ fn layered_dielectric(n: vec3f, x_in: vec3f, l: vec3f, v: vec3f, weight: f32, ti
     let d = mx_ggx_ndf(ht, alpha);
     let g = layered_smith_g2(vec3f(dot(l, x), dot(l, y), 0.0), vec3f(dot(v, x), dot(v, y), 0.0), n_dot_l, n_dot_v, alpha);
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, fd);
-    let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, vec3f(f0), vec3f(1.0)) * comp;
+    let dir_albedo = select(vec3f(mx_ggx_dir_albedo_dielectric(n_dot_v, avg_alpha, ior)), mx_ggx_dir_albedo(n_dot_v, avg_alpha, vec3f(f0), vec3f(1.0)), tf_thickness > 0.0) * comp;
     return LayerBsdf(d * f * g * comp * max(tint, vec3f(0.0)) * weight / (4.0 * n_dot_v), 1.0 - dir_albedo * weight);
 }
 
@@ -517,7 +635,7 @@ fn layered_dielectric_indirect(n: vec3f, v: vec3f, weight: f32, tint: vec3f, ior
     let f0 = mx_ior_to_f0(ior);
     let avg_alpha = mx_average_alpha(clamp(roughness, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, fd);
-    let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, vec3f(f0), vec3f(1.0)) * comp;
+    let dir_albedo = select(vec3f(mx_ggx_dir_albedo_dielectric(n_dot_v, avg_alpha, ior)), mx_ggx_dir_albedo(n_dot_v, avg_alpha, vec3f(f0), vec3f(1.0)), tf_thickness > 0.0) * comp;
     let fg = mx_ggx_dir_albedo_fd(n_dot_v, avg_alpha, fd);
     return LayerBsdf(fg * comp * max(tint, vec3f(0.0)) * weight, 1.0 - dir_albedo * weight);
 }
@@ -562,31 +680,96 @@ struct SnowIndirect {
     throughput: vec3f,
 }
 
+// Cosine-weighted fraction of a Lambert lobe about `lobe_n` that sits in the interface
+// hemisphere. Aligned normals return 1. A stronger tilt leaves more of the lobe under the
+// interface, where `layered_snow_direct` contributes nothing.
+fn layered_horizon_fraction(surface_n: vec3f, lobe_n: vec3f) -> f32 {
+    return 0.5 * (1.0 + clamp(dot(surface_n, lobe_n), -1.0, 1.0));
+}
+
+// Wide-sky average of `layered_grain_diffuse`, as a fraction of the unclipped aggregate
+// albedo. No grains and a volume normal aligned with the interface return 1, so the
+// indirect weight is unchanged. The same coverage clamp as the direct grain loop.
+fn layered_snow_body_horizon(e: EnvLayer, v: vec3f, ns: vec3f, nv: vec3f) -> f32 {
+    var used = 0.0;
+    var extra = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let coverage = e.grain_coverage[i];
+        let area = length(e.interface_facets[i].xyz);
+        if !(coverage > 1e-4) || !(area > 1e-6) || used >= 1.0 { continue; }
+        let c = min(coverage, 1.0 - used);
+        used += c;
+        let face_n = layered_forward(e.interface_facets[i].xyz / area, v);
+        extra += c * layered_horizon_fraction(ns, face_n);
+    }
+    let aggregate = layered_horizon_fraction(ns, nv);
+    if used > 0.0 {
+        return aggregate * (1.0 - used) + extra;
+    }
+    return aggregate;
+}
+
 fn layered_snow_indirect(n: vec3f, v: vec3f, e: EnvLayer) -> SnowIndirect {
     let ns = layered_snow_normal(n, v, e);
     let rt = layered_snow_rt(e.color, e.thickness, e.scattering);
     let alpha = openpbr_alpha(e.roughness, 0.0);
     let boundary = layered_dielectric_indirect(ns, v, 1.0, vec3f(1.0), e.ior, alpha, 0.0, 1.0);
-    let body = layered_oren_nayar_indirect(layered_snow_volume_normal(ns, v, e), v, 1.0, rt.reflectance, 0.0);
-    return SnowIndirect(body.response * boundary.throughput, boundary.response, rt.transmittance * boundary.throughput);
+    let nv = layered_snow_volume_normal(ns, v, e);
+    let body = layered_oren_nayar_indirect(nv, v, 1.0, rt.reflectance, 0.0);
+    let horizon = layered_snow_body_horizon(e, v, ns, nv);
+    var spec = boundary.response;
+    var thr = boundary.throughput;
+    var used = 0.0;
+    var face_spec = vec3f(0.0);
+    var face_thr = vec3f(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let slot = e.interface_facets[i];
+        let area = length(slot.xyz);
+        if !(area > 1e-4) || used >= 1.0 { continue; }
+        let a = min(area, 1.0 - used);
+        used += a;
+        let face = layered_dielectric_indirect(layered_forward(slot.xyz / area, v), v, 1.0, vec3f(1.0), e.ior, openpbr_alpha(slot.w, 0.0), 0.0, 1.0);
+        face_spec += face.response * a;
+        face_thr += face.throughput * a;
+    }
+    if used > 0.0 {
+        let keep = 1.0 - used;
+        spec = spec * keep + face_spec;
+        thr = thr * keep + face_thr;
+    }
+    return SnowIndirect(body.response * horizon * thr, spec, rt.transmittance * thr);
 }
 
 // The directional-albedo throughput of a rough dielectric interface at weight one.
 fn layered_dielectric_interface_throughput(n: vec3f, v: vec3f, ior: f32, roughness: vec2f) -> vec3f {
     let n_dot_v = clamp(dot(n, v), MX_FLOAT_EPS, 1.0);
     let fd = mx_init_fresnel_dielectric(ior, 0.0, 1.0);
-    let f0 = mx_ior_to_f0(ior);
     let alpha = clamp(roughness, vec2f(MX_FLOAT_EPS), vec2f(1.0));
     let avg_alpha = mx_average_alpha(alpha);
     let comp = mx_ggx_energy_compensation(n_dot_v, avg_alpha, fd);
-    let dir_albedo = mx_ggx_dir_albedo(n_dot_v, avg_alpha, vec3f(f0), vec3f(1.0)) * comp;
+    let dir_albedo = vec3f(mx_ggx_dir_albedo_dielectric(n_dot_v, avg_alpha, ior)) * comp;
     return vec3f(1.0) - dir_albedo;
 }
 
 fn layered_snow_throughput(n: vec3f, v: vec3f, e: EnvLayer) -> vec3f {
     let ns = layered_snow_normal(n, v, e);
     let rt = layered_snow_rt(e.color, e.thickness, e.scattering);
-    return rt.transmittance * layered_dielectric_interface_throughput(ns, v, e.ior, openpbr_alpha(e.roughness, 0.0));
+    let smooth_thr = layered_dielectric_interface_throughput(ns, v, e.ior, openpbr_alpha(e.roughness, 0.0));
+    var iface = smooth_thr;
+    var used = 0.0;
+    var face_thr = vec3f(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let slot = e.interface_facets[i];
+        let area = length(slot.xyz);
+        if !(area > 1e-4) || used >= 1.0 { continue; }
+        let a = min(area, 1.0 - used);
+        used += a;
+        face_thr += layered_dielectric_interface_throughput(layered_forward(slot.xyz / area, v), v, e.ior, openpbr_alpha(slot.w, 0.0)) * a;
+    }
+    if used > 0.0 {
+        iface = smooth_thr * (1.0 - used) + face_thr;
+    }
+    return rt.transmittance * iface;
 }
 
 // The factor by which emission under the environment layers escapes toward `v`. This uses the
@@ -736,6 +919,9 @@ fn layered_indirect(s: SurfaceSample, v: vec3f) -> IndirectQuery {
         let alpha = mx_average_alpha(clamp(alpha2, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
         env0_roughness = s.env0.roughness;
         env0_dir = layered_dominant_direction(ns, v, alpha);
+        let shaped0 = layered_facet_shape(s.env0, v, env0_roughness, env0_dir);
+        env0_roughness = shaped0.w;
+        env0_dir = shaped0.xyz;
     }
     var env1_roughness = 0.0;
     var env1_dir = n;
@@ -745,6 +931,9 @@ fn layered_indirect(s: SurfaceSample, v: vec3f) -> IndirectQuery {
         let alpha = mx_average_alpha(clamp(alpha2, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
         env1_roughness = s.env1.roughness;
         env1_dir = layered_dominant_direction(ns, v, alpha);
+        let shaped1 = layered_facet_shape(s.env1, v, env1_roughness, env1_dir);
+        env1_roughness = shaped1.w;
+        env1_dir = shaped1.xyz;
     }
 
     let main_avg_alpha = mx_average_alpha(clamp(main_alpha, vec2f(MX_FLOAT_EPS), vec2f(1.0)));
@@ -770,4 +959,447 @@ fn layered_emission(s: SurfaceSample, v: vec3f) -> vec3f {
         emitted = mix(s.emission, coated, s.coat.weight);
     }
     return emitted * layered_environment_transmission(s, v);
+}
+
+// ---- Mixture sampling -----------------------------------------------------------------------
+//
+// One bounce, one lobe, mixture pdf. The weight is the full layered response over that pdf.
+
+struct LayeredScatter {
+    dir: vec3f,
+    weight: vec3f,
+    pdf: f32,
+    specular: f32,
+    transmitted: f32,
+}
+
+// kind: 0 absent, 1 cosine hemisphere, 2 visible GGX.
+struct LayeredFrame {
+    normal: vec3f,
+    alpha: vec2f,
+    kind: u32,
+}
+
+// NaN and inf carry an all-ones exponent. `x != x` is not a safe test under fast-math.
+fn layered_finite(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn layered_finite3(c: vec3f) -> bool {
+    return layered_finite(c.x) && layered_finite(c.y) && layered_finite(c.z);
+}
+
+fn layered_luminance(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+// Positive luminances of diffuse, fuzz, specular, coat, env0, env1. Non-positive lobes are 0
+// and are left out of the mixture.
+fn layered_lobe_luminances(q: IndirectQuery) -> array<f32, 6> {
+    let weights = array<vec3f, 6>(
+        q.diffuse.weight, q.fuzz.weight, q.specular.weight, q.coat.weight, q.env0.weight, q.env1.weight,
+    );
+    var lums: array<f32, 6>;
+    for (var i = 0u; i < 6u; i++) {
+        let y = layered_luminance(weights[i]);
+        lums[i] = select(0.0, y, y > 0.0);
+    }
+    return lums;
+}
+
+fn layered_luminance_sum(lums: array<f32, 6>) -> f32 {
+    var sum = 0.0;
+    for (var i = 0u; i < 6u; i++) {
+        sum += lums[i];
+    }
+    return sum;
+}
+
+// The NDF in this stack clamps GGX alphas to [1e-8, 1]. Sampling uses that same alpha.
+fn layered_ggx_alpha(roughness: f32, anisotropy: f32) -> vec2f {
+    return clamp(openpbr_alpha(roughness, anisotropy), vec2f(MX_FLOAT_EPS), vec2f(1.0));
+}
+
+fn layered_env_frame(n: vec3f, v: vec3f, e: EnvLayer, roughness: f32) -> LayeredFrame {
+    if !layered_valid_snow_contract(e) {
+        return LayeredFrame(n, vec2f(1.0), 0u);
+    }
+    return LayeredFrame(layered_snow_normal(n, v, e), layered_ggx_alpha(roughness, 0.0), 2u);
+}
+
+fn layered_frame(s: SurfaceSample, v: vec3f, q: IndirectQuery, lobe: u32) -> LayeredFrame {
+    if lobe == 0u {
+        return LayeredFrame(q.diffuse.dir, vec2f(1.0), 1u);
+    }
+    if lobe == 1u {
+        return LayeredFrame(q.fuzz.dir, vec2f(1.0), 1u);
+    }
+    let n = layered_forward(s.geom.normal, v);
+    if lobe == 2u {
+        return LayeredFrame(n, layered_ggx_alpha(q.specular.roughness, s.base.specular_anisotropy), 2u);
+    }
+    if lobe == 3u {
+        if (s.profile & PROFILE_COAT) == 0u {
+            return LayeredFrame(n, vec2f(1.0), 0u);
+        }
+        return LayeredFrame(layered_forward(s.geom.coat_normal, v), layered_ggx_alpha(q.coat.roughness, s.coat.anisotropy), 2u);
+    }
+    // The snow interface. Crystal faces are a separate mixture inside the lobe sample.
+    if lobe == 4u {
+        return layered_env_frame(n, v, s.env0, s.env0.roughness);
+    }
+    if lobe == 5u {
+        return layered_env_frame(n, v, s.env1, s.env1.roughness);
+    }
+    return LayeredFrame(n, vec2f(1.0), 0u);
+}
+
+fn layered_cosine_direction(n: vec3f, u: vec2f) -> vec3f {
+    let basis = mx_orthonormal_basis(n);
+    let phi = 2.0 * MX_PI * u.y;
+    let r = sqrt(max(u.x, 0.0));
+    let z = sqrt(max(1.0 - u.x, 0.0));
+    let dir = basis * vec3f(r * cos(phi), r * sin(phi), z);
+    return dir * inverseSqrt(max(dot(dir, dir), MX_FLOAT_EPS));
+}
+
+// xyz is the world direction. w is 1 when it lies above the lobe normal.
+fn layered_ggx_direction(v: vec3f, n: vec3f, tangent: vec3f, alpha: vec2f, u: vec2f) -> vec4f {
+    let x = layered_tangent_x(n, tangent);
+    let y = cross(n, x);
+    let vt = vec3f(dot(v, x), dot(v, y), dot(v, n));
+    let ht = mx_ggx_vndf_sample(vt, alpha, u);
+    let lt = 2.0 * dot(vt, ht) * ht - vt;
+    let world = lt.x * x + lt.y * y + lt.z * n;
+    let len2 = dot(world, world);
+    if !(len2 > MX_FLOAT_EPS) {
+        return vec4f(n, 0.0);
+    }
+    let dir = world * inverseSqrt(len2);
+    if lt.z <= 0.0 || dot(n, dir) <= 0.0 {
+        return vec4f(dir, 0.0);
+    }
+    return vec4f(dir, 1.0);
+}
+
+fn layered_ggx_pdf(v: vec3f, l: vec3f, n: vec3f, tangent: vec3f, alpha: vec2f) -> f32 {
+    if dot(n, l) <= 0.0 {
+        return 0.0;
+    }
+    let x = layered_tangent_x(n, tangent);
+    let y = cross(n, x);
+    let vt = vec3f(dot(v, x), dot(v, y), dot(v, n));
+    let lt = vec3f(dot(l, x), dot(l, y), dot(l, n));
+    return mx_ggx_reflection_pdf(vt, lt, alpha);
+}
+
+fn layered_env_of(s: SurfaceSample, lobe: u32) -> EnvLayer {
+    if lobe == 5u {
+        return s.env1;
+    }
+    return s.env0;
+}
+
+fn layered_cosine_pdf(n: vec3f, l: vec3f) -> f32 {
+    return max(dot(n, l), 0.0) * MX_PI_INV;
+}
+
+// xyz is the direction. w is 1 when it lies above the normal it was drawn from.
+fn layered_cosine_draw(n: vec3f, u: vec2f) -> vec4f {
+    let dir = layered_cosine_direction(n, u);
+    return vec4f(dir, select(0.0, 1.0, dot(n, dir) > 0.0));
+}
+
+// One diffuse-mixture term. xyz is the normal the cosine is about, w its weight.
+// Slot 0 is the shading normal. Slots 1.. are grains from env0 then env1, then each
+// layer's volume normal when that normal is not the shading normal.
+//
+// A grain's pixel weight is horizontal coverage times its footprint fraction, with the same
+// per-layer clamp `layered_grain_diffuse` uses. The uncovered fraction of that layer is a
+// cosine about the volume normal the aggregate body uses. An aligned volume stays in slot 0,
+// so a surface without grains or a tilted volume keeps the single shading-normal cosine.
+// Both snow slots contribute. Weights sum to 1.
+// Directions below the shading normal stay in the mixture: a tilted cosine hemisphere
+// reaches there, and the caller (the path tracer) rejects against the geometric normal.
+fn layered_diffuse_slots(s: SurfaceSample, v: vec3f, base_n: vec3f) -> array<vec4f, 11> {
+    var raw: array<f32, 10>;
+    var normals: array<vec3f, 10>;
+    var count = 0u;
+    var raw_sum = 0.0;
+    layered_push_layer_grains(s.env0, v, base_n, &raw, &normals, &count, &raw_sum);
+    layered_push_layer_grains(s.env1, v, base_n, &raw, &normals, &count, &raw_sum);
+    var slots: array<vec4f, 11>;
+    let overflow = raw_sum > 1.0;
+    let scale = select(1.0, 1.0 / raw_sum, overflow);
+    slots[0] = vec4f(base_n, select(1.0 - raw_sum, 0.0, overflow));
+    for (var i = 0u; i < 10u; i++) {
+        if i < count {
+            slots[i + 1u] = vec4f(normals[i], raw[i] * scale);
+        }
+    }
+    return slots;
+}
+
+fn layered_push_layer_grains(
+    e: EnvLayer,
+    v: vec3f,
+    base_n: vec3f,
+    raw: ptr<function, array<f32, 10>>,
+    normals: ptr<function, array<vec3f, 10>>,
+    count: ptr<function, u32>,
+    raw_sum: ptr<function, f32>,
+) {
+    // An inactive or invalid layer does not shade, so it must not take mixture weight.
+    if e.kind != ENV_SNOW || !(e.coverage > 0.0) || !layered_valid_snow_contract(e) {
+        return;
+    }
+    var used = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let area = length(e.interface_facets[i].xyz);
+        let coverage = e.grain_coverage[i];
+        if !(coverage > 1e-4) || !(area > 1e-6) || used >= 1.0 {
+            continue;
+        }
+        let c = min(coverage, 1.0 - used);
+        used += c;
+        let w = e.coverage * c;
+        if !(w > 0.0) || *count >= 10u {
+            continue;
+        }
+        (*normals)[*count] = layered_forward(e.interface_facets[i].xyz / area, v);
+        (*raw)[*count] = w;
+        *raw_sum += w;
+        *count += 1u;
+    }
+    // The aggregate body is the volume normal, not the shading normal. Leaving it in
+    // slot 0 would give that lobe probability zero below the shading normal while
+    // `layered_snow_direct` still reflects it. An aligned volume is already slot 0.
+    let rest = e.coverage * (1.0 - used);
+    if !(rest > 1e-4) || *count >= 10u {
+        return;
+    }
+    let nv = layered_snow_volume_normal(layered_snow_normal(base_n, v, e), v, e);
+    if dot(nv, base_n) >= 1.0 - 1e-5 {
+        return;
+    }
+    (*normals)[*count] = nv;
+    (*raw)[*count] = rest;
+    *raw_sum += rest;
+    *count += 1u;
+}
+
+// Direct diffuse is the shading-normal cosine, each active grain, and a tilted volume
+// lobe. Zero grain weight and an aligned volume are the shading-normal cosine alone.
+fn layered_snow_diffuse_pdf(s: SurfaceSample, v: vec3f, l: vec3f, base_n: vec3f) -> f32 {
+    let slots = layered_diffuse_slots(s, v, base_n);
+    var pdf = 0.0;
+    for (var i = 0u; i < 11u; i++) {
+        let w = slots[i].w;
+        if w > 0.0 {
+            pdf += w * layered_cosine_pdf(slots[i].xyz, l);
+        }
+    }
+    return pdf;
+}
+
+fn layered_snow_diffuse_direction(s: SurfaceSample, v: vec3f, base_n: vec3f, u: vec2f) -> vec4f {
+    let slots = layered_diffuse_slots(s, v, base_n);
+    var cursor = u.x;
+    for (var i = 0u; i < 11u; i++) {
+        let w = slots[i].w;
+        if !(w > 0.0) {
+            continue;
+        }
+        if cursor < w {
+            return layered_cosine_draw(slots[i].xyz, vec2f(cursor / max(w, 1e-6), u.y));
+        }
+        cursor -= w;
+    }
+    return layered_cosine_draw(base_n, u);
+}
+
+fn layered_facet_weight(e: EnvLayer) -> f32 {
+    var used = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let area = length(e.interface_facets[i].xyz);
+        if area > 1e-4 && used < 1.0 {
+            used += min(area, 1.0 - used);
+        }
+    }
+    return used;
+}
+
+// The ice reflection is the smooth lobe plus each stored face, weighted by area. The pdf is
+// that mixture, which is what `layered_reflection` evaluates. No faces leaves the one lobe.
+fn layered_snow_specular_pdf(s: SurfaceSample, v: vec3f, l: vec3f, e: EnvLayer, smooth_n: vec3f, smooth_alpha: vec2f) -> f32 {
+    let used = layered_facet_weight(e);
+    if !(used > 0.0) {
+        return layered_ggx_pdf(v, l, smooth_n, s.geom.tangent, smooth_alpha);
+    }
+    var pdf = (1.0 - used) * layered_ggx_pdf(v, l, smooth_n, s.geom.tangent, smooth_alpha);
+    var acc = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let area = length(e.interface_facets[i].xyz);
+        if !(area > 1e-4) || acc >= 1.0 {
+            continue;
+        }
+        let a = min(area, 1.0 - acc);
+        acc += a;
+        let face_n = layered_forward(e.interface_facets[i].xyz / area, v);
+        let alpha = layered_ggx_alpha(e.interface_facets[i].w, 0.0);
+        pdf += a * layered_ggx_pdf(v, l, face_n, s.geom.tangent, alpha);
+    }
+    return pdf;
+}
+
+fn layered_snow_specular_direction(s: SurfaceSample, v: vec3f, e: EnvLayer, smooth_n: vec3f, smooth_alpha: vec2f, u: vec2f) -> vec4f {
+    let used = layered_facet_weight(e);
+    if !(used > 0.0) {
+        return layered_ggx_direction(v, smooth_n, s.geom.tangent, smooth_alpha, u);
+    }
+    var cursor = u.x;
+    let keep = 1.0 - used;
+    if cursor < keep {
+        return layered_ggx_direction(v, smooth_n, s.geom.tangent, smooth_alpha, vec2f(cursor / max(keep, 1e-6), u.y));
+    }
+    cursor -= keep;
+    var acc = 0.0;
+    for (var i = 0u; i < 4u; i++) {
+        let area = length(e.interface_facets[i].xyz);
+        if !(area > 1e-4) || acc >= 1.0 {
+            continue;
+        }
+        let a = min(area, 1.0 - acc);
+        acc += a;
+        if cursor < a {
+            let face_n = layered_forward(e.interface_facets[i].xyz / area, v);
+            let alpha = layered_ggx_alpha(e.interface_facets[i].w, 0.0);
+            return layered_ggx_direction(v, face_n, s.geom.tangent, alpha, vec2f(cursor / max(a, 1e-6), u.y));
+        }
+        cursor -= a;
+    }
+    return layered_ggx_direction(v, smooth_n, s.geom.tangent, smooth_alpha, u);
+}
+
+fn layered_lobe_pdf(s: SurfaceSample, v: vec3f, l: vec3f, q: IndirectQuery, lobe: u32) -> f32 {
+    let frame = layered_frame(s, v, q, lobe);
+    if frame.kind == 1u {
+        if lobe == 0u {
+            return layered_snow_diffuse_pdf(s, v, l, frame.normal);
+        }
+        return layered_cosine_pdf(frame.normal, l);
+    }
+    if frame.kind == 2u {
+        if lobe == 4u || lobe == 5u {
+            let e = layered_env_of(s, lobe);
+            if e.kind == ENV_SNOW {
+                return layered_snow_specular_pdf(s, v, l, e, frame.normal, frame.alpha);
+            }
+        }
+        return layered_ggx_pdf(v, l, frame.normal, s.geom.tangent, frame.alpha);
+    }
+    return 0.0;
+}
+
+fn layered_mixture_pdf(s: SurfaceSample, q: IndirectQuery, v: vec3f, l: vec3f) -> f32 {
+    let lums = layered_lobe_luminances(q);
+    let sum = layered_luminance_sum(lums);
+    if !(sum > 0.0) {
+        return 0.0;
+    }
+    var pdf = 0.0;
+    for (var i = 0u; i < 6u; i++) {
+        if lums[i] <= 0.0 {
+            continue;
+        }
+        pdf += lums[i] / sum * layered_lobe_pdf(s, v, l, q, i);
+    }
+    return pdf;
+}
+
+fn layered_scatter_zero(dir: vec3f, specular: f32) -> LayeredScatter {
+    // Bug caught: rejection used to forward a non-finite direction (a NaN normal
+    // already fails `layered_finite3`). The returned sample has to stay finite so
+    // a caller that only checks the pdf still cannot launch a NaN ray.
+    let safe = select(vec3f(0.0, 0.0, 1.0), dir, layered_finite3(dir));
+    let spec = select(0.0, specular, layered_finite(specular));
+    return LayeredScatter(safe, vec3f(0.0), 0.0, spec, 0.0);
+}
+
+fn layered_sample(s: SurfaceSample, v: vec3f, u: vec3f) -> LayeredScatter {
+    let q = layered_indirect(s, v);
+    let lums = layered_lobe_luminances(q);
+    let sum = layered_luminance_sum(lums);
+    let n = layered_forward(s.geom.normal, v);
+    if !(sum > 0.0) {
+        return layered_scatter_zero(n, 0.0);
+    }
+    // Diffuse, fuzz, specular, coat, env0, env1. u.z walks that cdf.
+    let cursor = u.z * sum;
+    var acc = 0.0;
+    var chosen = 0u;
+    for (var i = 0u; i < 6u; i++) {
+        if lums[i] <= 0.0 {
+            continue;
+        }
+        chosen = i;
+        acc += lums[i];
+        if cursor < acc {
+            break;
+        }
+    }
+    let specular = select(0.0, 1.0, chosen >= 2u);
+    let frame = layered_frame(s, v, q, chosen);
+    if frame.kind == 0u {
+        return layered_scatter_zero(n, specular);
+    }
+    var dir = n;
+    var above = false;
+    if frame.kind == 1u {
+        // `hit.w` is the hemisphere of the normal that was sampled. A grain cosine stays
+        // valid below the base shading normal; the mixture pdf includes that support.
+        // The path tracer rejects separately, against the geometric normal.
+        var hit: vec4f;
+        if chosen == 0u {
+            hit = layered_snow_diffuse_direction(s, v, frame.normal, u.xy);
+        } else {
+            hit = layered_cosine_draw(frame.normal, u.xy);
+        }
+        dir = hit.xyz;
+        above = hit.w > 0.0;
+    } else if chosen == 4u || chosen == 5u {
+        let e = layered_env_of(s, chosen);
+        var hit: vec4f;
+        if e.kind == ENV_SNOW {
+            hit = layered_snow_specular_direction(s, v, e, frame.normal, frame.alpha, u.xy);
+        } else {
+            hit = layered_ggx_direction(v, frame.normal, s.geom.tangent, frame.alpha, u.xy);
+        }
+        dir = hit.xyz;
+        above = hit.w > 0.0;
+    } else {
+        let hit = layered_ggx_direction(v, frame.normal, s.geom.tangent, frame.alpha, u.xy);
+        dir = hit.xyz;
+        above = hit.w > 0.0;
+    }
+    if !layered_finite3(dir) {
+        return layered_scatter_zero(frame.normal, specular);
+    }
+    if !above {
+        return layered_scatter_zero(dir, specular);
+    }
+    let pdf = layered_mixture_pdf(s, q, v, dir);
+    var weight = vec3f(0.0);
+    if pdf > 1e-8 && layered_finite(pdf) {
+        let response = layered_reflection(s, dir, v);
+        weight = (response.diffuse + response.specular) / pdf;
+    }
+    if !(pdf > 1e-8) || !layered_finite(pdf) || !layered_finite3(weight) {
+        return layered_scatter_zero(dir, specular);
+    }
+    return LayeredScatter(dir, weight, pdf, specular, 0.0);
+}
+
+fn layered_pdf(s: SurfaceSample, v: vec3f, l: vec3f) -> f32 {
+    return layered_mixture_pdf(s, layered_indirect(s, v), v, l);
 }

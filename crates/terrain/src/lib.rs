@@ -9,25 +9,28 @@
 
 mod asset;
 mod borders;
+mod placement;
 pub mod cook;
 mod feature;
+pub mod refine;
 mod gpu;
-mod horizon;
 #[cfg(feature = "heightmap")]
 pub mod heightmap;
 #[cfg(feature = "heightmap")]
 pub mod regional;
 mod stitch;
+pub mod strata;
 mod sky_occlusion;
 mod stream;
 mod surface;
 mod trace;
+mod trace_world;
 
 pub use surface::{SnowState, TerrainSurface};
 
 pub use asset::{ElevationAsset, Layout, Patch, TileInfo};
+pub use placement::PlacementStats;
 pub use feature::{PlanetTerrain, TerrainReport, TerrainSettings};
-pub use horizon::HorizonSettings;
 pub use sky_occlusion::SkyOcclusionMap;
 pub use stitch::{BalancedCut, EdgeMask, StitchedTile, patch_indices};
 pub use stream::{PageFailure, StreamBudget, StreamReport, StreamingElevation};

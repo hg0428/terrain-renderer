@@ -47,10 +47,10 @@ const INSTANCE_PREVIOUS_EQUALS_CURRENT: u32 = 2u;
 @group(3) @binding(4) var<storage, read> frames: array<FrameEntry>;
 
 struct Draw {
-    clip_from_render: mat4x4f, // shadow passes: the cascade's; forward passes: unused
     view: u32,                 // the camera view: the frame-table row
     base: u32,                 // added to instance_index (0 when draws carry first_instance)
     frame_count: u32,          // frame-table row length
+    _pad: u32,
 }
 var<immediate> draw: Draw;
 
@@ -75,13 +75,6 @@ fn place_parts(entry: FrameEntry, inst: Instance, vert: Vertex) -> Placed {
     out.tangent = vec4f(frame_dir_to_render(f, apply(inst.linear, vert.tangent.xyz)), vert.tangent.w);
     out.ids = vec2u(inst.material, inst.id);
     return out;
-}
-
-// Vertex `vi` of the instance at visible slot `ii`, in render space.
-fn place(vi: u32, ii: u32) -> Placed {
-    let inst = instances[visible[draw.base + ii]];
-    let entry = frames[draw.view * draw.frame_count + inst.frame];
-    return place_parts(entry, inst, vertices[vi]);
 }
 
 // The same vertex as rendered last frame, in last frame's render space: the instance's previous
@@ -184,9 +177,4 @@ fn fs_forward(in: VsOut, @builtin(front_facing) front: bool) -> FsOut {
         out.motion = prev_px - cur_px;
     }
     return out;
-}
-
-@vertex
-fn vs_shadow(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> @builtin(position) @invariant vec4f {
-    return draw.clip_from_render * vec4f(place(vi, ii).position, 1.0);
 }

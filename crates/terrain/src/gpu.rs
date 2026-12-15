@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use foldhash::{HashMap, HashMapExt};
@@ -8,26 +9,10 @@ use render_core::gpu::{Buffer, BufferDesc, BufferUsage, Device, Encoder, IndexFo
 use render_core::precision::{FrameView, GpuPos};
 
 use crate::borders::Borders;
+use crate::placement::{self, Placement, PlacementStats, PlacementWords, TableFull};
 use crate::{EdgeMask, ElevationAsset, Layout, Patch, SnowState, stitch::emit_triangles};
 
 pub(crate) const POOL: MemoryPool = MemoryPool("terrain_mesh");
-
-// A slot holds three planes. Shadow passes only fetch exact positions.
-// Physical state stays full precision and can change layout independently.
-// Pack three signed high words in one u32 without rounding any low bits.
-// The fallback for large planets is selected once, before slot allocation.
-pub(crate) const RADIX: u32 = 1624;
-const _: () = assert!((RADIX as u64).pow(3) <= 1u64 << 32);
-
-fn packed_high(p: GpuPos) -> Result<u32, FeatureError> {
-    let [x, y, z] = p.hi.map(|h| (h + (RADIX / 2) as i32) as u32);
-    if x.max(y).max(z) >= RADIX {
-        return Err("terrain sample outside declared leaf bounds".into());
-    }
-    Ok(x + RADIX * (y + RADIX * z))
-}
-
-const PACKED_SNOW_BYTES: usize = 8;
 
 fn pack_snow_state(s: SnowState) -> [u32; 2] {
     if s.depth_m <= 0.0 {
@@ -40,15 +25,8 @@ fn pack_snow_state(s: SnowState) -> [u32; 2] {
     [s.depth_m.to_bits(), packed]
 }
 
-fn stride(layout: Layout, compact: bool) -> usize {
-    let position = if compact { 16 } else { size_of::<GpuPos>() };
-    position
-        + size_of::<f32>()
-        + if layout.has_snow_state() {
-            PACKED_SNOW_BYTES
-        } else {
-            0
-        }
+fn stride(layout: Layout) -> usize {
+    placement::page_stride(layout)
 }
 
 #[repr(C)]
@@ -56,8 +34,8 @@ fn stride(layout: Layout, compact: bool) -> usize {
 pub(crate) struct DrawParams {
     pub(crate) frame: FrameView,
     pub(crate) view: u32,
-    pub(crate) light: u32,
-    pub(crate) cascade: u32,
+    /// Padding (keeps `origin` where `terrain.wesl` reads it).
+    pub(crate) pad: [u32; 2],
     pub(crate) diagnostic_level: u32,
     pub(crate) origin: GpuPos,
     pub(crate) radius_m: f32,
@@ -133,7 +111,11 @@ pub(crate) struct Meshes {
     pub(crate) boundary: Buffer,
     pub(crate) borders: Borders,
     positions: Vec<GpuPos>,
-    pub(crate) compact: bool,
+    placement: Placement,
+    /// Patches declined because the placement table had no free cell.
+    table_declines: u32,
+    /// Set by `upload` so `commit` publishes only a tail the GPU has received.
+    tail_uploaded: AtomicBool,
     pub(crate) indices: Buffer,
     index_scratch: IndexScratch,
     patterns: HashMap<EdgeMask, IndexPattern>,
@@ -159,9 +141,7 @@ impl Meshes {
     ) -> Result<Self, FeatureError> {
         let layout = asset.layout();
         let vertices_per_tile = layout.patch_len();
-        let extent = f64::from(RADIX / 2) * render_core::precision::UNIT;
-        let compact = asset.fits_cube(extent - render_core::precision::RESOLUTION);
-        let tile_bytes = (vertices_per_tile * stride(layout, compact)) as u64;
+        let tile_bytes = stride(layout) as u64;
 
         // Edge topology is shared through fixed-size pattern slots. The largest possible
         // working set is bounded both by the combinations representable in this dyadic grid
@@ -183,16 +163,23 @@ impl Meshes {
         let limits = &device.caps().limits;
         let max_buffer = limits.max_buffer_size.min(limits.max_storage_binding_size);
         let edge_bytes = quads * 4 * 4;
-        let capacity = (budget.saturating_sub(index_bytes) / (tile_bytes + edge_bytes))
-            .min(max_buffer / tile_bytes)
-            .min(i32::MAX as u64 / vertices_per_tile as u64)
-            .min(asset.tile_count() as u64) as u32;
-        if capacity < asset.roots().len() as u32 {
-            return Err(format!("terrain_mesh budget must hold the six coarse patches and {index_bytes} bytes of transition indices").into());
-        }
+        let (capacity, cell_cap) = slot_capacity(
+            budget,
+            index_bytes,
+            edge_bytes,
+            max_buffer,
+            vertices_per_tile,
+            &asset.level_counts(),
+            asset.roots().len() as u32,
+            // The selector holds at most this many patches in a cut and replaces them in
+            // groups of four siblings.
+            tiles_by_draws.min(tiles_by_triangles),
+            layout,
+        )?;
+        let mut placement = Placement::new(layout, capacity, cell_cap)?;
         let pages = device.create_buffer(&BufferDesc {
             label: "terrain surface pages",
-            size: u64::from(capacity) * tile_bytes,
+            size: u64::from(placement.words().total_words) * 4,
             usage: BufferUsage::STORAGE | BufferUsage::COPY_DST,
             pool: POOL,
         })?;
@@ -217,7 +204,8 @@ impl Meshes {
             staging.clear();
             encode_patch(
                 asset.root(key.face()),
-                compact,
+                &mut placement,
+                i as u32,
                 &mut staging,
                 &mut positions,
             )?;
@@ -232,6 +220,22 @@ impl Meshes {
             );
         }
         staging.clear();
+        let words = placement.words();
+        device.write_buffer(&pages, words.table_offset(), placement.table_bytes());
+        device.write_buffer(&pages, words.lookup_offset(), placement.lookup_bytes());
+        if placement.cell_count() > 0 {
+            device.write_buffer(
+                &pages,
+                words.cell_offset(0),
+                placement.cell_bytes(0, placement.cell_count()),
+            );
+        }
+        device.write_buffer(
+            &pages,
+            words.slot_offset(0),
+            bytemuck::cast_slice(placement.slot_keys()),
+        );
+        placement.note_uploaded();
         let mut levels = [0; TileKey::MAX_LEVEL as usize + 1];
         levels[0] = resident.len();
         Ok(Self {
@@ -239,7 +243,9 @@ impl Meshes {
             boundary,
             borders,
             positions,
-            compact,
+            placement,
+            table_declines: 0,
+            tail_uploaded: AtomicBool::new(false),
             indices,
             index_scratch,
             patterns: HashMap::new(),
@@ -260,6 +266,20 @@ impl Meshes {
         self.resident.contains_key(&key)
     }
 
+    /// Keeps a resident tile out of this frame's eviction scan.
+    pub(crate) fn touch(&mut self, key: TileKey, frame: u64) {
+        if let Some(slot) = self.resident.get_mut(&key) {
+            slot.last_use = frame;
+        }
+    }
+
+    /// Resident mesh keys, in address order.
+    pub(crate) fn resident_keys(&self) -> Vec<TileKey> {
+        let mut keys: Vec<_> = self.resident.keys().copied().collect();
+        keys.sort_unstable();
+        keys
+    }
+
     pub(crate) fn resident_count(&self) -> usize {
         self.resident.len()
     }
@@ -273,7 +293,15 @@ impl Meshes {
     }
 
     pub(crate) fn tile_bytes(&self) -> u64 {
-        (self.vertices_per_tile * stride(self.layout, self.compact)) as u64
+        stride(self.layout) as u64
+    }
+
+    pub(crate) fn words(&self) -> PlacementWords {
+        self.placement.words()
+    }
+
+    pub(crate) fn placement_stats(&self) -> PlacementStats {
+        PlacementStats { declines: self.table_declines, ..self.placement.stats() }
     }
 
     /// Generates or reuses every edge topology needed by the current cut. Queue writes are
@@ -360,8 +388,7 @@ impl Meshes {
     }
 
     pub(crate) fn replacement_capacity(&self, roots: usize) -> usize {
-        let slots = self.pages.size() / self.tile_bytes();
-        (slots as usize).saturating_sub(roots) / 4
+        (self.placement.words().slot_capacity as usize).saturating_sub(roots) / 4
     }
 
     // The selector descends only through complete groups, even at a frustum edge.
@@ -420,10 +447,22 @@ impl Meshes {
             }
         };
         let mark = self.staging.len();
-        if let Err(err) = encode_patch(patch, self.compact, &mut self.staging, &mut self.positions)
-        {
+        if let Err(err) = encode_patch(
+            patch,
+            &mut self.placement,
+            slot,
+            &mut self.staging,
+            &mut self.positions,
+        ) {
             self.staging.truncate(mark);
+            self.placement.release_slot(slot);
             self.free.push(slot);
+            // A full cell table declines this patch like an unaffordable upload; the cut
+            // keeps drawing the ancestor it has, and the count says it happened.
+            if err.is::<TableFull>() {
+                self.table_declines += 1;
+                return Ok(false);
+            }
             return Err(err);
         }
         self.borders.cache(slot, &self.positions);
@@ -438,17 +477,38 @@ impl Meshes {
     }
 
     pub(crate) fn upload(&self, encoder: &mut Encoder) -> Result<(), FeatureError> {
+        let tile = self.tile_bytes();
+        let words = self.placement.words();
         for ((_, slot), vertices) in self
             .pending
             .iter()
-            .zip(self.staging.chunks_exact(self.tile_bytes() as usize))
+            .zip(self.staging.chunks_exact(tile as usize))
         {
+            encoder.upload(&self.pages, u64::from(slot.index) * tile, vertices)?;
+            let key = self.placement.slot_key(slot.index);
             encoder.upload(
                 &self.pages,
-                u64::from(slot.index) * self.tile_bytes(),
-                vertices,
+                words.slot_offset(slot.index),
+                bytemuck::bytes_of(&key),
             )?;
         }
+        for &cell in self.placement.dirty_cells() {
+            encoder.upload(
+                &self.pages,
+                words.cell_offset(cell),
+                self.placement.cell_bytes(cell, cell + 1),
+            )?;
+        }
+        let lookup = self.placement.lookup_bytes();
+        for &pair in self.placement.dirty_pairs() {
+            let at = pair as usize * 8;
+            encoder.upload(
+                &self.pages,
+                words.lookup_offset() + u64::from(pair) * 8,
+                &lookup[at..at + 8],
+            )?;
+        }
+        self.tail_uploaded.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -460,32 +520,113 @@ impl Meshes {
             debug_assert!(previous.is_none());
         }
         self.staging.clear();
+        if self.tail_uploaded.swap(false, Ordering::Relaxed) {
+            self.placement.note_uploaded();
+        }
     }
+}
+
+/// Most distinct cells `slots` resident patches can address, taking the coarsest tiles of
+/// the catalog first because they address the most (one cell per sample, nothing shared).
+fn cell_demand(layout: Layout, levels: &[usize], slots: u64) -> u64 {
+    let mut left = slots;
+    let mut total = 0;
+    for (level, &count) in levels.iter().enumerate() {
+        let take = left.min(count as u64);
+        total += take * u64::from(placement::cells_per_patch(layout, level as u8));
+        left -= take;
+    }
+    total
+}
+
+/// Largest `n` in `[low, high]` for which `fits` holds, given that it holds at `low` and
+/// never returns to true once it is false.
+fn largest_fitting(low: u64, high: u64, fits: impl Fn(u64) -> bool) -> u64 {
+    let (mut good, mut bad) = (low, high + 1);
+    while bad - good > 1 {
+        let mid = good + (bad - good) / 2;
+        if fits(mid) {
+            good = mid;
+        } else {
+            bad = mid;
+        }
+    }
+    good
+}
+
+/// Splits the mesh budget between resident slots and placement cells.
+///
+/// A cell is created when a resident slot first addresses it and freed with its last
+/// holder, so the cells in use are bounded by the slots resident, not by how long the camera
+/// has flown. `cell_demand` is the hard bound for a given slot count, and it is far above
+/// what a cut needs: the catalog's coarse tiles address a cell per sample and share almost
+/// none. The pools therefore share the budget in the proportion the selector's working set
+/// would need at its hard bound: `cut` patches plus a replacement group of four for each.
+/// Slots beyond that working set add the hard bound's own, smaller, per-slot demand, so a
+/// budget that covers the working set makes the table exact and no patch is declined. Below
+/// that, a patch that finds no free cell is declined and counted.
+fn slot_capacity(
+    budget: u64,
+    index_bytes: u64,
+    edge_bytes: u64,
+    max_buffer: u64,
+    vertices_per_tile: usize,
+    levels: &[usize],
+    roots: u32,
+    cut: u64,
+    layout: Layout,
+) -> Result<(u32, u32), FeatureError> {
+    let words_per = placement::words_per_slot(layout);
+    let tiles: u64 = levels.iter().map(|&n| n as u64).sum();
+    let high = tiles
+        .min((i32::MAX as u64) / (vertices_per_tile as u64).max(1))
+        .min(u64::from(u32::MAX));
+    let roots_cells = cell_demand(layout, levels, u64::from(roots));
+    let working = (u64::from(roots) + 4 * cut).clamp(u64::from(roots), high.max(u64::from(roots)));
+    let working_cells = cell_demand(layout, levels, working);
+    let cells_for = |slots: u64| {
+        let share = (working_cells * slots).div_ceil(working);
+        cell_demand(layout, levels, slots).min(share.max(roots_cells))
+    };
+    // Bytes of the whole mesh allocation, or `None` if one buffer cannot hold the pages.
+    let bytes_for = |slots: u64| {
+        let cells = u32::try_from(cells_for(slots)).ok()?;
+        let words = PlacementWords::plan(u32::try_from(slots).ok()?, words_per, cells)?;
+        let pages = u64::from(words.total_words) * 4;
+        (pages <= max_buffer).then_some(pages + edge_bytes * slots + index_bytes)
+    };
+    let fits = |slots: u64| bytes_for(slots).is_some_and(|bytes| bytes <= budget);
+    if !fits(u64::from(roots)) {
+        return Err(format!(
+            "terrain_mesh budget must hold the six coarse patches, their {roots_cells} placement cells and {index_bytes} bytes of transition indices"
+        )
+        .into());
+    }
+    let slots = largest_fitting(u64::from(roots), high.max(u64::from(roots)), fits);
+    Ok((slots as u32, cells_for(slots) as u32))
 }
 
 fn encode_patch(
     patch: Patch<'_>,
-    compact: bool,
+    placement: &mut Placement,
+    slot: u32,
     target: &mut Vec<u8>,
     positions: &mut Vec<GpuPos>,
 ) -> Result<(), FeatureError> {
     let layout = patch.layout();
+    let key = patch.key();
+    placement.set_slot(slot, key);
     positions.clear();
-    for y in 0..=layout.quads() {
-        for x in 0..=layout.quads() {
-            let p = patch.position(x, y).ok_or("invalid terrain grid sample")?;
-            positions.push(GpuPos::from_f64(p)?);
+    let quads = layout.quads();
+    for y in 0..=quads {
+        for x in 0..=quads {
+            let surface = patch.surface(x, y).ok_or("invalid terrain grid sample")?;
+            let height = surface.ground_m + surface.snow.depth_m;
+            let address = placement.ensure(key, x, y)?;
+            positions.push(placement.place(address, height)?);
         }
     }
-    target.reserve(layout.patch_len() * stride(layout, compact));
-    if compact {
-        for &p in positions.iter() {
-            target.extend_from_slice(bytemuck::bytes_of(&packed_high(p)?));
-            target.extend_from_slice(bytemuck::bytes_of(&p.lo));
-        }
-    } else {
-        target.extend_from_slice(bytemuck::cast_slice(positions));
-    }
+    target.reserve(stride(layout));
     target.extend_from_slice(bytemuck::cast_slice(patch.heights()));
     if let Some(columns) = patch.snow_columns() {
         for &col in columns {
@@ -517,50 +658,20 @@ mod tests {
         }
     }
 
-    // An overflowing high word would move an entire grid edge to another location.
+    // A page is heights (and snow). The position the borders join on is the shared cell grid.
     #[test]
-    fn compact_positions_keep_the_full_low_word_and_reject_out_of_range_cells() {
-        let half = RADIX as i32 / 2;
-        for high in [-half, -1, 0, half - 1] {
-            let p = GpuPos {
-                hi: [high; 3],
-                lo: [0, u32::MAX, 7],
-            };
-            let code = packed_high(p).unwrap();
-            assert_eq!(code, (high + half) as u32 * (1 + RADIX + RADIX * RADIX));
-        }
-        for high in [-half - 1, half] {
-            assert!(
-                packed_high(GpuPos {
-                    hi: [high, 0, 0],
-                    lo: [0; 3]
-                })
-                .is_err()
-            );
-        }
-        let (small, _a) = root_only_asset(Layout::new(1000.0, 2).unwrap());
-        let (large, _b) = root_only_asset(Layout::new(80_000_000.0, 2).unwrap());
-        let extent = f64::from(RADIX / 2) * render_core::precision::UNIT;
-        assert!(small.fits_cube(extent));
-        assert!(!large.fits_cube(extent));
-        for (asset, compact) in [(&small, true), (&large, false)] {
-            let mut bytes = Vec::new();
-            let mut positions = Vec::new();
-            let patch = asset.root(asset.roots()[0].face());
-            encode_patch(patch, compact, &mut bytes, &mut positions).unwrap();
-            let step = if compact { 16 } else { 24 };
-            for (i, p) in positions.iter().enumerate() {
-                let end = (i + 1) * step;
-                assert_eq!(&bytes[end - 12..end], bytemuck::bytes_of(&p.lo));
-                if !compact {
-                    assert_eq!(&bytes[i * step..end], bytemuck::bytes_of(p));
-                }
-            }
-            assert_eq!(
-                &bytes[positions.len() * step..],
-                bytemuck::cast_slice::<_, u8>(patch.heights())
-            );
-        }
+    fn encoded_pages_store_heights_and_one_position_per_shared_sample() {
+        let (asset, _temporary) = root_only_asset(Layout::new(6_371_000.0, 2).unwrap());
+        let mut placement = Placement::new(asset.layout(), 8, 256).unwrap();
+        let mut bytes = Vec::new();
+        let mut positions = Vec::new();
+        let patch = asset.root(asset.roots()[0].face());
+        encode_patch(patch, &mut placement, 0, &mut bytes, &mut positions).unwrap();
+        assert_eq!(bytes, bytemuck::cast_slice::<f32, u8>(patch.heights()));
+        assert_eq!(positions.len(), patch.heights().len());
+        let address = placement.ensure(patch.key(), 0, 0).unwrap();
+        let again = placement.place(address, patch.heights()[0]).unwrap();
+        assert_eq!(positions[0], again);
     }
 
     fn root_only_asset(layout: Layout) -> (ElevationAsset, Temp) {
@@ -580,6 +691,32 @@ mod tests {
             tx.send(asset).unwrap();
         });
         (rx.recv().unwrap().unwrap(), temporary)
+    }
+
+    // The old sizing halved a fixed table until the slots fit, so the table was unrelated to
+    // the slots that fill it. Every budget must fit, keep the roots' cells, and once the
+    // budget covers the selector's working set make the table exactly the hard bound.
+    #[test]
+    fn budget_split_fits_and_is_exact_when_the_working_set_fits() {
+        let layout = Layout::new(6_371_000.0, 16).unwrap();
+        // Tiles per level of the 2026-12-14 sandbox terrain cook.
+        let levels = [
+            6, 24, 96, 384, 28, 36, 40, 48, 68, 92, 180, 424, 1244, 4072, 14644, 55532, 20756, 79228, 10896,
+        ];
+        let (index, edge, cut) = (1 << 20, 256, 1792);
+        let roots_cells = cell_demand(layout, &levels, 6);
+        for mib in [6u64, 12, 48, 4096] {
+            let budget = mib << 20;
+            let (slots, cells) =
+                slot_capacity(budget, index, edge, u64::MAX, 289, &levels, 6, cut, layout).unwrap();
+            let words = PlacementWords::plan(slots, placement::words_per_slot(layout), cells).unwrap();
+            let bytes = u64::from(words.total_words) * 4 + edge * u64::from(slots) + index;
+            eprintln!("budget {mib} MiB: {slots} slots, {cells} cells, {bytes} bytes");
+            assert!(bytes <= budget && slots >= 6 && u64::from(cells) >= roots_cells);
+            if mib == 4096 {
+                assert_eq!(u64::from(cells), cell_demand(layout, &levels, u64::from(slots)));
+            }
+        }
     }
 
     // Odd stitch counts need upload padding, and the largest grid exceeds u16.
@@ -624,7 +761,7 @@ mod tests {
             checks: 8,
             requests: 0,
         };
-        let mut meshes = Meshes::new(&device, &asset, 4_096, selection).unwrap();
+        let mut meshes = Meshes::new(&device, &asset, 1 << 20, selection).unwrap();
         assert_eq!(meshes.free_patterns.len(), 2);
 
         let unstitched = EdgeMask::default();

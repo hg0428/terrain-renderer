@@ -382,15 +382,6 @@ impl ElevationAsset {
         self.catalog.layout
     }
 
-    // Every ancestor sample also occurs on a leaf of the nested grid. Leaf
-    // spheres give a tighter conservative storage range than the six roots.
-    pub(crate) fn fits_cube(&self, extent: f64) -> bool {
-        self.catalog.metadata.values().all(|tile| {
-            tile.has_children()
-                || tile.bounds.center().abs().max_element() + tile.bounds.radius() < extent
-        })
-    }
-
     /// The six permanently available root addresses.
     pub fn roots(&self) -> &[TileKey; 6] {
         &self.root_tiles
@@ -410,6 +401,15 @@ impl ElevationAsset {
     /// Number of tiles described by this catalog, including roots.
     pub fn tile_count(&self) -> usize {
         self.catalog.metadata.len()
+    }
+
+    /// Tiles of each level in the catalog, which bound what any resident set can hold.
+    pub fn level_counts(&self) -> [usize; TileKey::MAX_LEVEL as usize + 1] {
+        let mut counts = [0; TileKey::MAX_LEVEL as usize + 1];
+        for key in self.catalog.metadata.keys() {
+            counts[usize::from(key.level())] += 1;
+        }
+        counts
     }
 
     /// Altitude above the body radius of the finest stored surface (ground plus snow) along

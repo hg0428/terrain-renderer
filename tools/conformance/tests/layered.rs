@@ -5,9 +5,13 @@
 //!
 //! One table drives both sides: the packed inputs are read off the Rust `SurfaceSample`, and the
 //! WGSL that unpacks them is generated from the same list, so the two cannot drift apart.
+//!
+//! `layered_sample_matches_reflection_quadrature` is the white-furnace gate for the shared
+//! sampler: the mean `layered_sample` weight against a full-sphere quadrature of
+//! `layered_reflection`.
 
 use conformance::*;
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 use shaders::compose::{Library, Link, link};
 use shaders::pbr::layered::{layered_emission, layered_reflection};
 use shaders::surface::{EnvLayer, SurfaceSample, env, profile};
@@ -92,6 +96,14 @@ fn install_targeted_cases(cases: &mut [Case]) -> std::ops::Range<usize> {
     filtered_volume.s.env0.volume_normal = Vec3::Z;
     filtered_volume.s.env0.grain_forward = -0.24;
     cases[k] = filtered_volume;
+    k += 1;
+
+    // A resolved crystal face must agree on both sides, including the share taken from the smooth lobe.
+    let mut crystal = targeted_case(1.0, 0.55, 0.08);
+    let face = Vec3::new(0.2, 0.05, 1.0).normalize();
+    crystal.s.env0.normal = face;
+    crystal.s.env0.interface_facets[0] = (face * 0.22).extend(0.09);
+    cases[k] = crystal;
     k += 1;
 
     // Contract violations are poisoned identically on both implementations, not silently ignored.
@@ -253,6 +265,7 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
     let s = &c.s;
     let f = |x: f32| vec![x];
     let v3 = |v: Vec3| vec![v.x, v.y, v.z];
+    let v4 = |v: Vec4| vec![v.x, v.y, v.z, v.w];
     vec![
         ("l", 'f', v3(c.l)),
         ("v", 'f', v3(c.v)),
@@ -316,6 +329,11 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.env0.scattering", 'f', f(s.env0.scattering)),
         ("s.env0.forward", 'f', f(s.env0.forward)),
         ("s.env0.grain_forward", 'f', f(s.env0.grain_forward)),
+        ("s.env0.interface_facets[0]", 'f', v4(s.env0.interface_facets[0])),
+        ("s.env0.interface_facets[1]", 'f', v4(s.env0.interface_facets[1])),
+        ("s.env0.interface_facets[2]", 'f', v4(s.env0.interface_facets[2])),
+        ("s.env0.interface_facets[3]", 'f', v4(s.env0.interface_facets[3])),
+        ("s.env0.grain_coverage", 'f', v4(s.env0.grain_coverage)),
         ("s.env1.kind", 'u', f(s.env1.kind as f32)),
         ("s.env1.coverage", 'f', f(s.env1.coverage)),
         ("s.env1.color", 'f', v3(s.env1.color)),
@@ -327,6 +345,11 @@ fn fields(c: &Case) -> Vec<(&'static str, char, Vec<f32>)> {
         ("s.env1.scattering", 'f', f(s.env1.scattering)),
         ("s.env1.forward", 'f', f(s.env1.forward)),
         ("s.env1.grain_forward", 'f', f(s.env1.grain_forward)),
+        ("s.env1.interface_facets[0]", 'f', v4(s.env1.interface_facets[0])),
+        ("s.env1.interface_facets[1]", 'f', v4(s.env1.interface_facets[1])),
+        ("s.env1.interface_facets[2]", 'f', v4(s.env1.interface_facets[2])),
+        ("s.env1.interface_facets[3]", 'f', v4(s.env1.interface_facets[3])),
+        ("s.env1.grain_coverage", 'f', v4(s.env1.grain_coverage)),
         ("s.emission", 'f', v3(s.emission)),
         ("s.profile", 'u', f(s.profile as f32)),
     ]
@@ -363,6 +386,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         let rhs = match (conv, vals.len()) {
             ('f', 1) => reads[0].clone(),
             ('f', 3) => format!("vec3f({})", reads.join(", ")),
+            ('f', 4) => format!("vec4f({})", reads.join(", ")),
             ('u', 1) => format!("u32({})", reads[0]),
             ('b', 1) => format!("({} > 0.5)", reads[0]),
             _ => unreachable!(),
@@ -536,4 +560,318 @@ fn linked_layered_matches_the_cpu_mirror() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert_eq!(nonfinite, 0);
+}
+
+// Catches a `layered_sample` / `layered_pdf` mismatch: the Monte Carlo mean weight must equal the
+// integral of `layered_reflection` (the response already includes n·l).
+const FURNACE_CASES: usize = 6;
+const FURNACE_ROLE: usize = 256;
+const FURNACE_Q_PER: usize = 1024;
+const FURNACE_M_PER: usize = 512;
+const FURNACE_QN: usize = FURNACE_ROLE * FURNACE_Q_PER;
+const FURNACE_MN: usize = FURNACE_ROLE * FURNACE_M_PER;
+const FURNACE_THREADS: usize = FURNACE_CASES * FURNACE_ROLE * 2;
+/// Threads of Monte Carlo partial sums gathered into one batch, for the printed standard error.
+const FURNACE_BATCH: usize = 16;
+
+struct FurnaceCase {
+    name: &'static str,
+    /// Absolute bound on the mean of the three channel |Monte Carlo − quadrature| errors.
+    tol: f64,
+    /// Lambert's directional albedo is the base colour at every view. `None` for the other cases.
+    known: Option<[f64; 3]>,
+}
+
+// Tolerances: measured worst mean |error| 0.0009 (snow tilted grain) against batch standard errors of
+// 0.0001 to 0.0006 with the PCG hash; 0.004 is about six of the largest standard error. Before the hash
+// was fixed the same cases read 0.027 and 0.043, which the old 0.02 bound rightly rejected.
+const FURNACE: [FurnaceCase; FURNACE_CASES] = [
+    FurnaceCase { name: "lambertian", tol: 0.010, known: Some([0.7, 0.7, 0.7]) },
+    FurnaceCase { name: "anisotropic metal", tol: 0.004, known: None },
+    FurnaceCase { name: "coated dielectric", tol: 0.004, known: None },
+    FurnaceCase { name: "snow tilted grain", tol: 0.004, known: None },
+    FurnaceCase { name: "grazing lambertian", tol: 0.020, known: None },
+    FurnaceCase { name: "grazing anisotropic metal", tol: 0.004, known: None },
+];
+
+const FURNACE_WGSL: &str = r#"
+import shaders::surface::{SurfaceSample, surface_default};
+import shaders::pbr::layered::{layered_reflection, layered_sample};
+
+const FURNACE_CASES: u32 = __CASES__u;
+const FURNACE_ROLE: u32 = __ROLE__u;
+
+@group(1) @binding(0) var<storage, read_write> furnace_out: array<f32>;
+
+fn furnace_pcg(x: u32) -> u32 {
+    let state = x * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn furnace_u01(case_id: u32, sample_i: u32, dim: u32) -> f32 {
+    // PCG output hash (O'Neill 2014) of the three indices, chained so each depends nonlinearly on
+    // the last. The earlier two affine LCG steps made u(dim) = u(0) + a constant (mod 1): the three
+    // numbers of one sample lay on a line, and every case whose weight varies read 3 to 5 % high.
+    var z = case_id * 0x9E3779B9u + 0xA511E9B3u;
+    z = furnace_pcg(z ^ sample_i);
+    z = furnace_pcg(z ^ (dim * 0xC2B2AE35u + 0x68E31DA4u));
+    return f32(z >> 8u) * (1.0 / 16777216.0);
+}
+
+// Full sphere. w is the solid angle of one point. The response is zero where no lobe faces the
+// light, including below a shading normal, and non-zero below that normal when a snow grain does.
+fn furnace_fib(i: u32, n: u32) -> vec4f {
+    let t = (f32(i) + 0.5) / f32(n);
+    let z = 1.0 - 2.0 * t;
+    let r = sqrt(max(1.0 - z * z, 0.0));
+    let phi = 2.39996322972865332 * (f32(i) + 0.5);
+    return vec4f(r * cos(phi), r * sin(phi), z, 12.566370614359172 / f32(n));
+}
+
+fn furnace_view(case_id: u32) -> vec3f {
+    if case_id >= 4u {
+        let mu = 0.05;
+        return vec3f(sqrt(1.0 - mu * mu), 0.0, mu);
+    }
+    if case_id == 1u {
+        return normalize(vec3f(0.68, 0.22, 0.55));
+    }
+    if case_id == 2u {
+        return normalize(vec3f(0.42, -0.08, 0.72));
+    }
+    if case_id == 3u {
+        return normalize(vec3f(0.30, 0.10, 0.80));
+    }
+    return normalize(vec3f(0.34, 0.0, 0.80));
+}
+
+fn furnace_surface(case_id: u32) -> SurfaceSample {
+    var s = surface_default(vec3f(0.0), vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0));
+    if case_id == 2u {
+        s.base.color = vec3f(0.55, 0.42, 0.30);
+        s.base.weight = 1.0;
+        s.base.metalness = 0.0;
+        s.base.diffuse_roughness = 0.35;
+        s.base.specular_weight = 1.0;
+        s.base.specular_color = vec3f(1.0);
+        s.base.specular_roughness = 0.40;
+        s.base.specular_anisotropy = 0.0;
+        s.base.specular_ior = 1.5;
+        s.coat.weight = 1.0;
+        s.coat.color = vec3f(0.94, 0.97, 0.95);
+        s.coat.roughness = 0.32;
+        s.coat.anisotropy = 0.0;
+        s.coat.ior = 1.5;
+        s.coat.darkening = 0.5;
+        s.geom.coat_normal = normalize(vec3f(0.16, -0.07, 0.985));
+        s.profile = 1u;
+        return s;
+    }
+    if case_id == 3u {
+        // Interface tilted ~25° and one grain ~52°, both toward the view, so diffuse and the
+        // grain specular extend below the shading normal. Coverage 1, optically deep.
+        let ns = normalize(vec3f(0.42, 0.05, 0.91));
+        let gn = normalize(vec3f(0.78, 0.14, 0.61));
+        s.base.color = vec3f(0.25, 0.18, 0.12);
+        s.base.specular_roughness = 0.55;
+        s.profile = 32u;
+        s.env0.kind = 2u;
+        s.env0.coverage = 1.0;
+        s.env0.color = vec3f(0.90, 0.92, 0.94);
+        s.env0.roughness = 0.40;
+        s.env0.ior = 1.31;
+        s.env0.thickness = 0.08;
+        s.env0.normal = ns;
+        s.env0.volume_normal = vec3f(0.0);
+        s.env0.scattering = 300.0;
+        s.env0.interface_facets[0] = vec4f(gn * 0.58, 0.28);
+        s.env0.grain_coverage = vec4f(0.58, 0.0, 0.0, 0.0);
+        s.env0.grain_forward = 0.0;
+        s.env0.forward = 0.0;
+        return s;
+    }
+    if case_id == 1u || case_id == 5u {
+        s.base.weight = 1.0;
+        s.base.color = vec3f(0.92, 0.74, 0.46);
+        s.base.metalness = 1.0;
+        s.base.specular_weight = 1.0;
+        s.base.specular_color = vec3f(1.0, 0.88, 0.62);
+        s.base.specular_roughness = 0.48;
+        s.base.specular_anisotropy = 0.62;
+        s.base.diffuse_roughness = 0.0;
+        return s;
+    }
+    s.base.color = vec3f(0.7);
+    s.base.weight = 1.0;
+    s.base.metalness = 0.0;
+    s.base.specular_weight = 0.0;
+    s.base.diffuse_roughness = 0.0;
+    return s;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+    let id = g.x;
+    let per = FURNACE_ROLE * 2u;
+    let case_id = id / per;
+    var quad = vec3f(0.0);
+    var mc = vec3f(0.0);
+    if case_id < FURNACE_CASES {
+        let local = id - case_id * per;
+        let s = furnace_surface(case_id);
+        let v = furnace_view(case_id);
+        if local < FURNACE_ROLE {
+            for (var k = 0u; k < __Q_PER__u; k++) {
+                let sample_i = local * __Q_PER__u + k;
+                let d = furnace_fib(sample_i, __QN__u);
+                let r = layered_reflection(s, d.xyz, v);
+                quad += (r.diffuse + r.specular) * d.w;
+            }
+        } else {
+            let thread = local - FURNACE_ROLE;
+            for (var k = 0u; k < __M_PER__u; k++) {
+                let sample_i = thread * __M_PER__u + k;
+                let u = vec3f(
+                    furnace_u01(case_id, sample_i, 0u),
+                    furnace_u01(case_id, sample_i, 1u),
+                    furnace_u01(case_id, sample_i, 2u),
+                );
+                mc += layered_sample(s, v, u).weight;
+            }
+        }
+    }
+    let o = id * 6u;
+    furnace_out[o + 0u] = quad.x;
+    furnace_out[o + 1u] = quad.y;
+    furnace_out[o + 2u] = quad.z;
+    furnace_out[o + 3u] = mc.x;
+    furnace_out[o + 4u] = mc.y;
+    furnace_out[o + 5u] = mc.z;
+}
+"#;
+
+fn furnace_shader() -> String {
+    let src = FURNACE_WGSL
+        .replace("__CASES__", &FURNACE_CASES.to_string())
+        .replace("__ROLE__", &FURNACE_ROLE.to_string())
+        .replace("__Q_PER__", &FURNACE_Q_PER.to_string())
+        .replace("__M_PER__", &FURNACE_M_PER.to_string())
+        .replace("__QN__", &FURNACE_QN.to_string());
+    let mut library = Library::standard();
+    library.add("app::furnace", src);
+    link(&library, &Link::new("app::furnace"))
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .wgsl
+}
+
+#[test]
+fn layered_sample_matches_reflection_quadrature() {
+    assert_eq!(FURNACE_QN, 262_144);
+    assert_eq!(FURNACE_MN, 131_072);
+    assert_eq!(FURNACE_ROLE % FURNACE_BATCH, 0);
+    let device = device();
+    let groups = FURNACE_THREADS.div_ceil(64);
+    let words = compute(
+        &device,
+        &furnace_shader(),
+        &[],
+        FURNACE_THREADS * 6,
+        groups as u32,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(device.take_errors().is_empty());
+    let gpu: &[f32] = bytemuck::cast_slice(&words);
+    assert_eq!(gpu.len(), FURNACE_THREADS * 6);
+
+    println!(
+        "layered furnace: backend {:?} ({}), {FURNACE_QN} quadrature points, {FURNACE_MN} samples",
+        device.caps().adapter.backend,
+        device.caps().adapter.name
+    );
+
+    let mut failures = Vec::new();
+    for (c, spec) in FURNACE.iter().enumerate() {
+        let mut quad = [0.0f64; 3];
+        let mut mc_sum = [0.0f64; 3];
+        let mut batches = vec![[0.0f64; 3]; FURNACE_ROLE / FURNACE_BATCH];
+        for t in 0..FURNACE_ROLE * 2 {
+            let o = (c * FURNACE_ROLE * 2 + t) * 6;
+            if t < FURNACE_ROLE {
+                for k in 0..3 {
+                    quad[k] += f64::from(gpu[o + k]);
+                }
+            } else {
+                let mt = t - FURNACE_ROLE;
+                for k in 0..3 {
+                    let v = f64::from(gpu[o + 3 + k]);
+                    mc_sum[k] += v;
+                    batches[mt / FURNACE_BATCH][k] += v;
+                }
+            }
+        }
+        let mc = [
+            mc_sum[0] / FURNACE_MN as f64,
+            mc_sum[1] / FURNACE_MN as f64,
+            mc_sum[2] / FURNACE_MN as f64,
+        ];
+        let batch_n = (FURNACE_MN / batches.len()) as f64;
+        let mut var = 0.0f64;
+        for b in &batches {
+            let mut d2 = 0.0;
+            for k in 0..3 {
+                let mean_b = b[k] / batch_n;
+                d2 += (mean_b - mc[k]).powi(2);
+            }
+            var += d2 / 3.0;
+        }
+        let se = (var / (batches.len() as f64 - 1.0) / batches.len() as f64).sqrt();
+        let err = [
+            (mc[0] - quad[0]).abs(),
+            (mc[1] - quad[1]).abs(),
+            (mc[2] - quad[2]).abs(),
+        ];
+        let mean_abs = (err[0] + err[1] + err[2]) / 3.0;
+        let max_abs = err[0].max(err[1]).max(err[2]);
+        let ratio = mean_abs / spec.tol;
+        println!(
+            "{:<26} quad ({:7.4}, {:7.4}, {:7.4})  mc ({:7.4}, {:7.4}, {:7.4})  delta ({:+.4}, {:+.4}, {:+.4})  mean |error| {:.5} / tolerance {:.5} = {:.3}  max |error| {:.5}  batch se {:.5}",
+            spec.name,
+            quad[0], quad[1], quad[2],
+            mc[0], mc[1], mc[2],
+            mc[0] - quad[0], mc[1] - quad[1], mc[2] - quad[2],
+            mean_abs, spec.tol, ratio,
+            max_abs, se
+        );
+        if !quad.iter().chain(mc.iter()).all(|v| v.is_finite()) {
+            failures.push(format!("{}: non-finite quadrature or Monte Carlo mean", spec.name));
+            continue;
+        }
+        if ratio > 1.0 || max_abs > spec.tol * 2.0 {
+            failures.push(format!(
+                "{}: mean |error| {:.5} / tolerance {:.5} = {:.3}; max |error| {:.5} (bound {:.5})",
+                spec.name,
+                mean_abs,
+                spec.tol,
+                ratio,
+                max_abs,
+                spec.tol * 2.0
+            ));
+        }
+        if let Some(known) = spec.known {
+            let mut known_err = 0.0f64;
+            for k in 0..3 {
+                known_err = known_err.max((quad[k] - known[k]).abs());
+            }
+            // Head-on Lambert with specular weight 0 integrates to the base colour.
+            const KNOWN_TOL: f64 = 0.012;
+            if known_err > KNOWN_TOL {
+                failures.push(format!(
+                    "{}: quadrature {:?} misses the Lambert integral {known:?} by {known_err:.5} (bound {KNOWN_TOL})",
+                    spec.name, quad
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

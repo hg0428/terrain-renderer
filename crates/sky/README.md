@@ -2,7 +2,7 @@
 
 Atmosphere-driven sky, sun discs and aerial perspective. Level 4. `sky` reads atmospheres and light records from `lighting`; it does not own the atmosphere medium or its transmittance/multiscattering LUTs.
 
-This file describes today's code. The wider fog/cloud/media design is not built; see `docs/design/lighting-and-media.md`.
+This file describes today's code. The wider fog/cloud/media design is not built; see `docs/design/lighting-and-media.md`. Where the composite marches the valley fog, the sun's visibility in the medium is `light_volume_visibility` from `lighting`: one tap of the sun's virtual shadow map, the only shadow method (cascades were removed on 2026-12-13).
 
 ## Frame contract
 

@@ -188,6 +188,11 @@ impl MarkerBegin {
 }
 
 impl Markers {
+    fn wait(&self) {
+        #[cfg(target_vendor = "apple")]
+        self.after.wait();
+    }
+
     /// `None` while either marker is still running; `Some(None)` if they finished but gave no
     /// usable time (an error, or zero times).
     fn time_ms(&self) -> Option<Option<f64>> {
@@ -247,6 +252,10 @@ mod metal {
             } else {
                 None
             }
+        }
+
+        pub(crate) fn wait(&self) {
+            self.0.waitUntilCompleted();
         }
     }
 }
@@ -341,6 +350,16 @@ impl TimerPool {
             return;
         }
         self.in_flight.push(InFlight { number, label, markers, frame });
+    }
+
+    /// Metal's trailing markers are committed outside wgpu's submission tracking. An idle
+    /// wgpu queue can still have a marker in flight for the last measured frame.
+    pub(crate) fn wait_for_markers(&self) {
+        for entry in &self.in_flight {
+            if let Some(markers) = &entry.markers {
+                markers.wait();
+            }
+        }
     }
 
     /// Moves every finished submission's times into the history. Never waits.

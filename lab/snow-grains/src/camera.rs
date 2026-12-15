@@ -31,10 +31,15 @@ pub struct Light {
 impl Light {
     pub fn new(zen_deg: f64, az_deg: f64, radius_deg: f64, sky: f64) -> Light {
         let (z, a) = (zen_deg.to_radians(), az_deg.to_radians());
-        let cos_r = radius_deg.to_radians().cos();
-        let omega = std::f64::consts::TAU * (1.0 - cos_r);
         let e = std::f64::consts::PI;
-        Light { s: V3::new(z.sin() * a.cos(), z.sin() * a.sin(), z.cos()), cos_r, l_sun: e / omega, l_sky: sky, e_perp: e }
+        let (cos_r, l_sun) = Self::disc(e, radius_deg);
+        Light { s: V3::new(z.sin() * a.cos(), z.sin() * a.sin(), z.cos()), cos_r, l_sun, l_sky: sky, e_perp: e }
+    }
+
+    /// Cosine cutoff and radiance for the lab's constant solid-angle integral.
+    pub fn disc(energy: f64, radius_deg: f64) -> (f64, f64) {
+        let cos_r = radius_deg.to_radians().cos();
+        (cos_r, energy / (std::f64::consts::TAU * (1.0 - cos_r)))
     }
 }
 
@@ -54,7 +59,7 @@ pub struct Closure {
 }
 
 fn broad_k(l: &Light) -> f64 {
-    l.e_perp / (std::f64::consts::TAU * (1.0 - BROAD_DEG.to_radians().cos()))
+    Light::disc(l.e_perp, BROAD_DEG).1
 }
 
 impl Closure {
@@ -100,12 +105,17 @@ pub struct Counts {
 pub struct Sample {
     pub spec: V3,
     pub ns: V3,
+    /// Exact solar-disc hits with at most `nx_sun` interface events. The closure's smoothed sun
+    /// stays in `ns`: that term is a mean field, not a located glint.
+    pub glint: V3,
+    /// The event-1 part of `glint` (first-surface sun). `spec` still includes it.
+    pub first_glint: V3,
     pub grain: u32,
 }
 
 pub fn sample(m: &Medium, l: &Light, cl: &Closure, nx: u32, nx_sun: u32, o: V3, d: V3, rng: &mut Rng, counts: &mut Counts) -> Option<Sample> {
     let b = first_event(m, o, d)?;
-    let (mut spec, mut ns) = (V3::ZERO, V3::ZERO);
+    let (mut spec, mut ns, mut glint, mut first_glint) = (V3::ZERO, V3::ZERO, V3::ZERO, V3::ZERO);
     for (scale, mut st) in b.children {
         let mut stats = WalkStats::default();
         match m.walk(&mut st, rng, nx, &mut stats) {
@@ -125,6 +135,11 @@ pub fn sample(m: &Medium, l: &Light, cl: &Closure, nx: u32, nx_sun: u32, o: V3, 
                 counts.by_depth[slot] += 1;
                 if exact && dir.dot(l.s) > l.cos_r {
                     counts.sun_hits += 1;
+                    let hit = sun * scale;
+                    glint += hit;
+                    if st.events == 1 {
+                        first_glint += hit;
+                    }
                 }
                 if st.events == 1 {
                     spec += v;
@@ -139,7 +154,7 @@ pub fn sample(m: &Medium, l: &Light, cl: &Closure, nx: u32, nx_sun: u32, o: V3, 
             End::Dead => counts.by_depth[7] += 1,
         }
     }
-    Some(Sample { spec, ns, grain: b.grain })
+    Some(Sample { spec, ns, glint, first_glint, grain: b.grain })
 }
 
 /// Pilot: measure the closure by continuing cut paths to the end.
