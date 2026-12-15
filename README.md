@@ -37,4 +37,8 @@ The material scene in the quickstart reproduced its PNG on macOS 27.2.1 with Rus
 
 The renderer work was done by **Fable 5.2** and **Astra 6.3**, with assistance from **Opus 5.5**, **Gemini 4 Neon**, **Grok 4.7**, **Kimi K3**, **Sonnet 5.5**, and **GPT 6.2 Sol**.
 
-Third-party code and its notices are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+## License
+
+Original project material is available under your choice of the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE).
+
+Third-party material uses the terms recorded in [THIRD_PARTY.md](THIRD_PARTY.md) and in the relevant files and data attributions.
