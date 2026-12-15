@@ -27,7 +27,7 @@ Explorer saves a PNG and a `.capture.json` file with camera, lighting, platform,
 
 ## Verification
 
-The material scene in the quickstart reproduced its PNG on macOS 27.2.1 with Rust 1.98, Apple M3 Max, and Metal. The workspace built and the crate-layering check passed. The broader checks found failures in relief filtering, snow detail, and the grazing-angle rectangular-light comparison against the path tracer.
+The material scene in the quickstart reproduced its PNG on macOS 27.2.1 with Rust 1.98, Apple M3 Max, and Metal. The workspace built and the crate-layering check passed. The workspace suite reported 554 passing, four failing, and six ignored tests. Failures covered relief filtering at distance, snow detail across scales, the grazing-angle rectangular-light comparison against the path tracer, and twilight fog brightness. `./check.sh` stopped at the failing test stage.
 
 ## Companion simulation
 
